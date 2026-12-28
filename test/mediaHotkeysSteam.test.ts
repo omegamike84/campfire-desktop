@@ -14,6 +14,15 @@ import {
   type LiveKitLikeRoom,
 } from "../src/services/mediaTransport.ts";
 import {
+  APP_AUDIO_PCM_EVENT,
+  AppAudioLoopbackTrack,
+  NativeRustMediaTransport,
+  pcmS16LeBase64ToFloat32,
+  setPreferredAppAudioTargetId,
+  type AppAudioPcmPayload,
+  type LoopbackAudioContext,
+} from "../src/services/nativeMediaBridge.ts";
+import {
   SteamPresenceService,
   isServerExcluded,
   mapSteamVisibilityToWire,
@@ -1096,4 +1105,395 @@ test("MediaTransport reflects RoomEvent.Reconnecting and RoomEvent.Reconnected i
   handlers.get("reconnected")?.forEach((fn) => fn());
   assert.equal(t.getState().status, "connected");
   await t.disconnect();
+});
+
+function encodePcmS16LeBase64(samples: number[]): string {
+  const bytes = new Uint8Array(samples.length * 2);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < samples.length; i++) {
+    view.setInt16(i * 2, samples[i], true);
+  }
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return globalThis.btoa(bin);
+}
+
+function makeFakeLoopbackCtx(track: MediaStreamTrack): {
+  ctx: LoopbackAudioContext;
+  startedSources: number[];
+  getClosed: () => number;
+  getLastChannels: () => Float32Array[];
+} {
+  let closed = 0;
+  let lastChannels: Float32Array[] = [];
+  const startedSources: number[] = [];
+  const ctx: LoopbackAudioContext = {
+    currentTime: 0,
+    sampleRate: 48000,
+    state: "running",
+    createBuffer(channels: number, length: number) {
+      const data = Array.from({ length: channels }, () => new Float32Array(length));
+      lastChannels = data;
+      return {
+        copyToChannel(src: Float32Array, ch: number) {
+          data[ch].set(src);
+        },
+        getChannelData(ch: number) {
+          return data[ch];
+        },
+      };
+    },
+    createBufferSource() {
+      return {
+        buffer: null,
+        connect() {},
+        disconnect() {},
+        start(when?: number) {
+          startedSources.push(when ?? 0);
+        },
+        stop() {},
+        onended: null,
+      };
+    },
+    createMediaStreamDestination() {
+      return {
+        stream: {
+          getAudioTracks: () => [track],
+        },
+        disconnect() {},
+      };
+    },
+    async resume() {},
+    async close() {
+      closed += 1;
+    },
+  };
+  return {
+    ctx,
+    startedSources,
+    getClosed: () => closed,
+    getLastChannels: () => lastChannels,
+  };
+}
+
+test("pcmS16LeBase64ToFloat32 converts little-endian s16le samples and clamps bounds", () => {
+  assert.equal(pcmS16LeBase64ToFloat32("").length, 0);
+
+  const b64 = encodePcmS16LeBase64([-32768, -16384, 0, 16384, 32767]);
+  const out = pcmS16LeBase64ToFloat32(b64);
+  assert.equal(out.length, 5);
+  assert.equal(out[0], -1);
+  assert.ok(Math.abs(out[1] - -0.5) < 1e-4);
+  assert.equal(out[2], 0);
+  assert.ok(Math.abs(out[3] - 0.5) < 1e-4);
+  assert.equal(out[4], 1);
+  assert.ok(out.every((v) => v >= -1 && v <= 1));
+
+  // Trailing odd byte is safely ignored
+  const oddB64 = globalThis.btoa(String.fromCharCode(0x00, 0x00, 0xff));
+  assert.equal(pcmS16LeBase64ToFloat32(oddB64).length, 1);
+});
+
+test("NativeRustMediaTransport fails closed on invalid MEK or non-E2EE connect response and zeroes MEK", async () => {
+  const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  let connectRes = {
+    connected: true,
+    e2ee_enabled: false,
+    backend: "livekit-ffi",
+    session_id: "s1",
+    error: null as string | null,
+  };
+  let seenMekB64 = "";
+
+  const transport = new NativeRustMediaTransport({
+    invokeFn: async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+      calls.push({ cmd, args });
+      if (cmd === "media_native_connect") {
+        const params = (args?.params ?? {}) as { mek_b64?: string };
+        seenMekB64 = params.mek_b64 ?? "";
+        return connectRes as unknown as T;
+      }
+      return undefined as unknown as T;
+    },
+  });
+
+  // Invalid MEK -> fails closed before invoking connect
+  const badMek = new Uint8Array(16).fill(0x33);
+  await assert.rejects(
+    transport.connect({
+      mode: "channel",
+      accountKey: "acc1",
+      channelId: "ch1",
+      title: "Voice",
+      serverUrl: "https://example.org",
+      livekitUrl: "wss://lk.example.org",
+      token: "tok",
+      mek: badMek,
+    }),
+    /32-byte SFrame MEK/i,
+  );
+  assert.equal(calls.length, 0);
+  assert.ok(badMek.every((b) => b === 0));
+  assert.equal(transport.getState().e2eeActive, false);
+
+  // e2ee_enabled: false -> disconnects and throws, zeroes MEK
+  const nonE2eeMek = new Uint8Array(32).fill(0x44);
+  await assert.rejects(
+    transport.connect({
+      mode: "channel",
+      accountKey: "acc1",
+      channelId: "ch1",
+      title: "Voice",
+      serverUrl: "https://example.org",
+      livekitUrl: "wss://lk.example.org",
+      token: "tok",
+      mek: nonE2eeMek,
+    }),
+    /SFrame E2EE/i,
+  );
+  assert.ok(nonE2eeMek.every((b) => b === 0));
+  assert.ok(calls.some((c) => c.cmd === "media_native_disconnect"));
+  assert.equal(transport.getState().status, "error");
+  assert.equal(transport.getState().e2eeActive, false);
+
+  // Valid E2EE connect succeeds and zeroes caller MEK
+  calls.length = 0;
+  connectRes = {
+    connected: true,
+    e2ee_enabled: true,
+    backend: "livekit-ffi",
+    session_id: "s2",
+    error: null,
+  };
+  const validMek = new Uint8Array(32).fill(0xab);
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Voice",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://lk.example.org",
+    token: "tok",
+    mek: validMek,
+  });
+  assert.equal(transport.getState().status, "connected");
+  assert.equal(transport.getState().e2eeActive, true);
+  assert.ok(validMek.every((b) => b === 0));
+  assert.ok(seenMekB64.length > 0);
+
+  await transport.setMicEnabled(false);
+  await transport.setCamEnabled(true);
+  assert.deepEqual(
+    calls.slice(1).map((c) => c.cmd),
+    ["media_native_set_mic", "media_native_set_cam"],
+  );
+
+  // disconnect always stops app audio capture and disconnects native media
+  calls.length = 0;
+  await transport.disconnect();
+  assert.deepEqual(
+    calls.map((c) => c.cmd),
+    ["media_stop_app_audio_capture", "media_native_disconnect"],
+  );
+  assert.equal(transport.getState().status, "idle");
+});
+
+test("NativeRustMediaTransport.updateSFrameKey validates 32-byte key and invokes media_native_update_sframe_key", async () => {
+  const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  const transport = new NativeRustMediaTransport({
+    invokeFn: async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+      calls.push({ cmd, args });
+      return undefined as unknown as T;
+    },
+  });
+
+  const shortKey = new Uint8Array(8).fill(0x11);
+  await assert.rejects(transport.updateSFrameKey(shortKey), /Invalid 32-byte SFrame MEK/i);
+  assert.ok(shortKey.every((b) => b === 0));
+  assert.equal(calls.length, 0);
+
+  const goodKey = new Uint8Array(32).fill(0x22);
+  await transport.updateSFrameKey(goodKey);
+  assert.ok(goodKey.every((b) => b === 0));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, "media_native_update_sframe_key");
+  const mekB64 = calls[0].args?.mekB64;
+  assert.equal(typeof mekB64, "string");
+  assert.equal(globalThis.atob(mekB64 as string).length, 32);
+});
+
+test("AppAudioLoopbackTrack streams PCM chunks, bounds drift/queue, and cleans up on stop and error", async () => {
+  const trackFake = makeFakeTrack("lb-audio", "audio");
+  const ctxMock = makeFakeLoopbackCtx(trackFake.track);
+  const invokes: string[] = [];
+  let listener: ((ev: { payload: AppAudioPcmPayload }) => void) | null = null;
+  let unlistened = 0;
+  let startResult = true;
+
+  const loopback = new AppAudioLoopbackTrack({
+    invokeFn: async <T>(cmd: string): Promise<T> => {
+      invokes.push(cmd);
+      if (cmd === "media_start_app_audio_capture") {
+        return startResult as unknown as T;
+      }
+      return undefined as unknown as T;
+    },
+    listenFn: async <T>(event: string, handler: (ev: { payload: T }) => void) => {
+      assert.equal(event, APP_AUDIO_PCM_EVENT);
+      listener = handler as (ev: { payload: AppAudioPcmPayload }) => void;
+      return () => {
+        unlistened += 1;
+        listener = null;
+      };
+    },
+    createAudioContext: () => ctxMock.ctx,
+  });
+
+  const track = await loopback.start("app-42");
+  assert.equal(track, trackFake.track);
+  assert.deepEqual(invokes, ["media_start_app_audio_capture"]);
+  assert.ok(listener);
+
+  // Valid stereo chunk matching target_id
+  const stereo = encodePcmS16LeBase64([16384, -16384, 0, 32767]);
+  listener!({
+    payload: {
+      target_id: "app-42",
+      sample_rate: 48000,
+      channels: 2,
+      pcm_s16le_b64: stereo,
+    },
+  });
+  assert.equal(ctxMock.startedSources.length, 1);
+  assert.equal(ctxMock.getLastChannels().length, 2);
+  assert.ok(Math.abs(ctxMock.getLastChannels()[0][0] - 0.5) < 1e-4);
+  assert.ok(Math.abs(ctxMock.getLastChannels()[1][0] - -0.5) < 1e-4);
+
+  // Mismatched target_id is ignored
+  listener!({
+    payload: {
+      target_id: "other-app",
+      sample_rate: 48000,
+      channels: 2,
+      pcm_s16le_b64: stereo,
+    },
+  });
+  assert.equal(ctxMock.startedSources.length, 1);
+
+  // Flood chunks -> bounded queue drops excess to keep latency low
+  for (let i = 0; i < 30; i++) {
+    listener!({
+      payload: {
+        target_id: "app-42",
+        sample_rate: 48000,
+        channels: 1,
+        pcm_s16le_b64: encodePcmS16LeBase64(new Array(2400).fill(100)), // 50ms each
+      },
+    });
+  }
+  assert.ok(loopback.getDroppedChunks() > 0);
+  assert.ok(ctxMock.startedSources.length <= 16);
+
+  await loopback.stop();
+  assert.equal(unlistened, 1);
+  assert.equal(trackFake.stopped(), true);
+  assert.equal(ctxMock.getClosed(), 1);
+  assert.deepEqual(invokes, ["media_start_app_audio_capture", "media_stop_app_audio_capture"]);
+
+  // Error path: startAppAudioCapture returns false -> tears down & invokes media_stop_app_audio_capture
+  invokes.length = 0;
+  startResult = false;
+  const trackErr = makeFakeTrack("lb-err", "audio");
+  const ctxErr = makeFakeLoopbackCtx(trackErr.track);
+  const failing = new AppAudioLoopbackTrack({
+    invokeFn: async <T>(cmd: string): Promise<T> => {
+      invokes.push(cmd);
+      if (cmd === "media_start_app_audio_capture") return false as unknown as T;
+      return undefined as unknown as T;
+    },
+    listenFn: async () => () => {
+      unlistened += 1;
+    },
+    createAudioContext: () => ctxErr.ctx,
+  });
+  await assert.rejects(failing.start("app-bad"), /did not start/i);
+  assert.equal(trackErr.stopped(), true);
+  assert.equal(ctxErr.getClosed(), 1);
+  assert.deepEqual(invokes, ["media_start_app_audio_capture", "media_stop_app_audio_capture"]);
+});
+
+test("LiveKitJsMediaTransport attaches app audio loopback, degrades to video-only on error, and cleans up on stop/disconnect", async () => {
+  setPreferredAppAudioTargetId(null);
+  const videoFake = makeFakeTrack("scr-v", "video");
+  const appAudioFake = makeFakeTrack("scr-a", "audio");
+  const { room, calls } = makeFakeRoom();
+  let loopbackStops = 0;
+  let globalStops = 0;
+  let shouldFailLoopback = false;
+
+  const transport = new LiveKitJsMediaTransport({
+    lkLoader: async () => makeFakeLk({ e2eeSupported: true, room }),
+    getDisplayMedia: async () =>
+      ({
+        getVideoTracks: () => [videoFake.track],
+        getAudioTracks: () => [],
+        getTracks: () => [videoFake.track],
+      }) as unknown as MediaStream,
+    createAppAudioLoopback: () => ({
+      async start(targetId: string | null) {
+        assert.equal(targetId, "game-123");
+        if (shouldFailLoopback) throw new Error("pipewire denied");
+        return appAudioFake.track;
+      },
+      async stop() {
+        loopbackStops += 1;
+        appAudioFake.track.stop();
+      },
+    }),
+    stopAppAudioCapture: async () => {
+      globalStops += 1;
+    },
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+  });
+
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Stream",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://example.org/lk",
+    token: "tok",
+    mek: new Uint8Array(32).fill(9),
+  });
+
+  // Successful app audio attach publishes both video and screen_share_audio
+  const ok = await transport.startScreenShare({ preset: "720p30", appAudioTargetId: "game-123" });
+  assert.equal(ok, true);
+  assert.ok(calls.includes("publish:screen_share"));
+  assert.ok(calls.includes("publish:screen_share_audio"));
+
+  // stopScreenShare tears down loopback and invokes stopAppAudioCapture
+  await transport.stopScreenShare();
+  assert.equal(loopbackStops, 1);
+  assert.ok(globalStops >= 1);
+  assert.equal(appAudioFake.stopped(), true);
+
+  // If loopback fails, screen share falls back cleanly to video-only
+  calls.length = 0;
+  shouldFailLoopback = true;
+  const okFallback = await transport.startScreenShare({
+    preset: "720p30",
+    appAudioTargetId: "game-123",
+  });
+  assert.equal(okFallback, true);
+  assert.ok(calls.includes("publish:screen_share"));
+  assert.ok(!calls.includes("publish:screen_share_audio"));
+
+  // disconnect also calls stopAppAudioCapture safely
+  const beforeDisconnectStops = globalStops;
+  await transport.disconnect();
+  assert.ok(globalStops > beforeDisconnectStops);
 });

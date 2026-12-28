@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { HotkeyStatus } from "../../services/hotkeyService";
 import type { MediaDeviceListDto } from "../../services/mediaTransport";
+import {
+  getNativeMediaCapabilities,
+  type NativeMediaCapabilitiesDto,
+} from "../../services/nativeMediaBridge";
 import type { DesktopPreferences, InputMode } from "../../types";
 import { readAudioProcessingPrefs, saveAudioProcessingPrefs } from "./settingsHelpers";
 
@@ -43,6 +47,7 @@ export function VoiceTab({
   const [pttDraft, setPttDraft] = useState(prefs.ptt_binding);
   const [muteDraft, setMuteDraft] = useState(prefs.mute_binding);
   const [processing, setProcessing] = useState(() => readAudioProcessingPrefs());
+  const [nativeCaps, setNativeCaps] = useState<NativeMediaCapabilitiesDto | null>(null);
 
   const pttTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const muteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -56,6 +61,18 @@ export function VoiceTab({
 
   useEffect(() => {
     onRefreshDevices?.();
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getNativeMediaCapabilities()
+      .then((caps) => {
+        if (!cancelled) setNativeCaps(caps);
+      })
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -266,6 +283,37 @@ export function VoiceTab({
               {formatHotkeyBackendLabel(hotkeyStatus.backend)}
             </span>
             <span className="muted">{hotkeyStatus.explanation}</span>
+          </div>
+        )}
+
+        {nativeCaps && (
+          <div
+            className="row-start"
+            style={{ gap: "8px", fontSize: "0.78em", flexWrap: "wrap" }}
+            aria-label="Native media bridge capabilities"
+          >
+            <span className="muted" style={{ fontWeight: 600 }}>
+              Native Media Bridge:
+            </span>
+            <span
+              className={`trust-pill ${nativeCaps.native_livekit_available ? "verified" : "archived"}`}
+              title={
+                nativeCaps.native_livekit_available
+                  ? (nativeCaps.native_livekit_path ?? "Native LiveKit FFI loaded")
+                  : (nativeCaps.native_livekit_error ?? "Using WebRTC JS fallback")
+              }
+            >
+              {nativeCaps.native_livekit_available ? "LiveKit FFI Ready" : "LiveKit FFI Unavailable"}
+            </span>
+            <span className="nav-tag">
+              App Audio:{" "}
+              {nativeCaps.app_audio_loopback_supported
+                ? nativeCaps.app_audio_backend || "Supported"
+                : "Unavailable"}
+            </span>
+            <span className="nav-tag">
+              Capture: {nativeCaps.capture_backend || "browser"}
+            </span>
           </div>
         )}
       </div>

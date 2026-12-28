@@ -2,6 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import type { FederatedCallJoinInfo } from "@campfire/sdk/browser";
 import type { AccountRuntimeState } from "./accountManager";
 import { INITIAL_MEDIA_STATE, type InputMode, type MediaState, type ParticipantTile } from "../types.ts";
+import {
+  AppAudioLoopbackTrack,
+  getPreferredAppAudioTargetId,
+  stopAppAudioCapture,
+} from "./nativeMediaBridge.ts";
 
 export interface PreferredMediaDevices {
   input?: string;
@@ -12,6 +17,12 @@ export interface PreferredMediaDevices {
 export interface ScreenShareOptions {
   preset?: "720p30" | "1080p60";
   includeAudio?: boolean;
+  appAudioTargetId?: string;
+}
+
+export interface AppAudioLoopbackLike {
+  start(targetId: string | null): Promise<MediaStreamTrack>;
+  stop(): Promise<void>;
 }
 
 export interface OutputDeviceDto {
@@ -156,6 +167,8 @@ export interface LiveKitTransportDeps {
   createWorker?: () => Worker | null;
   createAudioContext?: () => AudioContext | null;
   createAudioElement?: () => HTMLAudioElement | null;
+  createAppAudioLoopback?: () => AppAudioLoopbackLike;
+  stopAppAudioCapture?: () => Promise<void>;
 }
 
 interface RemoteAudioPipeline {
@@ -262,6 +275,8 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private readonly createWorkerFn: () => Worker | null;
   private readonly createAudioContextFn: () => AudioContext | null;
   private readonly createAudioElementFn: () => HTMLAudioElement | null;
+  private readonly createAppAudioLoopbackFn: () => AppAudioLoopbackLike;
+  private readonly stopAppAudioCaptureFn: () => Promise<void>;
 
   private lk: LiveKitLikeModule | null = null;
   private room: LiveKitLikeRoom | null = null;
@@ -273,6 +288,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private screenStream: MediaStream | null = null;
   private screenVideoTrack: MediaStreamTrack | null = null;
   private screenAudioTrack: MediaStreamTrack | null = null;
+  private appAudioLoopback: AppAudioLoopbackLike | null = null;
   private screenEndedHandler: (() => void) | null = null;
   private screenStreamRegistered = false;
   private preferredOutput = "Default";
@@ -339,6 +355,17 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         const el = document.createElement("audio");
         el.autoplay = true;
         return el;
+      });
+    this.createAppAudioLoopbackFn =
+      deps.createAppAudioLoopback ?? (() => new AppAudioLoopbackTrack());
+    this.stopAppAudioCaptureFn =
+      deps.stopAppAudioCapture ??
+      (async () => {
+        try {
+          await stopAppAudioCapture();
+        } catch {
+          // ignore
+        }
       });
   }
 
@@ -1131,6 +1158,14 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     if (!this.room || !this.activeParams) return false;
     const preset = options.preset ?? "720p30";
     const includeAudio = Boolean(options.includeAudio);
+    const rawAppTarget =
+      options.appAudioTargetId !== undefined
+        ? options.appAudioTargetId
+        : getPreferredAppAudioTargetId();
+    const appAudioTargetId =
+      typeof rawAppTarget === "string" && rawAppTarget.trim().length > 0
+        ? rawAppTarget.trim()
+        : null;
     const dims =
       preset === "1080p60"
         ? { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } }
@@ -1141,7 +1176,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     try {
       stream = await this.getDisplayMediaFn({
         video: dims,
-        audio: includeAudio,
+        audio: includeAudio && !appAudioTargetId,
       });
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
@@ -1165,7 +1200,26 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     }
     const rawAudioTracks = stream.getAudioTracks();
     let audioTrack: MediaStreamTrack | null = null;
-    if (includeAudio) {
+    let newLoopback: AppAudioLoopbackLike | null = null;
+    if (appAudioTargetId) {
+      for (const at of rawAudioTracks) {
+        try {
+          at.stop();
+        } catch {
+          // ignore
+        }
+      }
+      // Attach per-app audio loopback track; fail gracefully to video-only on error.
+      const candidateLoopback = this.createAppAudioLoopbackFn();
+      try {
+        audioTrack = await candidateLoopback.start(appAudioTargetId);
+        newLoopback = candidateLoopback;
+      } catch {
+        await candidateLoopback.stop().catch(() => {});
+        newLoopback = null;
+        audioTrack = null;
+      }
+    } else if (includeAudio) {
       audioTrack = rawAudioTracks[0] ?? null;
       for (let i = 1; i < rawAudioTracks.length; i++) {
         try {
@@ -1194,6 +1248,9 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         });
         registeredNewStream = true;
       } catch (err) {
+        if (newLoopback) {
+          await newLoopback.stop().catch(() => {});
+        }
         stream.getTracks().forEach((t) => {
           try {
             t.stop();
@@ -1216,6 +1273,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     this.screenStream = stream;
     this.screenVideoTrack = videoTrack;
     this.screenAudioTrack = audioTrack;
+    this.appAudioLoopback = newLoopback;
 
     const screenSource = this.lk?.Track?.Source?.ScreenShare ?? "screen_share";
     const screenAudioSource = this.lk?.Track?.Source?.ScreenShareAudio ?? "screen_share_audio";
@@ -1224,9 +1282,20 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         source: screenSource,
       });
       if (audioTrack) {
-        await this.room.localParticipant.publishTrack(audioTrack, {
-          source: screenAudioSource,
-        });
+        try {
+          await this.room.localParticipant.publishTrack(audioTrack, {
+            source: screenAudioSource,
+          });
+        } catch (audioErr) {
+          if (newLoopback) {
+            // Keep screen share alive video-only if loopback audio publication fails.
+            await newLoopback.stop().catch(() => {});
+            this.appAudioLoopback = null;
+            this.screenAudioTrack = null;
+          } else {
+            throw audioErr;
+          }
+        }
       }
     } catch (err) {
       await this.stopScreenShareInternal(true);
@@ -1250,10 +1319,12 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private async stopScreenShareInternal(notifyStopApi: boolean): Promise<void> {
     const vTrack = this.screenVideoTrack;
     const aTrack = this.screenAudioTrack;
+    const loopback = this.appAudioLoopback;
     const stream = this.screenStream;
     const endedHandler = this.screenEndedHandler;
     this.screenVideoTrack = null;
     this.screenAudioTrack = null;
+    this.appAudioLoopback = null;
     this.screenStream = null;
     this.screenEndedHandler = null;
 
@@ -1273,6 +1344,10 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         await this.room.localParticipant.unpublishTrack(aTrack, true).catch(() => {});
       }
     }
+    if (loopback) {
+      await loopback.stop().catch(() => {});
+    }
+    await this.stopAppAudioCaptureFn().catch(() => {});
     if (stream) {
       stream.getTracks().forEach((t) => {
         try {
@@ -1441,6 +1516,12 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       clearTimeout(this.outputRouteTimer);
       this.outputRouteTimer = null;
     }
+    if (this.appAudioLoopback) {
+      const lb = this.appAudioLoopback;
+      this.appAudioLoopback = null;
+      await lb.stop().catch(() => {});
+    }
+    await this.stopAppAudioCaptureFn().catch(() => {});
     for (const id of [...this.audioPipelines.keys()]) {
       this.teardownAudioPipeline(id);
     }

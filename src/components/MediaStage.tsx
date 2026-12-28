@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { MediaDeviceListDto } from "../services/mediaTransport";
+import {
+  getNativeMediaCapabilities,
+  getPreferredAppAudioTargetId,
+  listAudioApps,
+  setPreferredAppAudioTargetId,
+  type AudioAppDto,
+  type NativeMediaCapabilitiesDto,
+} from "../services/nativeMediaBridge";
 import { userInitials } from "../services/avatarCache";
 import type { MediaState, ParticipantTile } from "../types";
 import {
@@ -34,7 +42,7 @@ interface MediaStageProps {
   onToggleMic: () => void;
   onToggleDeafen: () => void;
   onToggleCam: () => void;
-  onToggleScreenShare: () => void;
+  onToggleScreenShare: (appAudioTargetId?: string) => void;
   onDisconnect: () => void;
   onSetVolume: (identity: string, volume: number) => void;
   onSetLocalMute: (identity: string, muted: boolean) => void;
@@ -140,8 +148,41 @@ export function MediaStage({
     left: number;
   } | null>(null);
   const [showDevices, setShowDevices] = useState(false);
+  const [nativeCaps, setNativeCaps] = useState<NativeMediaCapabilitiesDto | null>(null);
+  const [audioApps, setAudioApps] = useState<AudioAppDto[]>([]);
+  const [audioAppsLoading, setAudioAppsLoading] = useState(false);
+  const [selectedAppAudio, setSelectedAppAudio] = useState<string>(
+    () => getPreferredAppAudioTargetId() ?? "",
+  );
   const screenVideosRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getNativeMediaCapabilities()
+      .then((caps) => {
+        if (!cancelled) setNativeCaps(caps);
+      })
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const refreshAudioApps = () => {
+    if (!nativeCaps?.app_audio_loopback_supported || audioAppsLoading) return;
+    setAudioAppsLoading(true);
+    void listAudioApps()
+      .then((apps) => {
+        setAudioApps(Array.isArray(apps) ? apps : []);
+      })
+      .catch(() => {
+        setAudioApps([]);
+      })
+      .finally(() => {
+        setAudioAppsLoading(false);
+      });
+  };
 
   useEffect(() => {
     if (!volumePopover && !showDevices) return;
@@ -511,13 +552,43 @@ export function MediaStage({
             {state.camEnabled ? <IconVideo size={18} /> : <IconVideoOff size={18} />}
           </button>
 
+          {nativeCaps?.app_audio_loopback_supported && !state.screenSharing && (
+            <select
+              className="select"
+              aria-label="Per-app audio capture target"
+              title="Optional app audio to share with your screen"
+              style={{ maxWidth: "180px", fontSize: "0.78em" }}
+              value={selectedAppAudio}
+              onFocus={refreshAudioApps}
+              onPointerDown={refreshAudioApps}
+              onChange={(e) => {
+                const val = (e.target as HTMLSelectElement).value;
+                setSelectedAppAudio(val);
+                setPreferredAppAudioTargetId(val || null);
+              }}
+            >
+              <option value="">No app audio (video only)</option>
+              {audioAppsLoading && audioApps.length === 0 && (
+                <option value="" disabled>
+                  Loading apps…
+                </option>
+              )}
+              {audioApps.map((app) => (
+                <option key={app.id} value={app.id}>
+                  {app.name}
+                  {app.pid !== null ? ` (${app.pid})` : ""}
+                </option>
+              ))}
+            </select>
+          )}
+
           <button
             type="button"
             className={`media-ctrl-btn${state.screenSharing ? " active" : ""}`}
             aria-label={state.screenSharing ? "Stop screen share" : `Share screen (${presetLabel})`}
             title={state.screenSharing ? `Stop sharing (${presetLabel})` : `Share screen (${presetLabel})`}
             aria-pressed={state.screenSharing}
-            onClick={onToggleScreenShare}
+            onClick={() => onToggleScreenShare(selectedAppAudio || undefined)}
           >
             <IconScreenShare size={18} />
           </button>
