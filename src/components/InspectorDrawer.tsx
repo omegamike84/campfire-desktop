@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { AccountRuntimeState } from "../services/accountManager";
 import { userInitials } from "../services/avatarCache";
-import type { ChannelTraceView, ConversationRef, InspectorTab, SearchHit } from "../types";
-import { IconPin, IconSearch, IconShield, IconTrash, IconUsers } from "./Icons";
+import type { ChannelTraceView, ConversationRef, InspectorTab, RemoteActivity, SearchHit } from "../types";
+import { sanitizeSingleLineText } from "../utils/chatFormat";
+import { IconGamepad, IconPin, IconSearch, IconShield, IconTrash, IconUsers } from "./Icons";
 
 interface MemberRow {
   userId: string;
@@ -20,6 +21,13 @@ const TRACE_KIND_LABELS: Record<string, string> = {
   audio: "Audio",
 };
 
+function formatRoleLabel(role: string): string {
+  const r = role.trim().toLowerCase();
+  if (!r) return "Member";
+  if (r === "mod") return "Moderator";
+  return r.charAt(0).toUpperCase() + r.slice(1).replaceAll("_", " ");
+}
+
 const SAFE_TRACE_IMG_RE = /^data:image\/(png|jpeg|webp);base64,/i;
 const SAFE_TRACE_AUDIO_RE = /^data:audio\/(webm|ogg|mp4|mpeg|wav);base64,/i;
 
@@ -29,6 +37,7 @@ interface InspectorDrawerProps {
   conversation: ConversationRef | null;
   account?: AccountRuntimeState;
   members: MemberRow[];
+  remoteActivities?: Map<string, RemoteActivity>;
   traces: ChannelTraceView[];
   searchHits: SearchHit[];
   searchScope: "channel" | "server" | "all";
@@ -48,7 +57,9 @@ export function InspectorDrawer({
   open = true,
   activeTab,
   conversation,
+  account,
   members,
+  remoteActivities,
   traces,
   searchHits,
   searchScope,
@@ -198,35 +209,45 @@ export function InspectorDrawer({
         {activeTab === "members" && (
           <>
             {members.length === 0 && <div className="muted" style={{ fontSize: "0.84em" }}>No members loaded.</div>}
-            {members.map((m) => (
-              <div key={m.userId} className="nav-row">
-                <span className="avatar sm">
-                  {userInitials(m.name)}
-                  <span className={`presence-dot ${m.presence || "offline"}`} />
-                </span>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div className="nav-row-label" style={{ color: "var(--cf-text-primary)" }}>{m.name}</div>
-                  <div className="muted" style={{ fontSize: "0.72em" }}>{m.role}</div>
+            {members.map((m) => {
+              const act = account ? remoteActivities?.get(`${account.accountKey}::${m.userId}`) : undefined;
+              const actTitle = act ? sanitizeSingleLineText(act.title) : "";
+              return (
+                <div key={m.userId} className="nav-row">
+                  <span className="avatar sm">
+                    {userInitials(m.name)}
+                    <span className={`presence-dot ${m.presence || "offline"}`} />
+                  </span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="nav-row-label" style={{ color: "var(--cf-text-primary)" }}>{m.name}</div>
+                    {actTitle ? (
+                      <div className="nav-activity">
+                        <IconGamepad size={11} /> Playing {actTitle}
+                      </div>
+                    ) : (
+                      <div className="muted" style={{ fontSize: "0.72em" }}>{formatRoleLabel(m.role)}</div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="Verify Fingerprint"
+                    aria-label={`Verify fingerprint for ${m.name}`}
+                    onClick={() => onVerifyMember(m.userId, m.name)}
+                  >
+                    <IconShield size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    aria-label={`Start direct message with ${m.name}`}
+                    onClick={() => onOpenDmWithMember(m.userId, m.name)}
+                  >
+                    DM
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  title="Verify Fingerprint"
-                  aria-label={`Verify fingerprint for ${m.name}`}
-                  onClick={() => onVerifyMember(m.userId, m.name)}
-                >
-                  <IconShield size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="btn sm"
-                  aria-label={`Start direct message with ${m.name}`}
-                  onClick={() => onOpenDmWithMember(m.userId, m.name)}
-                >
-                  DM
-                </button>
-              </div>
-            ))}
+              );
+            })}
           </>
         )}
 
@@ -332,7 +353,15 @@ export function InspectorDrawer({
                     </button>
                   </div>
                   {safeImg && <img className="trace-media-img" src={safeImg} alt={tr.text || "Pinned image"} />}
-                  {safeAudio && <audio className="trace-media-audio" controls src={safeAudio} preload="metadata" />}
+                  {safeAudio && (
+                    <audio
+                      className="trace-media-audio"
+                      controls
+                      src={safeAudio}
+                      preload="metadata"
+                      aria-label={tr.text || "Pinned audio message"}
+                    />
+                  )}
                   <div style={{ fontSize: "0.86em", whiteSpace: "pre-wrap" }}>{tr.text || "(media trace)"}</div>
                   <div className="muted" style={{ fontSize: "0.72em" }}>
                     {tr.author_name}

@@ -2,9 +2,12 @@ import { useState } from "preact/hooks";
 import type { HearthStatus, PresenceStatus } from "@campfire/sdk/browser";
 import type { AccountRuntimeState } from "../services/accountManager";
 import { userInitials } from "../services/avatarCache";
-import type { ConversationRef, DisplayPresence, MetaContact } from "../types";
+import type { ConversationRef, DisplayPresence, MediaState, MetaContact, RemoteActivity } from "../types";
+import { sanitizeSingleLineText } from "../utils/chatFormat";
+import { VoiceDock } from "./VoiceDock";
 import {
   IconFlame,
+  IconGamepad,
   IconHash,
   IconPlus,
   IconShield,
@@ -23,12 +26,20 @@ interface ChannelSidebarProps {
   metaContacts: MetaContact[];
   hearthStatus: HearthStatus | null;
   avatarUrls: Map<string, string>;
+  remoteActivities?: Map<string, RemoteActivity>;
+  mediaState?: MediaState;
   collapseOffline: boolean;
   globalPresence: PresenceStatus;
   soundsEnabled: boolean;
   userRole?: string;
   onToggleCollapseOffline: () => void;
   onSelectConversation: (ref: ConversationRef) => void;
+  onJoinMediaChannel?: (accountKey: string, channelId: string, title: string) => void;
+  onFocusMediaStage?: () => void;
+  onToggleMediaMic?: () => void;
+  onToggleMediaDeafen?: () => void;
+  onToggleMediaScreenShare?: () => void;
+  onDisconnectMedia?: () => void;
   onStartDm?: (accountKey: string, peerUserId: string, peerName: string) => void;
   onOpenGroupDm: () => void;
   onOpenMetaContact: () => void;
@@ -38,6 +49,36 @@ interface ChannelSidebarProps {
   onOpenAdmin: () => void;
   onCyclePresence: () => void;
   onToggleMute: () => void;
+}
+
+function formatConnectionLabel(conn: string): string {
+  switch (conn) {
+    case "connected":
+      return "Connected";
+    case "connecting":
+      return "Connecting…";
+    case "reconnecting":
+      return "Reconnecting…";
+    case "auth_required":
+      return "Sign-in needed";
+    case "offline":
+      return "Offline";
+    default:
+      return conn;
+  }
+}
+
+function formatPresenceLabel(status: PresenceStatus): string {
+  switch (status) {
+    case "online":
+      return "Online";
+    case "idle":
+      return "Idle";
+    case "dnd":
+      return "Do Not Disturb";
+    default:
+      return status;
+  }
 }
 
 function presenceOf(raw: string | null | undefined, isFederated?: boolean): DisplayPresence {
@@ -55,12 +96,20 @@ export function ChannelSidebar({
   metaContacts,
   hearthStatus,
   avatarUrls,
+  remoteActivities,
+  mediaState,
   collapseOffline,
   globalPresence,
   soundsEnabled,
   userRole,
   onToggleCollapseOffline,
   onSelectConversation,
+  onJoinMediaChannel,
+  onFocusMediaStage,
+  onToggleMediaMic,
+  onToggleMediaDeafen,
+  onToggleMediaScreenShare,
+  onDisconnectMedia,
   onStartDm,
   onOpenGroupDm,
   onOpenMetaContact,
@@ -261,6 +310,8 @@ export function ChannelSidebar({
           {onlineFriends.map(({ acc, f, pres }) => {
             const title = f.display_name || f.peer_handle;
             const av = avatarUrls.get(`${acc.accountKey}::${f.peer_user_id}`);
+            const act = f.peer_user_id ? remoteActivities?.get(`${acc.accountKey}::${f.peer_user_id}`) : undefined;
+            const actTitle = act ? sanitizeSingleLineText(act.title) : "";
             const matchingDm = acc.dms.find((d) => !d.is_group && d.peer_id === f.peer_user_id);
             const canOpen = Boolean(matchingDm || (onStartDm && f.peer_user_id));
             return (
@@ -290,7 +341,14 @@ export function ChannelSidebar({
                   {av ? <img src={av} alt={title} /> : userInitials(title)}
                   <span className={`presence-dot ${pres}`} />
                 </span>
-                <span className="nav-row-label">{title}</span>
+                <span className="nav-row-label-wrap">
+                  <span className="nav-row-label">{title}</span>
+                  {actTitle && (
+                    <span className="nav-activity">
+                      <IconGamepad size={11} /> Playing {actTitle}
+                    </span>
+                  )}
+                </span>
                 <span className="nav-tag">{acc.payload.server_name.slice(0, 10)}</span>
               </button>
             );
@@ -311,8 +369,7 @@ export function ChannelSidebar({
                 <button
                   key={`${acc.accountKey}:${f.peer_user_id}`}
                   type="button"
-                  className="nav-row"
-                  style={{ opacity: 0.72 }}
+                  className="nav-row offline-friend"
                   disabled={!canOpen}
                   title={canOpen ? `Message ${title}` : title}
                   onClick={() => {
@@ -357,7 +414,7 @@ export function ChannelSidebar({
         <div className="sidebar-header">
           <div style={{ minWidth: 0 }}>
             <div className="sidebar-title">{acc.payload.server_name}</div>
-            <div className="sidebar-subtitle">@{acc.payload.username} · {acc.connection}</div>
+            <div className="sidebar-subtitle">@{acc.payload.username} · {formatConnectionLabel(acc.connection)}</div>
           </div>
           {isPrivileged && (
             <button type="button" className="icon-btn" title="Admin Panel" aria-label="Open Admin Panel" onClick={onOpenAdmin}>
@@ -434,29 +491,44 @@ export function ChannelSidebar({
               No video channels yet.
             </div>
           )}
-          {mediaChannels.map((ch) => (
-            <button
-              key={ch.id}
-              type="button"
-              className={`nav-row ${isSelected(acc.accountKey, ch.id) ? "active" : ""}`}
-              title="Voice and video calls coming soon"
-              onClick={() =>
-                onSelectConversation({
-                  accountKey: acc.accountKey,
-                  channelId: ch.id,
-                  kind: "channel",
-                  title: ch.name,
-                  serverName: acc.payload.server_name,
-                  channelKind: ch.type,
-                  isArchived: Boolean(ch.is_archived),
-                })
-              }
-            >
-              <IconVideo size={15} />
-              <span className="nav-row-label">{ch.name}</span>
-              <span className="nav-tag">Coming soon</span>
-            </button>
-          ))}
+          {mediaChannels.map((ch) => {
+            const isConnectedHere =
+              mediaState &&
+              mediaState.status !== "idle" &&
+              mediaState.mode === "channel" &&
+              mediaState.accountKey === acc.accountKey &&
+              mediaState.channelId === ch.id;
+            return (
+              <button
+                key={ch.id}
+                type="button"
+                className={`nav-row ${isSelected(acc.accountKey, ch.id) || isConnectedHere ? "active" : ""}`}
+                title={isConnectedHere ? `Focus ${ch.name}` : `Join ${ch.name} (encrypted voice & video)`}
+                aria-label={`${isConnectedHere ? "Focus" : "Join"} ${ch.name} video channel`}
+                onClick={() => {
+                  if (isConnectedHere && onFocusMediaStage) {
+                    onFocusMediaStage();
+                  } else if (onJoinMediaChannel) {
+                    onJoinMediaChannel(acc.accountKey, ch.id, ch.name);
+                  } else {
+                    onSelectConversation({
+                      accountKey: acc.accountKey,
+                      channelId: ch.id,
+                      kind: "channel",
+                      title: ch.name,
+                      serverName: acc.payload.server_name,
+                      channelKind: ch.type,
+                      isArchived: Boolean(ch.is_archived),
+                    });
+                  }
+                }}
+              >
+                <IconVideo size={15} />
+                <span className="nav-row-label">{ch.name}</span>
+                {isConnectedHere && <span className="trust-pill verified">Live</span>}
+              </button>
+            );
+          })}
         </div>
       </>
     );
@@ -467,6 +539,17 @@ export function ChannelSidebar({
   return (
     <aside className={`channel-sidebar${open ? " open" : ""}`} aria-label="Channels and contacts">
       {mode === "server" && activeAccount ? renderServer(activeAccount) : renderHome()}
+
+      {mediaState && mediaState.status !== "idle" && (
+        <VoiceDock
+          media={mediaState}
+          onFocusStage={() => onFocusMediaStage?.()}
+          onToggleMic={() => onToggleMediaMic?.()}
+          onToggleDeafen={() => onToggleMediaDeafen?.()}
+          onToggleScreenShare={() => onToggleMediaScreenShare?.()}
+          onDisconnect={() => onDisconnectMedia?.()}
+        />
+      )}
 
       <div className="user-strip">
         <span className="avatar sm">
@@ -481,7 +564,7 @@ export function ChannelSidebar({
             onClick={onCyclePresence}
             title="Click to cycle presence status"
           >
-            {globalPresence}
+            {formatPresenceLabel(globalPresence)}
           </button>
         </div>
         <button

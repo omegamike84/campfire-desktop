@@ -3,18 +3,35 @@ import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { applyThemeToDocument, loadThemeState, watchSystemTheme } from "../themes";
 import type { CachedMessage } from "../types";
-import { parseChatMessage, sanitizeUntrustedText } from "../utils/chatFormat";
+import { parseChatMessage, sanitizeSingleLineText, sanitizeUntrustedText } from "../utils/chatFormat";
 import { getMessageTrustBadges } from "../utils/trustBadges";
 import { formatMessageTime, parseMessageBody, renderFormatNodes } from "./ChatView";
-import { IconSend } from "./Icons";
+import { IconLock, IconSend, IconVideo } from "./Icons";
+
+interface StreamPopoutPayload {
+  accountKey: string;
+  channelId: string;
+  streamerIdentity?: string | null;
+  title?: string;
+  streamerName?: string | null;
+  e2eeActive?: boolean;
+  frameDataUrl?: string | null;
+  active: boolean;
+}
+
+const SAFE_FRAME_RE = /^data:image\/(png|jpeg|webp);base64,/i;
 
 export function PopoutApp() {
   const params = new URLSearchParams(window.location.search);
   const accountKey = params.get("accountKey") ?? "";
   const channelId = params.get("channelId") ?? "";
-  const title = sanitizeUntrustedText(params.get("title") ?? "Chat").trim() || "Chat";
+  const streamerIdentity = params.get("streamerIdentity") ?? "";
+  const kind = params.get("kind") ?? "channel";
+  const isStream = kind === "stream";
+  const title = sanitizeSingleLineText(params.get("title") ?? (isStream ? "Stream" : "Chat")) || (isStream ? "Stream" : "Chat");
 
   const [messages, setMessages] = useState<CachedMessage[]>([]);
+  const [streamInfo, setStreamInfo] = useState<StreamPopoutPayload | null>(null);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -35,32 +52,108 @@ export function PopoutApp() {
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
-    void listen<{ accountKey: string; channelId: string; messages: CachedMessage[] }>(
-      "popout-sync",
-      (ev) => {
-        if (ev.payload.accountKey === accountKey && ev.payload.channelId === channelId) {
-          setMessages(ev.payload.messages);
+    let unlistenStream: (() => void) | undefined;
+
+    if (isStream) {
+      void listen<StreamPopoutPayload>("popout-stream-sync", (ev) => {
+        if (
+          ev.payload.accountKey === accountKey &&
+          ev.payload.channelId === channelId &&
+          (!streamerIdentity || !ev.payload.streamerIdentity || ev.payload.streamerIdentity === streamerIdentity)
+        ) {
+          setStreamInfo((prev) => ({
+            ...ev.payload,
+            title: sanitizeSingleLineText(ev.payload.title || prev?.title || title) || title,
+            streamerName: sanitizeSingleLineText(ev.payload.streamerName || prev?.streamerName || ""),
+            e2eeActive: ev.payload.e2eeActive ?? prev?.e2eeActive ?? true,
+            frameDataUrl:
+              ev.payload.active && ev.payload.frameDataUrl && SAFE_FRAME_RE.test(ev.payload.frameDataUrl)
+                ? ev.payload.frameDataUrl
+                : ev.payload.active
+                  ? (prev?.frameDataUrl ?? null)
+                  : null,
+          }));
         }
-      },
-    ).then((fn) => {
-      if (cancelled) {
-        fn();
-        return;
-      }
-      unlisten = fn;
-      void invoke("popout_request_sync").catch((err) => setError(String(err)));
-    });
+      }).then((fn) => {
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlistenStream = fn;
+        void invoke("popout_request_sync").catch((err) => setError(String(err)));
+      });
+    } else {
+      void listen<{ accountKey: string; channelId: string; messages: CachedMessage[] }>(
+        "popout-sync",
+        (ev) => {
+          if (ev.payload.accountKey === accountKey && ev.payload.channelId === channelId) {
+            setMessages(ev.payload.messages);
+          }
+        },
+      ).then((fn) => {
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+        void invoke("popout_request_sync").catch((err) => setError(String(err)));
+      });
+    }
+
     return () => {
       cancelled = true;
       unlisten?.();
+      unlistenStream?.();
     };
-  }, [accountKey, channelId]);
+  }, [accountKey, channelId, isStream, title]);
 
   useEffect(() => {
+    if (isStream) return;
     requestAnimationFrame(() => {
       if (feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight;
     });
-  }, [messages.length]);
+  }, [messages.length, isStream]);
+
+  if (isStream) {
+    return (
+      <div className="popout-shell">
+        <header className="chat-header">
+          <div className="chat-header-left">
+            <IconVideo size={16} />
+            <span className="chat-header-title">{streamInfo?.title || title}</span>
+            {streamInfo?.e2eeActive && (
+              <span className="trust-pill verified" title="End-to-end encrypted stream">
+                <IconLock size={11} /> E2EE
+              </span>
+            )}
+          </div>
+          {streamInfo?.streamerName && (
+            <span className="nav-tag">{streamInfo.streamerName}</span>
+          )}
+        </header>
+        <div className="stream-popout-body">
+          {streamInfo?.active !== false && streamInfo?.frameDataUrl ? (
+            <img
+              className="stream-popout-img"
+              src={streamInfo.frameDataUrl}
+              alt={`${streamInfo.streamerName || "Remote"} screen share`}
+            />
+          ) : (
+            <div className="empty-state">
+              <IconVideo size={32} />
+              <div style={{ fontWeight: 600 }}>
+                {streamInfo?.active === false ? "Stream ended" : streamInfo?.streamerName ? `${streamInfo.streamerName} — Live Stream` : "Stream Pop-Out"}
+              </div>
+              <div className="muted" style={{ maxWidth: "380px", fontSize: "0.86em" }}>
+                Keep the main Campfire Desktop window open to view the encrypted stream.
+                {error ? ` (${error})` : ""}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   const resizeComposer = () => {
     const ta = textareaRef.current;
@@ -88,7 +181,10 @@ export function PopoutApp() {
   return (
     <div className="popout-shell">
       <header className="chat-header">
-        <span className="chat-header-title">{title}</span>
+        <div className="chat-header-left">
+          <IconLock size={14} className="muted" />
+          <span className="chat-header-title">{title}</span>
+        </div>
       </header>
       <div ref={feedRef} className="message-feed" role="log" aria-live="polite">
         {messages.slice(-60).map((m) => {

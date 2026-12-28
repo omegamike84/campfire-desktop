@@ -5,7 +5,7 @@ mod windows;
 
 pub(crate) use campfire_tauri_core::require_main_window;
 use campfire_tauri_core::{
-    audio, autostart, hotkeys, install_pq_tls_provider, net, pqc, proxy, store,
+    audio, autostart, hotkeys, install_pq_tls_provider, net, pqc, proxy, steam, store,
 };
 use autostart::{AutostartConfig, AutostartState};
 use hotkeys::HotkeyState;
@@ -18,7 +18,8 @@ use tauri::{Manager, WindowEvent};
 use tray::TrayState;
 
 #[tauri::command]
-fn get_process_rss_kb() -> u64 {
+fn get_process_rss_kb(window: tauri::WebviewWindow) -> Result<u64, String> {
+    crate::require_main_window(&window)?;
     #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -26,14 +27,14 @@ fn get_process_rss_kb() -> u64 {
                 if let Some(rest) = line.strip_prefix("VmRSS:") {
                     if let Some(num) = rest.split_whitespace().next() {
                         if let Ok(kb) = num.parse::<u64>() {
-                            return kb;
+                            return Ok(kb);
                         }
                     }
                 }
             }
         }
     }
-    0
+    Ok(0)
 }
 
 #[tauri::command]
@@ -200,6 +201,8 @@ fn main() {
             windows::open_popout_window,
             windows::popout_request_sync,
             windows::popout_send_message,
+            windows::popout_emit_sync,
+            windows::popout_emit_stream_sync,
             windows::set_main_window_layout_mode,
             // LAN LiveKit WSS Loopback Proxy
             proxy::proxy_start_wss,
@@ -214,6 +217,8 @@ fn main() {
             hotkeys::hotkeys_get_status,
             hotkeys::hotkeys_configure,
             hotkeys::hotkeys_stop,
+            // Opt-In Local Steam Game Activity Detection
+            steam::steam_detect_activity,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Campfire Desktop");
@@ -263,5 +268,56 @@ mod tests {
         assert!(!st.authorize("popout-1", "acc1", "ch2"));
         st.unregister("popout-1");
         assert!(st.get("popout-1").is_none());
+    }
+
+    #[test]
+    fn popout_stream_dimensions_and_kind_normalization() {
+        assert_eq!(windows::normalize_popout_kind("stream"), "stream");
+        assert_eq!(windows::normalize_popout_kind("dm"), "dm");
+        assert_eq!(windows::normalize_popout_kind("group_dm"), "group_dm");
+        assert_eq!(windows::normalize_popout_kind("bogus"), "channel");
+        assert_eq!(windows::popout_dimensions_for_kind("stream"), (960.0, 580.0, 480.0, 320.0));
+        assert_eq!(windows::popout_dimensions_for_kind("dm"), (520.0, 560.0, 340.0, 360.0));
+    }
+
+    #[test]
+    fn popout_stream_frame_validation_caps_and_checks_mime() {
+        assert!(windows::validate_stream_frame_data_url("data:image/jpeg;base64,/9j/4AAQ").is_ok());
+        assert!(windows::validate_stream_frame_data_url("data:image/png;base64,iVBORw0").is_ok());
+        assert!(windows::validate_stream_frame_data_url("data:image/svg+xml;base64,PHN2Zz4=").is_err());
+        assert!(windows::validate_stream_frame_data_url("https://evil.example/x.jpg").is_err());
+        let huge = format!("data:image/jpeg;base64,{}", "A".repeat(windows::MAX_STREAM_FRAME_BYTES));
+        assert!(windows::validate_stream_frame_data_url(&huge).is_err());
+    }
+
+    #[test]
+    fn popout_scope_entry_routes_stream_and_chat_separately() {
+        let st = campfire_tauri_core::store::PopoutScopeState::default();
+        st.register_entry(
+            "popout-chat".into(),
+            campfire_tauri_core::store::PopoutScopeEntry {
+                account_key: "acc1".into(),
+                channel_id: "ch1".into(),
+                kind: "channel".into(),
+                streamer_identity: None,
+            },
+        );
+        st.register_entry(
+            "popout-stream".into(),
+            campfire_tauri_core::store::PopoutScopeEntry {
+                account_key: "acc1".into(),
+                channel_id: "ch1".into(),
+                kind: "stream".into(),
+                streamer_identity: Some("alice".into()),
+            },
+        );
+        assert_eq!(
+            st.labels_for_scope("acc1", "ch1", Some("stream"), Some("alice")),
+            vec!["popout-stream".to_string()]
+        );
+        assert!(st
+            .labels_for_scope("acc1", "ch1", Some("stream"), Some("bob"))
+            .is_empty());
+        assert_eq!(st.get_entry("popout-stream").unwrap().kind, "stream");
     }
 }

@@ -27,6 +27,7 @@ import {
   IconImport,
   IconPanel,
   IconPaperclip,
+  IconPhone,
   IconPoll,
   IconPopout,
   IconSend,
@@ -82,6 +83,8 @@ interface ChatViewProps {
   onOpenPollModal: () => void;
   onOpenArchiveModal: () => void;
   onOpenFingerprint: () => void;
+  onStartAudioCall?: () => void;
+  onStartVideoCall?: () => void;
   onPopout: () => void;
 }
 
@@ -200,6 +203,8 @@ export function ChatView({
   onOpenPollModal,
   onOpenArchiveModal,
   onOpenFingerprint,
+  onStartAudioCall,
+  onStartVideoCall,
   onPopout,
 }: ChatViewProps) {
   const [draft, setDraft] = useState("");
@@ -377,6 +382,28 @@ export function ChatView({
           )}
         </div>
         <div className="chat-header-actions">
+          {(conversation.kind === "dm" || conversation.kind === "group_dm") && onStartAudioCall && (
+            <button
+              type="button"
+              className="icon-btn"
+              title="Start Audio Call (SFrame E2EE)"
+              aria-label="Start Audio Call"
+              onClick={onStartAudioCall}
+            >
+              <IconPhone size={16} />
+            </button>
+          )}
+          {(conversation.kind === "dm" || conversation.kind === "group_dm" || conversation.channelKind === "video" || conversation.channelKind === "voice") && onStartVideoCall && (
+            <button
+              type="button"
+              className="icon-btn"
+              title={conversation.kind === "channel" ? "Join Video Channel" : "Start Video Call (SFrame E2EE)"}
+              aria-label={conversation.kind === "channel" ? "Join Video Channel" : "Start Video Call"}
+              onClick={onStartVideoCall}
+            >
+              <IconVideo size={16} />
+            </button>
+          )}
           {conversation.kind === "dm" && conversation.peerUserId && (
             <button type="button" className="icon-btn" title="Safety Fingerprint" aria-label="Safety Fingerprint" onClick={onOpenFingerprint}>
               <IconShield size={16} />
@@ -409,7 +436,7 @@ export function ChatView({
         </div>
       )}
       {hasVerifyFailure && (
-        <div className="trust-banner unverified">
+        <div className="trust-banner unverified" role="alert">
           <span>One or more messages in this view failed signature verification.</span>
         </div>
       )}
@@ -561,6 +588,7 @@ export function ChatView({
                           key={opt.id}
                           type="button"
                           className={`poll-option-btn ${opt.votedByMe ? "selected" : ""}`}
+                          aria-pressed={opt.votedByMe}
                           disabled={parsed.poll!.closed}
                           onClick={() => void onVotePoll(parsed.poll!, opt.id)}
                         >
@@ -644,6 +672,7 @@ export function ChatView({
                   type="button"
                   className="msg-action-btn"
                   title="React"
+                  aria-label="Add reaction"
                   onClick={() => setReactTargetId(msg.message_id)}
                 >
                   +😊

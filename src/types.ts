@@ -11,6 +11,8 @@ export type ConnectionState =
 export type DisplayPresence = PresenceStatus | "offline" | "unknown";
 export type RetentionMode = "archive" | "disappearing" | "after_delivery";
 export type InspectorTab = "members" | "traces" | "search";
+export type InputMode = "voice_activity" | "push_to_talk";
+export type SteamActivityVisibility = "friends_only" | "server";
 
 export interface DesktopPreferences {
   theme_preset: string;
@@ -37,7 +39,17 @@ export interface DesktopPreferences {
   mute_sounds_when_dnd: boolean;
   input_device: string;
   output_device: string;
+  audio_input: string;
+  audio_output: string;
   video_device: string;
+  input_mode: InputMode;
+  ptt_binding: string;
+  mute_binding: string;
+  ptt_release_delay_ms: number;
+  steam_activity_enabled: boolean;
+  steam_activity_visibility: SteamActivityVisibility;
+  steam_activity_excluded_servers: string[];
+  steam_activity_hidden_app_ids: number[];
   unlock_mode: UnlockMode;
   sync_global_presence: boolean;
   global_presence: PresenceStatus;
@@ -69,7 +81,17 @@ export const DEFAULT_PREFERENCES: DesktopPreferences = {
   mute_sounds_when_dnd: true,
   input_device: "Default",
   output_device: "Default",
+  audio_input: "Default",
+  audio_output: "Default",
   video_device: "Default",
+  input_mode: "voice_activity",
+  ptt_binding: "",
+  mute_binding: "",
+  ptt_release_delay_ms: 150,
+  steam_activity_enabled: false,
+  steam_activity_visibility: "friends_only",
+  steam_activity_excluded_servers: [],
+  steam_activity_hidden_app_ids: [],
   unlock_mode: "os_keyring",
   sync_global_presence: true,
   global_presence: "online",
@@ -261,3 +283,87 @@ export interface TrustDisplayState {
   archived?: boolean;
   contactVerified?: boolean;
 }
+
+export interface RemoteActivity {
+  app_id: number;
+  title: string;
+  started_at?: string | null;
+}
+
+export interface IncomingCallInfo {
+  accountKey: string;
+  dmId: string;
+  callId: string;
+  callerId: string;
+  callerHandle: string;
+  callerName: string;
+  serverName: string;
+  callType: "audio" | "video";
+  isFederated: boolean;
+  isGroup: boolean;
+  hostDomain?: string;
+  hostApiBaseUrl?: string;
+}
+
+export interface ParticipantTile {
+  identity: string;
+  name: string;
+  isLocal: boolean;
+  isSpeaking: boolean;
+  muted: boolean;
+  camEnabled: boolean;
+  screenSharing: boolean;
+  screenWatched: boolean;
+  volume: number;
+  localMuted: boolean;
+  videoTrack: MediaStreamTrack | null;
+  screenTrack: MediaStreamTrack | null;
+  audioTrack: MediaStreamTrack | null;
+  screenAudioTrack?: MediaStreamTrack | null;
+}
+
+export interface MediaState {
+  status: "idle" | "connecting" | "connected" | "error";
+  mode: "channel" | "dm_call" | null;
+  accountKey: string | null;
+  channelId: string | null;
+  dmId: string | null;
+  callId: string | null;
+  title: string;
+  e2eeActive: boolean;
+  e2eeBlockedReason: string | null;
+  error: string | null;
+  micEnabled: boolean;
+  deafened: boolean;
+  camEnabled: boolean;
+  screenSharing: boolean;
+  screenPreset: "720p30" | "1080p60";
+  spotlightIdentity: string | null;
+  inputMode: InputMode;
+  pttPressed: boolean;
+  isFederated: boolean;
+  participants: ParticipantTile[];
+}
+
+export const INITIAL_MEDIA_STATE: MediaState = {
+  status: "idle",
+  mode: null,
+  accountKey: null,
+  channelId: null,
+  dmId: null,
+  callId: null,
+  title: "",
+  e2eeActive: false,
+  e2eeBlockedReason: null,
+  error: null,
+  micEnabled: true,
+  deafened: false,
+  camEnabled: false,
+  screenSharing: false,
+  screenPreset: "720p30",
+  spotlightIdentity: null,
+  inputMode: "voice_activity",
+  pttPressed: false,
+  isFederated: false,
+  participants: [],
+};

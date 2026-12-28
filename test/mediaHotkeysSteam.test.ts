@@ -1,0 +1,976 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { HotkeyService, normalizeHotkeyStatus } from "../src/services/hotkeyService.ts";
+import {
+  LiveKitJsMediaTransport,
+  clampVolume,
+  shouldUseWssProxy,
+  validateSframeMek,
+  type LiveKitLikeModule,
+  type LiveKitLikeParticipant,
+  type LiveKitLikePublication,
+  type LiveKitLikeRoom,
+} from "../src/services/mediaTransport.ts";
+import {
+  SteamPresenceService,
+  isServerExcluded,
+  mapSteamVisibilityToWire,
+  sanitizeHiddenAppIds,
+} from "../src/services/steamPresence.ts";
+
+function makeFakeRoom(remoteParticipants: LiveKitLikeParticipant[] = []): {
+  room: LiveKitLikeRoom;
+  handlers: Map<string, Array<(...args: any[]) => void>>;
+  calls: string[];
+} {
+  const handlers = new Map<string, Array<(...args: any[]) => void>>();
+  const calls: string[] = [];
+  const localParticipant = {
+    identity: "me",
+    name: "Me",
+    isMicrophoneEnabled: true,
+    isCameraEnabled: false,
+    isScreenShareEnabled: false,
+    trackPublications: new Map<string, LiveKitLikePublication>(),
+    async setMicrophoneEnabled(enabled: boolean) {
+      calls.push(`mic:${enabled}`);
+      localParticipant.isMicrophoneEnabled = enabled;
+    },
+    async setCameraEnabled(enabled: boolean) {
+      calls.push(`cam:${enabled}`);
+      localParticipant.isCameraEnabled = enabled;
+    },
+    async publishTrack(_track: MediaStreamTrack, opts?: Record<string, unknown>) {
+      calls.push(`publish:${String(opts?.source ?? "")}`);
+    },
+    async unpublishTrack(_track: MediaStreamTrack) {
+      calls.push("unpublish");
+    },
+  };
+
+  const remoteMap = new Map<string, LiveKitLikeParticipant>(
+    remoteParticipants.map((p) => [p.identity, p]),
+  );
+
+  const room: LiveKitLikeRoom = {
+    localParticipant,
+    remoteParticipants: remoteMap,
+    on(event, listener) {
+      const list = handlers.get(event) ?? [];
+      list.push(listener);
+      handlers.set(event, list);
+      return room;
+    },
+    async connect(url, token) {
+      calls.push(`connect:${url}:${token}`);
+    },
+    async disconnect() {
+      calls.push("disconnect");
+    },
+    async setE2EEEnabled(enabled) {
+      calls.push(`e2ee:${enabled}`);
+    },
+    async switchActiveDevice(kind, deviceId) {
+      calls.push(`switch:${kind}:${deviceId}`);
+    },
+  };
+
+  return { room, handlers, calls };
+}
+
+function makeFakeLk(opts: {
+  e2eeSupported: boolean;
+  room?: LiveKitLikeRoom;
+  onSetKey?: (buf: ArrayBufferLike) => void;
+  connectThrows?: Error;
+}): LiveKitLikeModule {
+  return {
+    isE2EESupported: () => opts.e2eeSupported,
+    ExternalE2EEKeyProvider: class {
+      async setKey(key: ArrayBufferLike) {
+        opts.onSetKey?.(key);
+      }
+    },
+    Room: class {
+      constructor() {
+        const r = opts.room ?? makeFakeRoom().room;
+        if (opts.connectThrows) {
+          const orig = r.connect.bind(r);
+          r.connect = async () => {
+            await orig("", "");
+            throw opts.connectThrows;
+          };
+        }
+        return r as any;
+      }
+    } as any,
+    RoomEvent: {
+      ParticipantConnected: "participantConnected",
+      ParticipantDisconnected: "participantDisconnected",
+      TrackSubscribed: "trackSubscribed",
+      TrackUnsubscribed: "trackUnsubscribed",
+      TrackPublished: "trackPublished",
+      TrackUnpublished: "trackUnpublished",
+      TrackMuted: "trackMuted",
+      TrackUnmuted: "trackUnmuted",
+      LocalTrackPublished: "localTrackPublished",
+      LocalTrackUnpublished: "localTrackUnpublished",
+      ActiveSpeakersChanged: "activeSpeakersChanged",
+      Disconnected: "disconnected",
+    },
+    Track: {
+      Source: {
+        Camera: "camera",
+        ScreenShare: "screen_share",
+        ScreenShareAudio: "screen_share_audio",
+      },
+    },
+  };
+}
+
+function makeFakeWorker(): Worker {
+  return { terminate() {} } as unknown as Worker;
+}
+
+function makeFakeTrack(id: string, kind: "video" | "audio"): {
+  track: MediaStreamTrack;
+  fireEnded: () => void;
+  stopped: () => boolean;
+} {
+  let isStopped = false;
+  const listeners = new Map<string, Array<() => void>>();
+  const track = {
+    id,
+    kind,
+    stop() {
+      isStopped = true;
+    },
+    addEventListener(name: string, fn: () => void) {
+      const list = listeners.get(name) ?? [];
+      list.push(fn);
+      listeners.set(name, list);
+    },
+    removeEventListener(name: string, fn: () => void) {
+      const list = listeners.get(name) ?? [];
+      listeners.set(
+        name,
+        list.filter((item) => item !== fn),
+      );
+    },
+  } as unknown as MediaStreamTrack;
+  return {
+    track,
+    fireEnded() {
+      for (const fn of listeners.get("ended") ?? []) fn();
+    },
+    stopped: () => isStopped,
+  };
+}
+
+test("media helpers clamp volume, validate 32-byte MEK, and gate WSS proxy", () => {
+  assert.equal(clampVolume(-0.5), 0);
+  assert.equal(clampVolume(1.35), 1.35);
+  assert.equal(clampVolume(5), 2);
+  assert.equal(clampVolume(Number.NaN), 1);
+
+  assert.equal(validateSframeMek(null), false);
+  assert.equal(validateSframeMek(new Uint8Array(16)), false);
+  assert.equal(validateSframeMek(new Uint8Array(32)), true);
+
+  assert.equal(shouldUseWssProxy("-----BEGIN CERT-----", "wss://lan.local/rtc"), true);
+  assert.equal(shouldUseWssProxy("-----BEGIN CERT-----", "ws://lan.local/rtc"), false);
+  assert.equal(shouldUseWssProxy(null, "wss://pub.example/rtc"), false);
+  assert.equal(shouldUseWssProxy("-----BEGIN CERT-----", "https://lan.local"), false);
+});
+
+test("MediaTransport fails closed when E2EE unsupported or MEK invalid", async () => {
+  let proxyStarted = false;
+  const t1 = new LiveKitJsMediaTransport({
+    lkLoader: async () => makeFakeLk({ e2eeSupported: false }),
+    proxyOps: {
+      startWss: async () => {
+        proxyStarted = true;
+        return { proxy_id: "p1", local_ws_url: "ws://127.0.0.1:9999" };
+      },
+      stopWss: async () => {},
+    },
+    createWorker: () => null,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+  });
+
+  const goodMek = new Uint8Array(32).fill(7);
+  await assert.rejects(
+    t1.connect({
+      mode: "channel",
+      accountKey: "acc1",
+      channelId: "ch1",
+      title: "Lounge",
+      serverUrl: "https://example.org",
+      caPem: "CERT",
+      livekitUrl: "wss://example.org/lk",
+      token: "tok",
+      mek: goodMek,
+    }),
+    /SFrame E2EE/i,
+  );
+  assert.equal(proxyStarted, false);
+  assert.equal(t1.getState().status, "error");
+  assert.ok(t1.getState().e2eeBlockedReason);
+  assert.ok(goodMek.every((b) => b === 0));
+
+  const badMek = new Uint8Array(12).fill(9);
+  const t2 = new LiveKitJsMediaTransport({
+    lkLoader: async () => makeFakeLk({ e2eeSupported: true }),
+    createWorker: () => null,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+  });
+  await assert.rejects(
+    t2.connect({
+      mode: "channel",
+      accountKey: "acc1",
+      channelId: "ch1",
+      title: "Lounge",
+      serverUrl: "https://example.org",
+      livekitUrl: "wss://example.org/lk",
+      token: "tok",
+      mek: badMek,
+    }),
+    /32-byte SFrame MEK/i,
+  );
+  assert.ok(badMek.every((b) => b === 0));
+});
+
+test("MediaTransport zeroes MEK, manages proxy teardown, opt-in screen share, and calls leaveChannel/stopStream", async () => {
+  const screenFake = makeFakeTrack("scr-1", "video");
+  const subChanges: boolean[] = [];
+  const remote: LiveKitLikeParticipant = {
+    identity: "peer-1",
+    name: "Alice",
+    isMicrophoneEnabled: true,
+    isScreenShareEnabled: true,
+    trackPublications: new Map<string, LiveKitLikePublication>([
+      [
+        "pub-scr",
+        {
+          kind: "video",
+          source: "screen_share",
+          track: { mediaStreamTrack: screenFake.track, kind: "video" },
+          setSubscribed: (s: boolean) => subChanges.push(s),
+        },
+      ],
+    ]),
+  };
+
+  const { room, calls } = makeFakeRoom([remote]);
+  const proxyEvents: string[] = [];
+  const apiEvents: string[] = [];
+  let setKeyBytesLen = 0;
+
+  const transport = new LiveKitJsMediaTransport({
+    lkLoader: async () =>
+      makeFakeLk({
+        e2eeSupported: true,
+        room,
+        onSetKey: (buf) => {
+          setKeyBytesLen = buf.byteLength;
+        },
+      }),
+    proxyOps: {
+      startWss: async () => {
+        proxyEvents.push("start");
+        return { proxy_id: "px-42", local_ws_url: "ws://127.0.0.1:4242" };
+      },
+      stopWss: async (pid) => {
+        proxyEvents.push(`stop:${pid}`);
+      },
+    },
+    getDisplayMedia: async () =>
+      ({
+        getVideoTracks: () => [screenFake.track],
+        getAudioTracks: () => [],
+        getTracks: () => [screenFake.track],
+      }) as unknown as MediaStream,
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+    enumerateNavigatorDevices: async () => [],
+    audioOutputOps: { listOutputs: async () => [], applyOutput: async () => 0 },
+  });
+
+  const mek = new Uint8Array(32).fill(0xab);
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch-video",
+    title: "Watch Party",
+    serverUrl: "https://lan.local",
+    caPem: "-----BEGIN CERTIFICATE-----\nabc",
+    livekitUrl: "wss://lan.local/rtc",
+    token: "jwt-1",
+    mek,
+    roomApi: {
+      leaveChannel: async (cid) => {
+        apiEvents.push(`leave:${cid}`);
+      },
+      startStream: async (cid) => {
+        apiEvents.push(`startStream:${cid}`);
+      },
+      stopStream: async (cid) => {
+        apiEvents.push(`stopStream:${cid}`);
+      },
+    },
+  });
+
+  assert.equal(setKeyBytesLen, 32);
+  assert.ok(mek.every((b) => b === 0), "MEK must be zeroed in finally");
+  assert.ok(calls.includes("e2ee:true"));
+  assert.deepEqual(proxyEvents, ["start"]);
+
+  // Remote screen share defaults to watched=false (opt-in!)
+  const peerTile = transport.getState().participants.find((p) => p.identity === "peer-1");
+  assert.ok(peerTile);
+  assert.equal(peerTile.screenSharing, true);
+  assert.equal(peerTile.screenWatched, false);
+  assert.equal(peerTile.screenTrack, null);
+  assert.equal(subChanges[0], false);
+
+  // Per-participant volume clamped to 0..2
+  transport.setParticipantVolume("peer-1", 3.5);
+  assert.equal(
+    transport.getState().participants.find((p) => p.identity === "peer-1")?.volume,
+    2,
+  );
+  transport.setParticipantVolume("peer-1", -1);
+  assert.equal(
+    transport.getState().participants.find((p) => p.identity === "peer-1")?.volume,
+    0,
+  );
+
+  // Start watching stream
+  transport.setScreenWatched("peer-1", true);
+  assert.equal(
+    transport.getState().participants.find((p) => p.identity === "peer-1")?.screenWatched,
+    true,
+  );
+  assert.equal(subChanges[subChanges.length - 1], true);
+
+  // Start local screen share & disconnect -> calls stopStream, leaveChannel, stopWss
+  const started = await transport.startScreenShare({ preset: "720p30" });
+  assert.equal(started, true);
+  assert.ok(apiEvents.includes("startStream:ch-video"));
+
+  await transport.disconnect();
+  assert.ok(apiEvents.includes("stopStream:ch-video"));
+  assert.ok(apiEvents.includes("leave:ch-video"));
+  assert.deepEqual(proxyEvents, ["start", "stop:px-42"]);
+  assert.equal(screenFake.stopped(), true);
+});
+
+test("MediaTransport stops LAN proxy on connect error", async () => {
+  const { room } = makeFakeRoom();
+  const proxyEvents: string[] = [];
+  const transport = new LiveKitJsMediaTransport({
+    lkLoader: async () =>
+      makeFakeLk({
+        e2eeSupported: true,
+        room,
+        connectThrows: new Error("SFU unreachable"),
+      }),
+    proxyOps: {
+      startWss: async () => {
+        proxyEvents.push("start");
+        return { proxy_id: "px-err", local_ws_url: "ws://127.0.0.1:4343" };
+      },
+      stopWss: async (pid) => {
+        proxyEvents.push(`stop:${pid}`);
+      },
+    },
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+  });
+
+  const mek = new Uint8Array(32).fill(5);
+  await assert.rejects(
+    transport.connect({
+      mode: "dm_call",
+      accountKey: "acc1",
+      channelId: "dm1",
+      dmId: "dm1",
+      callId: "c1",
+      title: "Alice",
+      serverUrl: "https://lan.local",
+      caPem: "CERT",
+      livekitUrl: "wss://lan.local/rtc",
+      token: "t",
+      mek,
+    }),
+    /SFU unreachable/,
+  );
+  assert.deepEqual(proxyEvents, ["start", "stop:px-err"]);
+  assert.ok(mek.every((b) => b === 0));
+});
+
+test("HotkeyService handles PTT press, 150ms release delay, re-press cancel, mute toggle, and cleanup", async () => {
+  const events: string[] = [];
+  let listenerFn: ((ev: { payload: { action: string; pressed: boolean } }) => void) | null = null;
+  let nextTimerId = 1;
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+
+  const svc = new HotkeyService({
+    invokeFn: async (cmd) => {
+      events.push(`invoke:${cmd}`);
+      return {
+        backend: "wayland-portal",
+        active: cmd === "hotkeys_configure",
+        ptt_binding: "Ctrl+Space",
+        mute_binding: "Ctrl+Shift+M",
+        error: null,
+      } as any;
+    },
+    listenFn: async (_ev, handler) => {
+      listenerFn = handler;
+      return () => {
+        events.push("unlisten");
+        listenerFn = null;
+      };
+    },
+    setTimeoutFn: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimeoutFn: (id) => {
+      timers.delete(id as unknown as number);
+    },
+    onPttMicChange: (enabled, pressed) => {
+      events.push(`ptt:${enabled}:${pressed}`);
+    },
+    onMuteToggle: () => {
+      events.push("mute:toggle");
+    },
+  });
+
+  const st = await svc.configure({
+    enabled: true,
+    inputMode: "push_to_talk",
+    pttBinding: "Ctrl+Space",
+    muteBinding: "Ctrl+Shift+M",
+    pttReleaseDelayMs: 150,
+  });
+  assert.equal(st.backend, "wayland-portal");
+  assert.equal(st.active, true);
+  assert.ok(listenerFn);
+
+  // Press -> immediate mic open
+  listenerFn!({ payload: { action: "ptt", pressed: true } });
+  assert.deepEqual(events.slice(-1), ["ptt:true:true"]);
+
+  // Release -> delayed 150ms, not immediately muted
+  listenerFn!({ payload: { action: "ptt", pressed: false } });
+  assert.equal(timers.size, 1);
+  const firstTimer = [...timers.entries()][0];
+  assert.equal(firstTimer[1].ms, 150);
+
+  // Re-press before delay expires -> cancels pending timer
+  listenerFn!({ payload: { action: "ptt", pressed: true } });
+  assert.equal(timers.size, 0);
+
+  // Release again and let timer fire -> mutes
+  listenerFn!({ payload: { action: "ptt", pressed: false } });
+  assert.equal(timers.size, 1);
+  const [secondId, second] = [...timers.entries()][0];
+  timers.delete(secondId);
+  second.fn();
+  assert.deepEqual(events.slice(-1), ["ptt:false:false"]);
+
+  // Mute toggle fires on pressed=true only
+  listenerFn!({ payload: { action: "mute", pressed: false } });
+  listenerFn!({ payload: { action: "mute", pressed: true } });
+  assert.equal(events.filter((e) => e === "mute:toggle").length, 1);
+
+  // Disable / dispose cancels pending timers & unlistens
+  listenerFn!({ payload: { action: "ptt", pressed: false } });
+  assert.equal(timers.size, 1);
+  svc.dispose();
+  assert.equal(timers.size, 0);
+  assert.ok(events.includes("unlisten"));
+  assert.ok(events.includes("invoke:hotkeys_stop"));
+
+  assert.equal(
+    normalizeHotkeyStatus({
+      backend: "x11-xinput2",
+      active: true,
+      ptt_binding: "Mouse4",
+      mute_binding: null,
+      error: null,
+    }).backend,
+    "x11-xinput2",
+  );
+});
+
+test("SteamPresenceService is OFF by default, sends only on change, respects exclusions/hidden IDs, and clears on exit/disable", async () => {
+  let detectCalls = 0;
+  let lastHiddenIds: number[] = [];
+  let fakeDetected: { app_id: number; title: string } | null = null;
+  let intervalCb: (() => void) | null = null;
+  const sent: Array<{ ak: string; title: string; vis: string }> = [];
+  const cleared: string[] = [];
+
+  const svc = new SteamPresenceService({
+    detectFn: async (hidden) => {
+      detectCalls += 1;
+      lastHiddenIds = hidden;
+      return fakeDetected;
+    },
+    getAccounts: () => [
+      { accountKey: "acc-main", serverUrl: "https://main.example", connected: true },
+      { accountKey: "acc-work", serverUrl: "https://work.example", connected: true },
+    ],
+    sendActivity: (ak, act, vis) => {
+      sent.push({ ak, title: act.title, vis });
+    },
+    clearActivity: (ak) => {
+      cleared.push(ak);
+    },
+    setIntervalFn: (fn) => {
+      intervalCb = fn;
+      return 1 as unknown as ReturnType<typeof setInterval>;
+    },
+    clearIntervalFn: () => {
+      intervalCb = null;
+    },
+    nowIso: () => "2026-12-28T12:00:00Z",
+  });
+
+  // Strictly OFF by default -> zero IPC calls
+  svc.updateConfig({
+    enabled: false,
+    visibility: "friends_only",
+    excludedServers: [],
+    hiddenAppIds: [570],
+  });
+  await svc.pollOnce();
+  assert.equal(detectCalls, 0);
+  assert.equal(intervalCb, null);
+
+  // Enable with excluded server & hidden app IDs
+  fakeDetected = { app_id: 1091500, title: "Cyberpunk 2077" };
+  svc.updateConfig({
+    enabled: true,
+    visibility: "server",
+    excludedServers: ["acc-work"],
+    hiddenAppIds: [570, -1, 570, 730],
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(detectCalls, 1);
+  assert.deepEqual(lastHiddenIds, [570, 730]);
+  assert.deepEqual(sent, [{ ak: "acc-main", title: "Cyberpunk 2077", vis: "all_communities" }]);
+
+  // Polling same game again must NOT re-send
+  await svc.pollOnce();
+  assert.equal(sent.length, 1);
+
+  // Game exit -> immediately clears
+  fakeDetected = null;
+  await svc.pollOnce();
+  assert.deepEqual(cleared, ["acc-main"]);
+
+  // Detect new game then disable -> clears immediately and stops timer
+  fakeDetected = { app_id: 400, title: "Portal" };
+  await svc.pollOnce();
+  assert.equal(sent.length, 2);
+  svc.updateConfig({
+    enabled: false,
+    visibility: "friends_only",
+    excludedServers: [],
+    hiddenAppIds: [],
+  });
+  assert.equal(intervalCb, null);
+  assert.deepEqual(cleared, ["acc-main", "acc-main"]);
+
+  assert.deepEqual(sanitizeHiddenAppIds([10, 0, -5, 10, "42", Number.NaN]), [10, 42]);
+  assert.equal(mapSteamVisibilityToWire("server"), "all_communities");
+  assert.equal(mapSteamVisibilityToWire("friends_only"), "friends_only");
+  assert.equal(
+    isServerExcluded({ accountKey: "a", serverUrl: "https://x.test/", connected: true }, ["https://x.test"]),
+    true,
+  );
+});
+
+test("MediaTransport fails closed on null or throwing E2EE worker and zeroes MEK on lkLoader failure", async () => {
+  for (const workerFactory of [
+    () => null,
+    () => {
+      throw new Error("worker boom");
+    },
+  ]) {
+    let connected = false;
+    const { room } = makeFakeRoom();
+    const origConnect = room.connect.bind(room);
+    room.connect = async (u, t) => {
+      connected = true;
+      await origConnect(u, t);
+    };
+    const transport = new LiveKitJsMediaTransport({
+      lkLoader: async () => makeFakeLk({ e2eeSupported: true, room }),
+      createWorker: workerFactory,
+      createAudioContext: () => null,
+      createAudioElement: () => null,
+    });
+    const mek = new Uint8Array(32).fill(0x5a);
+    await assert.rejects(
+      transport.connect({
+        mode: "channel",
+        accountKey: "acc1",
+        channelId: "ch1",
+        title: "Voice",
+        serverUrl: "https://example.org",
+        livekitUrl: "wss://example.org/lk",
+        token: "tok",
+        mek,
+      }),
+      /encryption worker/i,
+    );
+    assert.equal(connected, false);
+    assert.equal(transport.getState().e2eeActive, false);
+    assert.ok(transport.getState().e2eeBlockedReason);
+    assert.ok(mek.every((b) => b === 0));
+  }
+
+  const loaderMek = new Uint8Array(32).fill(0x77);
+  const tLoader = new LiveKitJsMediaTransport({
+    lkLoader: async () => {
+      throw new Error("dynamic import failed");
+    },
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+  });
+  await assert.rejects(
+    tLoader.connect({
+      mode: "channel",
+      accountKey: "acc1",
+      channelId: "ch1",
+      title: "Voice",
+      serverUrl: "https://example.org",
+      livekitUrl: "wss://example.org/lk",
+      token: "tok",
+      mek: loaderMek,
+    }),
+    /dynamic import failed/,
+  );
+  assert.ok(loaderMek.every((b) => b === 0));
+});
+
+test("MediaTransport uses one shared AudioContext, deduplicates setSubscribed, and skips home CA proxy for federated calls", async () => {
+  let ctxCreated = 0;
+  let ctxClosed = 0;
+  const fakeCtx = {
+    state: "running",
+    destination: {},
+    createMediaStreamSource: () => ({ connect() {}, disconnect() {} }),
+    createGain: () => ({ gain: { value: 1 }, connect() {}, disconnect() {} }),
+    resume: async () => {},
+    close: async () => {
+      ctxClosed += 1;
+    },
+  } as unknown as AudioContext;
+
+  const a1 = makeFakeTrack("a1", "audio");
+  const a2 = makeFakeTrack("a2", "audio");
+  const subCalls: string[] = [];
+  const makePub = (id: string, track: MediaStreamTrack): LiveKitLikePublication => {
+    const pub: LiveKitLikePublication = {
+      kind: "audio",
+      track: { mediaStreamTrack: track, kind: "audio" },
+      isSubscribed: false,
+      setSubscribed(val: boolean) {
+        subCalls.push(`${id}:${val}`);
+        pub.isSubscribed = val;
+      },
+    };
+    return pub;
+  };
+
+  const remote1: LiveKitLikeParticipant = {
+    identity: "p1",
+    name: "One",
+    trackPublications: new Map([["m1", makePub("m1", a1.track)]]),
+  };
+  const remote2: LiveKitLikeParticipant = {
+    identity: "p2",
+    name: "Two",
+    trackPublications: new Map([["m2", makePub("m2", a2.track)]]),
+  };
+
+  const { room } = makeFakeRoom([remote1, remote2]);
+  let proxyStarted = false;
+  const transport = new LiveKitJsMediaTransport({
+    lkLoader: async () => makeFakeLk({ e2eeSupported: true, room }),
+    proxyOps: {
+      startWss: async () => {
+        proxyStarted = true;
+        return { proxy_id: "px-fed", local_ws_url: "ws://127.0.0.1:9999" };
+      },
+      stopWss: async () => {},
+    },
+    createWorker: makeFakeWorker,
+    createAudioContext: () => {
+      ctxCreated += 1;
+      return fakeCtx;
+    },
+    createAudioElement: () => null,
+  });
+
+  const origMediaStream = (globalThis as any).MediaStream;
+  (globalThis as any).MediaStream = class {
+    tracks: MediaStreamTrack[];
+    constructor(tracks: MediaStreamTrack[]) {
+      this.tracks = tracks;
+    }
+  };
+  try {
+    await transport.connect({
+      mode: "dm_call",
+      accountKey: "acc1",
+      channelId: "dm1",
+      dmId: "dm1",
+      callId: "c1",
+      title: "Fed Call",
+      serverUrl: "https://lan.local",
+      caPem: "HOME-CA-PEM",
+      livekitUrl: "wss://foreign.example/rtc",
+      token: "t",
+      mek: new Uint8Array(32).fill(1),
+      isFederated: true,
+    });
+    assert.equal(proxyStarted, false, "Must not use home custom-CA proxy for federated host");
+    assert.equal(ctxCreated, 1, "Must share a single AudioContext across remote participants");
+    assert.deepEqual(subCalls, ["m1:true", "m2:true"]);
+
+    // Subsequent syncs must NOT re-call setSubscribed when already matching.
+    transport.setParticipantVolume("p1", 0.5);
+    transport.setParticipantVolume("p2", 0.8);
+    assert.deepEqual(subCalls, ["m1:true", "m2:true"]);
+
+    await transport.disconnect();
+    assert.equal(ctxClosed, 1);
+  } finally {
+    if (origMediaStream === undefined) delete (globalThis as any).MediaStream;
+    else (globalThis as any).MediaStream = origMediaStream;
+  }
+});
+
+test("MediaTransport cleans up tracks if startStream throws and ignores stale ended events", async () => {
+  const first = makeFakeTrack("scr-first", "video");
+  const second = makeFakeTrack("scr-second", "video");
+  const bad = makeFakeTrack("scr-bad", "video");
+  let nextStream = first;
+  let shouldFailStartStream = false;
+
+  const { room } = makeFakeRoom();
+  const transport = new LiveKitJsMediaTransport({
+    lkLoader: async () => makeFakeLk({ e2eeSupported: true, room }),
+    getDisplayMedia: async () => {
+      const picked = nextStream;
+      return {
+        getVideoTracks: () => [picked.track],
+        getAudioTracks: () => [],
+        getTracks: () => [picked.track],
+      } as unknown as MediaStream;
+    },
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+  });
+
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Lounge",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://example.org/lk",
+    token: "tok",
+    mek: new Uint8Array(32).fill(3),
+    roomApi: {
+      startStream: async () => {
+        if (shouldFailStartStream) throw new Error("stream quota exceeded");
+      },
+      stopStream: async () => {},
+    },
+  });
+
+  assert.equal(await transport.startScreenShare(), true);
+  assert.equal(transport.getState().screenSharing, true);
+
+  // Switching to a second share succeeds and replaces first; stale ended on first must NOT stop second.
+  nextStream = second;
+  assert.equal(await transport.startScreenShare(), true);
+  assert.equal(first.stopped(), true);
+  first.fireEnded();
+  assert.equal(transport.getState().screenSharing, true);
+  assert.equal(second.stopped(), false);
+
+  // If startStream throws for a new share, the new stream's tracks are stopped immediately.
+  nextStream = bad;
+  shouldFailStartStream = true;
+  await assert.rejects(transport.startScreenShare(), /stream quota exceeded/);
+  assert.equal(bad.stopped(), true);
+  await transport.disconnect();
+});
+
+test("HotkeyService fails safe to muted on stop, dispose, error, mode switch, and rejects stale configure", async () => {
+  const micEvents: string[] = [];
+  let resolveSlow!: (v: any) => void;
+  let listenerFn: ((ev: { payload: { action: string; pressed: boolean } }) => void) | null = null;
+  let failConfigure = false;
+  let holdConfigure = false;
+
+  const svc = new HotkeyService({
+    invokeFn: async (cmd) => {
+      if (cmd === "hotkeys_configure") {
+        if (failConfigure) throw new Error("portal denied");
+        if (holdConfigure) {
+          return await new Promise((resolve) => {
+            resolveSlow = resolve;
+          });
+        }
+        return { backend: "wayland-portal", active: true, ptt_binding: "F8", mute_binding: null, error: null } as any;
+      }
+      return { backend: "none", active: false, ptt_binding: null, mute_binding: null, error: null } as any;
+    },
+    listenFn: async (_ev, handler) => {
+      listenerFn = handler;
+      return () => {};
+    },
+    onPttMicChange: (enabled, pressed) => {
+      micEvents.push(`${enabled}:${pressed}`);
+    },
+  });
+
+  await svc.configure({ enabled: true, inputMode: "push_to_talk", pttBinding: "F8" });
+  listenerFn!({ payload: { action: "ptt", pressed: true } });
+  assert.equal(svc.isPttPressed(), true);
+
+  // Mode switch out of PTT while held -> fail-safe mute
+  await svc.configure({ enabled: true, inputMode: "voice_activity", pttBinding: "F8" });
+  assert.equal(svc.isPttPressed(), false);
+  assert.equal(micEvents.pop(), "false:false");
+
+  // stop() while held -> fail-safe mute
+  await svc.configure({ enabled: true, inputMode: "push_to_talk", pttBinding: "F8" });
+  listenerFn!({ payload: { action: "ptt", pressed: true } });
+  await svc.stop();
+  assert.equal(svc.isPttPressed(), false);
+  assert.equal(micEvents.pop(), "false:false");
+
+  // configure() error while held -> fail-safe mute
+  await svc.configure({ enabled: true, inputMode: "push_to_talk", pttBinding: "F8" });
+  listenerFn!({ payload: { action: "ptt", pressed: true } });
+  failConfigure = true;
+  await svc.configure({ enabled: true, inputMode: "push_to_talk", pttBinding: "F9" });
+  failConfigure = false;
+  assert.equal(svc.isPttPressed(), false);
+  assert.equal(micEvents.pop(), "false:false");
+
+  // Stale in-flight configure() finishing after stop() must NOT overwrite status to active
+  holdConfigure = true;
+  const inflight = svc.configure({ enabled: true, inputMode: "push_to_talk", pttBinding: "F10" });
+  await new Promise((r) => setTimeout(r, 0));
+  await svc.stop();
+  resolveSlow({ backend: "wayland-portal", active: true, ptt_binding: "F10", mute_binding: null, error: null });
+  await inflight;
+  assert.equal(svc.getStatus().active, false);
+
+  // dispose() while held -> fail-safe mute
+  holdConfigure = false;
+  await svc.configure({ enabled: true, inputMode: "push_to_talk", pttBinding: "F8" });
+  listenerFn!({ payload: { action: "ptt", pressed: true } });
+  svc.dispose();
+  assert.equal(svc.isPttPressed(), false);
+  assert.equal(micEvents.pop(), "false:false");
+});
+
+test("SteamPresenceService normalizes URLs, discards stale polls, and checks sendActivity boolean return", async () => {
+  assert.equal(
+    isServerExcluded(
+      { accountKey: "a2", serverUrl: "https://chat.example.org:443/api", connected: true },
+      ["https://chat.example.org./"],
+    ),
+    true,
+  );
+  assert.equal(
+    isServerExcluded(
+      { accountKey: "a3", serverUrl: "http://lan.local:80/v1", connected: true },
+      ["http://lan.local"],
+    ),
+    true,
+  );
+  assert.equal(
+    isServerExcluded(
+      { accountKey: "a4", serverUrl: "https://chat.example.org:8443", connected: true },
+      ["https://chat.example.org"],
+    ),
+    false,
+  );
+
+  let resolvePoll!: (v: { app_id: number; title: string } | null) => void;
+  let sendAttempts = 0;
+  let acceptSend = false;
+  const sentTitles: string[] = [];
+
+  const svc = new SteamPresenceService({
+    detectFn: () =>
+      new Promise((resolve) => {
+        resolvePoll = resolve;
+      }),
+    getAccounts: () => [
+      { accountKey: "acc1", serverUrl: "https://main.example", connected: true },
+    ],
+    sendActivity: (_ak, act) => {
+      sendAttempts += 1;
+      if (!acceptSend) return false;
+      sentTitles.push(act.title);
+      return true;
+    },
+    setIntervalFn: () => 1 as unknown as ReturnType<typeof setInterval>,
+    clearIntervalFn: () => {},
+  });
+
+  // Start slow poll, then hide app_id before it resolves -> stale poll must be discarded.
+  svc.updateConfig({
+    enabled: true,
+    visibility: "friends_only",
+    excludedServers: [],
+    hiddenAppIds: [],
+  });
+  svc.updateConfig({
+    enabled: true,
+    visibility: "friends_only",
+    excludedServers: [],
+    hiddenAppIds: [570],
+  });
+  resolvePoll({ app_id: 570, title: "Dota 2" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(sendAttempts, 0);
+
+  // When sendActivity returns false, account is NOT marked sent so next poll retries.
+  const pollP1 = svc.pollOnce();
+  resolvePoll({ app_id: 400, title: "Portal\r\nFake" });
+  await pollP1;
+  assert.equal(sendAttempts, 1);
+  assert.equal(sentTitles.length, 0);
+
+  acceptSend = true;
+  const pollP2 = svc.pollOnce();
+  resolvePoll({ app_id: 400, title: "Portal\r\nFake" });
+  await pollP2;
+  assert.equal(sendAttempts, 2);
+  assert.deepEqual(sentTitles, ["Portal Fake"]);
+  svc.dispose();
+});

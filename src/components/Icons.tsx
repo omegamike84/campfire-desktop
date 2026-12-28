@@ -199,3 +199,104 @@ export function IconDownload({ size, className }: IconProps) {
     </svg>
   );
 }
+
+export function IconPhone({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.8 19.8 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92Z" />
+    </svg>
+  );
+}
+
+export function IconPhoneOff({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.8 19.8 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91" />
+      <path d="m2 2 20 20" />
+    </svg>
+  );
+}
+
+export function IconMic({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+      <path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3M8 22h8" />
+    </svg>
+  );
+}
+
+export function IconMicOff({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="M12 19v3M8 22h8M19 10v2a7 7 0 0 1-.66 3M5 10v2a7 7 0 0 0 11.12 5.66" />
+      <path d="M9 5a3 3 0 0 1 6 0v3.5M9 9.5V12a3 3 0 0 0 4.24 2.74" />
+      <path d="m2 2 20 20" />
+    </svg>
+  );
+}
+
+export function IconVideoOff({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="M10.66 6H14a2 2 0 0 1 2 2v2.34l5-3V17l-1.5-.9M16 16a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h1" />
+      <path d="m2 2 20 20" />
+    </svg>
+  );
+}
+
+export function IconScreenShare({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <rect x="2" y="3" width="20" height="14" rx="2" />
+      <path d="M8 21h8M12 17v4M9 11l3-3 3 3M12 8v6" />
+    </svg>
+  );
+}
+
+export function IconHeadphonesOff({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="M3 14v-3a9 9 0 0 1 13.73-7.66M21 14v-3a9 9 0 0 0-.77-3.65" />
+      <path d="M21 16v1a2 2 0 0 1-2 2h-1v-4h3ZM3 14h3v4H5a2 2 0 0 1-2-2v-2Z" />
+      <path d="m2 2 20 20" />
+    </svg>
+  );
+}
+
+export function IconLock({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <rect x="4" y="11" width="16" height="10" rx="2" />
+      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+    </svg>
+  );
+}
+
+export function IconSliders({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="M4 6h16M4 12h16M4 18h16" />
+      <circle cx="9" cy="6" r="2" fill="var(--cf-bg-surface)" />
+      <circle cx="15" cy="12" r="2" fill="var(--cf-bg-surface)" />
+      <circle cx="10" cy="18" r="2" fill="var(--cf-bg-surface)" />
+    </svg>
+  );
+}
+
+export function IconMaximize({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" />
+    </svg>
+  );
+}
+
+export function IconGamepad({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <rect x="2" y="6" width="20" height="12" rx="4" />
+      <path d="M6 12h4M8 10v4M15 11h.01M18 13h.01" />
+    </svg>
+  );
+}

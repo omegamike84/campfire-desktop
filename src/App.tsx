@@ -1,4 +1,4 @@
-import { emit, listen } from "@tauri-apps/api/event";
+import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
@@ -22,9 +22,12 @@ import {
 } from "./services/desktopFeatures";
 import { EmojiCache } from "./services/emojiCache";
 import { AttachmentCache } from "./services/fileTransfer";
+import { HotkeyService, type HotkeyStatus } from "./services/hotkeyService";
+import { LiveKitJsMediaTransport, type MediaDeviceListDto } from "./services/mediaTransport";
 import { maybeNotify } from "./services/notifications";
 import { P2pTransferManager } from "./services/p2pTransfer";
 import { playCue } from "./services/sounds";
+import { SteamPresenceService } from "./services/steamPresence";
 import {
   storeDeleteCachedMessage,
   storeListMessages,
@@ -48,17 +51,21 @@ import {
 } from "./themes";
 import {
   DEFAULT_PREFERENCES,
+  INITIAL_MEDIA_STATE,
   type AttachmentMeta,
   type CachedMessage,
   type ChannelTraceView,
   type ConversationRef,
   type DesktopPreferences,
   type HistoryPageMeta,
+  type IncomingCallInfo,
   type InspectorTab,
   type KeystoreStatus,
+  type MediaState,
   type MessageBodyData,
   type MetaContact,
   type PollView,
+  type RemoteActivity,
   type RetentionMode,
   type SearchHit,
   type SlashCommandItem,
@@ -70,14 +77,18 @@ import { ChatView, type P2pOfferState } from "./components/ChatView";
 import { FingerprintModal, formatSafetyCode } from "./components/FingerprintModal";
 import { GroupDmModal } from "./components/GroupDmModal";
 import { ImageLightbox } from "./components/ImageLightbox";
+import { IncomingCallModal } from "./components/IncomingCallModal";
 import { InspectorDrawer } from "./components/InspectorDrawer";
+import { MediaStage } from "./components/MediaStage";
 import { MetaContactModal } from "./components/MetaContactModal";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { PollModal } from "./components/PollModal";
 import { ServerRail } from "./components/ServerRail";
 import { SettingsModal } from "./components/SettingsModal";
 import { UnlockScreen } from "./components/UnlockScreen";
+import { VoiceDock } from "./components/VoiceDock";
 import { IconFlame } from "./components/Icons";
+import { sanitizeSingleLineText, sanitizeUntrustedText } from "./utils/chatFormat";
 
 function convKey(accountKey: string, channelId: string): string {
   return `${accountKey}::${channelId}`;
@@ -87,8 +98,63 @@ function peerKey(accountKey: string, userId: string): string {
   return `${accountKey}::${userId}`;
 }
 
+function normId(raw: unknown): string {
+  return String(raw ?? "").trim().toLowerCase();
+}
+
+function shortPopoutHash(parts: string[]): string {
+  const input = parts.join("\u001f");
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= ch + i;
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+function formatHotkeyBadge(backend: HotkeyStatus["backend"]): string {
+  switch (backend) {
+    case "wayland-portal":
+      return "Wayland Hotkeys";
+    case "x11-xinput2":
+      return "X11 Hotkeys";
+    case "windows-rawinput":
+      return "Global Hotkeys";
+    case "macos-cgeventtap":
+      return "Global Hotkeys";
+    default:
+      return "Hotkeys Active";
+  }
+}
+
 function emitPopoutSync(accountKey: string, channelId: string, messages: CachedMessage[]): void {
-  void emit("popout-sync", { accountKey, channelId, messages }).catch(() => {});
+  void invoke("popout_emit_sync", {
+    accountKey,
+    channelId,
+    payload: { accountKey, channelId, messages },
+  }).catch(() => {});
+}
+
+function emitStreamPopoutSync(payload: {
+  accountKey: string;
+  channelId: string;
+  streamerIdentity?: string | null;
+  streamerName?: string | null;
+  active: boolean;
+  frameDataUrl?: string | null;
+}): void {
+  void invoke("popout_emit_stream_sync", {
+    accountKey: payload.accountKey,
+    channelId: payload.channelId,
+    streamerIdentity: payload.streamerIdentity ?? null,
+    streamerName: payload.streamerName ? sanitizeSingleLineText(payload.streamerName) : null,
+    active: payload.active,
+    frameDataUrl: payload.frameDataUrl ?? null,
+  }).catch(() => {});
 }
 
 export function App() {
@@ -97,12 +163,22 @@ export function App() {
   const avatarCacheRef = useRef(new AvatarCache());
   const emojiCacheRef = useRef(new EmojiCache());
   const p2pRef = useRef<P2pTransferManager | null>(null);
+  const mediaRef = useRef<LiveKitJsMediaTransport | null>(null);
+  const hotkeyRef = useRef<HotkeyService | null>(null);
+  const steamRef = useRef<SteamPresenceService | null>(null);
   const prefsRef = useRef<DesktopPreferences>({ ...DEFAULT_PREFERENCES });
   const serverIconsRef = useRef<Map<string, string>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
   const inflightPreviewsRef = useRef<Set<string>>(new Set());
   const failedPreviewsRef = useRef<Set<string>>(new Set());
   const activeConvRef = useRef<ConversationRef | null>(null);
+  const mediaStateRef = useRef<MediaState>({ ...INITIAL_MEDIA_STATE });
+  const incomingCallRef = useRef<IncomingCallInfo | null>(null);
+  const messagesByConvRef = useRef<Map<string, CachedMessage[]>>(new Map());
+  const pendingPopoutSyncRef = useRef<Set<string>>(new Set());
+  const activeStreamPopoutsRef = useRef<Map<string, { accountKey: string; channelId: string; identity: string; name: string }>>(new Map());
+  const lockedCleanlyRef = useRef(false);
+  const [streamPopoutIdentities, setStreamPopoutIdentities] = useState<string[]>([]);
 
   const [keystore, setKeystore] = useState<KeystoreStatus | null>(null);
   const [prefs, setPrefs] = useState<DesktopPreferences>({ ...DEFAULT_PREFERENCES });
@@ -128,6 +204,23 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [p2pStates, setP2pStates] = useState<Map<string, P2pOfferState>>(new Map());
+  const [mediaState, setMediaState] = useState<MediaState>({ ...INITIAL_MEDIA_STATE });
+  const [showMediaStage, setShowMediaStage] = useState(false);
+  const [mediaDevices, setMediaDevices] = useState<MediaDeviceListDto>({
+    audioInputs: [],
+    audioOutputs: [],
+    videoInputs: [],
+  });
+  const [hotkeyStatus, setHotkeyStatus] = useState<HotkeyStatus>({
+    backend: "none",
+    active: false,
+    pttBinding: null,
+    muteBinding: null,
+    error: null,
+    explanation: "Global hotkeys are inactive.",
+  });
+  const [incomingCall, setIncomingCall] = useState<IncomingCallInfo | null>(null);
+  const [remoteActivities, setRemoteActivities] = useState<Map<string, RemoteActivity>>(new Map());
   const [toast, setToast] = useState<string | null>(null);
 
   // Modals
@@ -157,6 +250,107 @@ export function App() {
   useEffect(() => {
     activeConvRef.current = activeConv;
   }, [activeConv]);
+
+  const queuePopoutSync = useCallback((accountKey: string, channelId: string) => {
+    pendingPopoutSyncRef.current.add(convKey(accountKey, channelId));
+  }, []);
+
+  useEffect(() => {
+    messagesByConvRef.current = messagesByConv;
+    if (pendingPopoutSyncRef.current.size === 0) return;
+    const keys = [...pendingPopoutSyncRef.current];
+    pendingPopoutSyncRef.current.clear();
+    for (const k of keys) {
+      const sep = k.indexOf("::");
+      if (sep <= 0) continue;
+      const ak = k.slice(0, sep);
+      const cid = k.slice(sep + 2);
+      emitPopoutSync(ak, cid, messagesByConv.get(k) ?? []);
+    }
+  }, [messagesByConv]);
+
+  useEffect(() => {
+    const prev = mediaStateRef.current;
+    mediaStateRef.current = mediaState;
+
+    const tracked = activeStreamPopoutsRef.current;
+    if (tracked.size > 0) {
+      for (const [key, entry] of [...tracked.entries()]) {
+        const sameRoom =
+          mediaState.status === "connected" &&
+          mediaState.accountKey === entry.accountKey &&
+          mediaState.channelId === entry.channelId;
+        const tile = sameRoom
+          ? mediaState.participants.find((p) => p.identity === entry.identity)
+          : undefined;
+        const stillSharing = Boolean(sameRoom && tile?.screenSharing);
+        if (!stillSharing) {
+          emitStreamPopoutSync({
+            accountKey: entry.accountKey,
+            channelId: entry.channelId,
+            streamerIdentity: entry.identity,
+            streamerName: entry.name,
+            active: false,
+          });
+          tracked.delete(key);
+          setStreamPopoutIdentities([...tracked.values()].map((e) => e.identity));
+        }
+      }
+    }
+
+    // If transitioning from connected to idle/error, ensure any stream pop-out is notified.
+    if (
+      prev.status === "connected" &&
+      mediaState.status !== "connected" &&
+      prev.accountKey &&
+      prev.channelId
+    ) {
+      emitStreamPopoutSync({
+        accountKey: prev.accountKey,
+        channelId: prev.channelId,
+        active: false,
+      });
+    }
+  }, [mediaState]);
+
+  useEffect(() => {
+    incomingCallRef.current = incomingCall;
+  }, [incomingCall]);
+
+  // Keep HotkeyService & SteamPresenceService synchronized with user preferences.
+  useEffect(() => {
+    if (!keystore?.unlocked) return;
+    mediaRef.current?.setInputMode(prefs.input_mode);
+    steamRef.current?.updateConfig({
+      enabled: Boolean(prefs.steam_activity_enabled),
+      visibility: prefs.steam_activity_visibility,
+      excludedServers: prefs.steam_activity_excluded_servers ?? [],
+      hiddenAppIds: prefs.steam_activity_hidden_app_ids ?? [],
+    });
+    const timer = window.setTimeout(() => {
+      const wantsHotkeys =
+        (prefs.input_mode === "push_to_talk" && Boolean(prefs.ptt_binding.trim())) ||
+        Boolean(prefs.mute_binding.trim());
+      void hotkeyRef.current?.configure({
+        enabled: wantsHotkeys,
+        inputMode: prefs.input_mode,
+        pttBinding: prefs.ptt_binding,
+        muteBinding: prefs.mute_binding,
+        pttReleaseDelayMs: prefs.ptt_release_delay_ms,
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [
+    keystore?.unlocked,
+    prefs.input_mode,
+    prefs.ptt_binding,
+    prefs.mute_binding,
+    prefs.ptt_release_delay_ms,
+    prefs.steam_activity_enabled,
+    prefs.steam_activity_visibility,
+    prefs.steam_activity_excluded_servers,
+    prefs.steam_activity_hidden_app_ids,
+  ]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -291,15 +485,15 @@ export function App() {
       };
       await storeUpsertMessages([cached]);
       const k = convKey(accountKey, channelId);
+      queuePopoutSync(accountKey, channelId);
       setMessagesByConv((prev) => {
         const next = new Map(prev);
         const list = [...(next.get(k) ?? []), cached];
         next.set(k, list);
-        emitPopoutSync(accountKey, channelId, list);
         return next;
       });
     },
-    [],
+    [queuePopoutSync],
   );
 
   // Initialize AccountManager & listeners once keystore is unlocked.
@@ -310,6 +504,46 @@ export function App() {
     managerRef.current = manager;
     const p2p = new P2pTransferManager();
     p2pRef.current = p2p;
+    const media = new LiveKitJsMediaTransport();
+    mediaRef.current = media;
+    const unsubMedia = media.onStateChange((next) => {
+      setMediaState(next);
+      if (next.status === "idle") {
+        setShowMediaStage(false);
+      }
+    });
+
+    const hotkey = new HotkeyService({
+      onPttMicChange: (enabled, pressed) => {
+        setMediaState((cur) => ({ ...cur, pttPressed: pressed }));
+        if (mediaRef.current?.getState().status === "connected") {
+          void mediaRef.current.setMicEnabled(enabled).catch(() => {});
+        }
+      },
+      onMuteToggle: () => {
+        const cur = mediaRef.current?.getState();
+        if (cur && cur.status === "connected") {
+          void mediaRef.current?.setMicEnabled(!cur.micEnabled).catch(() => {});
+        }
+      },
+      onStatusChange: setHotkeyStatus,
+    });
+    hotkeyRef.current = hotkey;
+    void hotkey.refreshStatus();
+
+    const steam = new SteamPresenceService({
+      getAccounts: () =>
+        manager.getAccounts().map((a) => ({
+          accountKey: a.accountKey,
+          serverUrl: a.payload.server_url,
+          connected: a.connection === "connected",
+        })),
+      sendActivity: (ak, act, wireVis) => manager.sendActivity(ak, act, wireVis),
+      clearActivity: (ak) => {
+        manager.clearActivity(ak);
+      },
+    });
+    steamRef.current = steam;
 
     const unsubP2p = p2p.onChange((list) => {
       setP2pStates(() => {
@@ -415,6 +649,7 @@ export function App() {
         }
       } else if (ev.type === "message") {
         const k = convKey(ev.accountKey, ev.channelId);
+        queuePopoutSync(ev.accountKey, ev.channelId);
         setMessagesByConv((prev) => {
           const next = new Map(prev);
           const list = [...(next.get(k) ?? [])];
@@ -422,7 +657,6 @@ export function App() {
           if (idx >= 0) list[idx] = ev.cached;
           else list.push(ev.cached);
           next.set(k, list);
-          emitPopoutSync(ev.accountKey, ev.channelId, list);
           return next;
         });
         const acc = manager.getAccount(ev.accountKey);
@@ -433,13 +667,85 @@ export function App() {
       } else if (ev.type === "message_deleted") {
         const k = convKey(ev.accountKey, ev.channelId);
         void storeDeleteCachedMessage(ev.accountKey, ev.channelId, ev.messageId).catch(() => {});
+        queuePopoutSync(ev.accountKey, ev.channelId);
         setMessagesByConv((prev) => {
           const next = new Map(prev);
           const list = (next.get(k) ?? []).filter((m) => m.message_id !== ev.messageId);
           next.set(k, list);
-          emitPopoutSync(ev.accountKey, ev.channelId, list);
           return next;
         });
+      } else if (ev.type === "activity_updated") {
+        const pk = peerKey(ev.accountKey, ev.userId);
+        setRemoteActivities((prev) => {
+          const next = new Map(prev);
+          if (ev.activity) next.set(pk, ev.activity);
+          else next.delete(pk);
+          return next;
+        });
+      } else if (ev.type === "dm_call") {
+        const acc = manager.getAccount(ev.accountKey);
+        const etype = String(ev.payload.event_type ?? "");
+        const callId = String(ev.payload.call_id ?? "");
+        const callIdNorm = normId(callId);
+        const dmId = String(ev.payload.dm_id ?? "");
+        const initiatorId = String(ev.payload.initiator_id ?? "");
+        const selfIdNorm = acc ? normId(acc.payload.user_id) : "";
+        const inc = incomingCallRef.current;
+        const incMatches = Boolean(inc && callIdNorm && normId(inc.callId) === callIdNorm);
+        const ms = mediaStateRef.current;
+        const activeMatches = Boolean(
+          ms.mode === "dm_call" &&
+            ms.status !== "idle" &&
+            callIdNorm &&
+            normId(ms.callId) === callIdNorm,
+        );
+
+        if (
+          etype === "dm_call_ring" &&
+          acc &&
+          callId &&
+          dmId &&
+          normId(initiatorId) !== selfIdNorm
+        ) {
+          if (inc) return;
+          const handle = sanitizeSingleLineText(String(ev.payload.initiator_handle ?? "Caller")) || "Caller";
+          const friend = acc.friends.find((f) => normId(f.peer_user_id) === normId(initiatorId));
+          setIncomingCall({
+            accountKey: ev.accountKey,
+            dmId,
+            callId,
+            callerId: initiatorId,
+            callerHandle: handle,
+            callerName: friend?.display_name || handle,
+            serverName: acc.payload.server_name,
+            callType: ev.payload.call_type === "video" ? "video" : "audio",
+            isFederated: Boolean(ev.payload.is_federated),
+            isGroup: Boolean(ev.payload.is_group),
+            hostDomain: typeof ev.payload.host_domain === "string" ? ev.payload.host_domain : undefined,
+            hostApiBaseUrl: typeof ev.payload.host_api_base_url === "string" ? ev.payload.host_api_base_url : undefined,
+          });
+          playCue(prefsRef.current, "ring");
+          void maybeNotify(prefsRef.current, "call", friend?.display_name || handle, "Incoming call");
+        } else if (etype === "dm_call_accept" && incMatches) {
+          setIncomingCall(null);
+        } else if ((etype === "dm_call_end" || etype === "dm_call_timeout")) {
+          if (incMatches) setIncomingCall(null);
+          if (activeMatches) {
+            void mediaRef.current?.disconnect().catch(() => {});
+            setShowMediaStage(false);
+          }
+        } else if (etype === "dm_call_decline") {
+          const isGroup = Boolean(ev.payload.is_group || inc?.isGroup);
+          const actorNorm = normId(ev.payload.actor_id);
+          const shouldEnd = !isGroup || Boolean(ev.payload.ended) || (selfIdNorm !== "" && actorNorm === selfIdNorm);
+          if (shouldEnd) {
+            if (incMatches) setIncomingCall(null);
+            if (activeMatches && Boolean(ev.payload.ended)) {
+              void mediaRef.current?.disconnect().catch(() => {});
+              setShowMediaStage(false);
+            }
+          }
+        }
       } else if (ev.type === "p2p_signal") {
         const acc = manager.getAccount(ev.accountKey);
         if (acc) {
@@ -468,12 +774,41 @@ export function App() {
     let unlistenPopoutSend: (() => void) | undefined;
     let unlistenTrayPresence: (() => void) | undefined;
 
-    void listen<{ accountKey: string; channelId: string }>("popout-ready-verified", (ev) => {
+    void listen<{
+      accountKey: string;
+      channelId: string;
+      kind?: string;
+      streamerIdentity?: string | null;
+    }>("popout-ready-verified", (ev) => {
+      if (ev.payload.kind === "stream") {
+        const ms = mediaStateRef.current;
+        if (ms.accountKey === ev.payload.accountKey && ms.channelId === ev.payload.channelId) {
+          const targetId = ev.payload.streamerIdentity ?? null;
+          const spot =
+            (targetId ? ms.participants.find((p) => p.identity === targetId) : undefined) ??
+            (ms.spotlightIdentity
+              ? ms.participants.find((p) => p.identity === ms.spotlightIdentity)
+              : undefined) ??
+            ms.participants.find((p) => p.screenSharing);
+          emitStreamPopoutSync({
+            accountKey: ms.accountKey,
+            channelId: ms.channelId,
+            streamerIdentity: targetId ?? spot?.identity ?? null,
+            streamerName: spot?.name ?? null,
+            active: ms.status === "connected" && Boolean(spot?.screenSharing),
+          });
+        } else {
+          emitStreamPopoutSync({
+            accountKey: ev.payload.accountKey,
+            channelId: ev.payload.channelId,
+            streamerIdentity: ev.payload.streamerIdentity ?? null,
+            active: false,
+          });
+        }
+        return;
+      }
       const k = convKey(ev.payload.accountKey, ev.payload.channelId);
-      setMessagesByConv((cur) => {
-        emitPopoutSync(ev.payload.accountKey, ev.payload.channelId, cur.get(k) ?? []);
-        return cur;
-      });
+      emitPopoutSync(ev.payload.accountKey, ev.payload.channelId, messagesByConvRef.current.get(k) ?? []);
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenPopoutReady = fn;
@@ -519,9 +854,32 @@ export function App() {
       unsub();
       unsubP2p();
       unsubOffer();
+      unsubMedia();
       unlistenPopoutReady?.();
       unlistenPopoutSend?.();
       unlistenTrayPresence?.();
+      for (const entry of activeStreamPopoutsRef.current.values()) {
+        emitStreamPopoutSync({
+          accountKey: entry.accountKey,
+          channelId: entry.channelId,
+          streamerIdentity: entry.identity,
+          streamerName: entry.name,
+          active: false,
+        });
+      }
+      activeStreamPopoutsRef.current.clear();
+      setStreamPopoutIdentities([]);
+      hotkey.dispose();
+      hotkeyRef.current = null;
+      // Flush clearActivity() BEFORE manager.dispose() closes WebSockets.
+      steam.dispose();
+      steamRef.current = null;
+      const wasLocked = lockedCleanlyRef.current;
+      lockedCleanlyRef.current = false;
+      if (!wasLocked) {
+        void media.disconnect().catch(() => {});
+      }
+      mediaRef.current = null;
       p2pRef.current = null;
       attachmentCacheRef.current.dispose();
       avatarCacheRef.current.dispose();
@@ -529,7 +887,7 @@ export function App() {
       manager.dispose();
       managerRef.current = null;
     };
-  }, [keystore?.unlocked, clearPeerVerified, handleSendTo, showToast, updatePrefs]);
+  }, [keystore?.unlocked, clearPeerVerified, handleSendTo, queuePopoutSync, showToast, updatePrefs]);
 
   const reloadMessagesFromServer = useCallback(
     async (accountKey: string, channelId: string, before?: { id?: string | null; createdAt?: string | null }) => {
@@ -587,9 +945,9 @@ export function App() {
           (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
         );
         next.set(k, merged);
-        emitPopoutSync(accountKey, channelId, merged);
         return next;
       });
+      queuePopoutSync(accountKey, channelId);
       setHistoryMetaByConv((prev) =>
         new Map(prev).set(k, {
           hasMore: page.has_more,
@@ -776,12 +1134,150 @@ export function App() {
             serverName: acc.payload.server_name,
             peerUserId,
           });
+          setShowMediaStage(false);
           setSidebarOpen(false);
         })
         .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
     },
     [showToast],
   );
+
+  const preferredDevicesFromPrefs = useCallback(() => {
+    const p = prefsRef.current;
+    return {
+      input: p.audio_input || p.input_device || "Default",
+      output: p.audio_output || p.output_device || "Default",
+      video: p.video_device || "Default",
+    };
+  }, []);
+
+  const refreshMediaDevices = useCallback(() => {
+    const media = mediaRef.current;
+    if (!media) return;
+    void media
+      .enumerateDevices()
+      .then(setMediaDevices)
+      .catch(() => {});
+  }, []);
+
+  const handleJoinVideoChannel = useCallback(
+    (accountKey: string, channelId: string, title: string) => {
+      const acc = managerRef.current?.getAccount(accountKey);
+      const media = mediaRef.current;
+      if (!acc || !media) {
+        showToast("Account or media engine is not ready.");
+        return;
+      }
+      setSidebarOpen(false);
+      void media
+        .joinVideoChannel(acc, channelId, title, {
+          inputMode: prefsRef.current.input_mode,
+          preferredDevices: preferredDevicesFromPrefs(),
+        })
+        .then(() => {
+          setShowMediaStage(true);
+          refreshMediaDevices();
+        })
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+    },
+    [preferredDevicesFromPrefs, refreshMediaDevices, showToast],
+  );
+
+  const handleStartDmCall = useCallback(
+    (accountKey: string, dmChannelId: string, title: string, callType: "audio" | "video") => {
+      const acc = managerRef.current?.getAccount(accountKey);
+      const media = mediaRef.current;
+      if (!acc || !media) {
+        showToast("Account or media engine is not ready.");
+        return;
+      }
+      const dm = acc.dms.find((d) => d.channel_id === dmChannelId || d.dm_id === dmChannelId);
+      const dmId = dm?.dm_id ?? dmChannelId;
+      void media
+        .ringDmCall(acc, dmId, title, callType, {
+          inputMode: prefsRef.current.input_mode,
+          preferredDevices: preferredDevicesFromPrefs(),
+        })
+        .then(() => {
+          setShowMediaStage(true);
+          refreshMediaDevices();
+        })
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+    },
+    [preferredDevicesFromPrefs, refreshMediaDevices, showToast],
+  );
+
+  const handleAcceptIncomingCall = useCallback(
+    (asVideo: boolean) => {
+      const inc = incomingCallRef.current;
+      if (!inc) return;
+      const acc = managerRef.current?.getAccount(inc.accountKey);
+      const media = mediaRef.current;
+      setIncomingCall(null);
+      if (!acc || !media) {
+        showToast("Account is not connected.");
+        return;
+      }
+      void media
+        .acceptDmCall(acc, inc.dmId, inc.callId, inc.callerName, asVideo, {
+          inputMode: prefsRef.current.input_mode,
+          preferredDevices: preferredDevicesFromPrefs(),
+        })
+        .then(() => {
+          setShowMediaStage(true);
+          refreshMediaDevices();
+        })
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+    },
+    [preferredDevicesFromPrefs, refreshMediaDevices, showToast],
+  );
+
+  const handleDeclineIncomingCall = useCallback(() => {
+    const inc = incomingCallRef.current;
+    setIncomingCall(null);
+    if (!inc) return;
+    const acc = managerRef.current?.getAccount(inc.accountKey);
+    if (acc) {
+      void mediaRef.current?.declineDmCall(acc, inc.dmId, inc.callId).catch(() => {});
+    }
+  }, []);
+
+  const handleToggleMediaMic = useCallback(() => {
+    const media = mediaRef.current;
+    if (!media) return;
+    const next = !media.getState().micEnabled;
+    void media.setMicEnabled(next).catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+  }, [showToast]);
+
+  const handleToggleMediaCam = useCallback(() => {
+    const media = mediaRef.current;
+    if (!media) return;
+    const next = !media.getState().camEnabled;
+    void media.setCamEnabled(next).catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+  }, [showToast]);
+
+  const handleToggleMediaDeafen = useCallback(() => {
+    const media = mediaRef.current;
+    if (!media) return;
+    media.setDeafened(!media.getState().deafened);
+  }, []);
+
+  const handleToggleMediaScreenShare = useCallback(() => {
+    const media = mediaRef.current;
+    if (!media) return;
+    if (media.getState().screenSharing) {
+      void media.stopScreenShare().catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+    } else {
+      void media
+        .startScreenShare({ preset: "720p30", includeAudio: true })
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+    }
+  }, [showToast]);
+
+  const handleDisconnectMedia = useCallback(() => {
+    void mediaRef.current?.disconnect().catch(() => {});
+    setShowMediaStage(false);
+  }, []);
 
   const activeAccount = useMemo(() => {
     if (activeConv) {
@@ -882,6 +1378,8 @@ export function App() {
         metaContacts={metaContacts}
         hearthStatus={hearthStatus}
         avatarUrls={avatarUrls}
+        remoteActivities={remoteActivities}
+        mediaState={mediaState}
         collapseOffline={prefs.collapse_offline_group}
         globalPresence={prefs.global_presence}
         soundsEnabled={prefs.sounds_enabled}
@@ -889,9 +1387,16 @@ export function App() {
         onToggleCollapseOffline={() => updatePrefs({ collapse_offline_group: !prefs.collapse_offline_group })}
         onSelectConversation={(ref) => {
           setActiveConv(ref);
+          setShowMediaStage(false);
           setSidebarOpen(false);
           void managerRef.current?.updateReadStateLocal(ref.accountKey, ref.channelId, 0);
         }}
+        onJoinMediaChannel={handleJoinVideoChannel}
+        onFocusMediaStage={() => setShowMediaStage(true)}
+        onToggleMediaMic={handleToggleMediaMic}
+        onToggleMediaDeafen={handleToggleMediaDeafen}
+        onToggleMediaScreenShare={handleToggleMediaScreenShare}
+        onDisconnectMedia={handleDisconnectMedia}
         onStartDm={handleStartDm}
         onOpenGroupDm={() => setShowGroupDm(true)}
         onOpenMetaContact={() => setShowMetaContact(true)}
@@ -927,7 +1432,86 @@ export function App() {
         onToggleMute={() => updatePrefs({ sounds_enabled: !prefs.sounds_enabled })}
       />
 
-      {activeConv && activeAccount ? (
+      {showMediaStage && mediaState.status !== "idle" ? (
+        <MediaStage
+          state={mediaState}
+          devices={mediaDevices}
+          selectedInput={prefs.audio_input || prefs.input_device || "Default"}
+          selectedOutput={prefs.audio_output || prefs.output_device || "Default"}
+          selectedVideo={prefs.video_device || "Default"}
+          hotkeyActiveLabel={hotkeyStatus.active ? formatHotkeyBadge(hotkeyStatus.backend) : null}
+          sidebarOpen={sidebarOpen}
+          onToggleSidebar={() => setSidebarOpen((o) => !o)}
+          streamPopoutIdentities={streamPopoutIdentities}
+          onPopoutFrame={(identity, name, frameDataUrl) => {
+            if (!mediaState.accountKey || !mediaState.channelId) return;
+            emitStreamPopoutSync({
+              accountKey: mediaState.accountKey,
+              channelId: mediaState.channelId,
+              streamerIdentity: identity,
+              streamerName: name,
+              active: true,
+              frameDataUrl,
+            });
+          }}
+          onToggleMic={handleToggleMediaMic}
+          onToggleDeafen={handleToggleMediaDeafen}
+          onToggleCam={handleToggleMediaCam}
+          onToggleScreenShare={handleToggleMediaScreenShare}
+          onDisconnect={handleDisconnectMedia}
+          onSetVolume={(id, vol) => mediaRef.current?.setParticipantVolume(id, vol)}
+          onSetLocalMute={(id, muted) => mediaRef.current?.setParticipantMuted(id, muted)}
+          onSetScreenWatched={(id, watched) => mediaRef.current?.setScreenWatched(id, watched)}
+          onSetSpotlight={(id) => mediaRef.current?.setSpotlight(id)}
+          onPopoutStream={(tile) => {
+            if (!mediaState.accountKey || !mediaState.channelId) return;
+            const ak = mediaState.accountKey;
+            const cid = mediaState.channelId;
+            const streamTitle = sanitizeSingleLineText(`${tile.name} — ${mediaState.title}`) || "Stream";
+            const popoutId = `stream-${shortPopoutHash([ak, cid, tile.identity])}`;
+            void invoke("open_popout_window", {
+              popoutId,
+              title: streamTitle,
+              accountKey: ak,
+              channelId: cid,
+              kind: "stream",
+              streamerIdentity: tile.identity,
+            })
+              .then(() => {
+                const mapKey = `${ak}::${cid}::${tile.identity}`;
+                activeStreamPopoutsRef.current.set(mapKey, {
+                  accountKey: ak,
+                  channelId: cid,
+                  identity: tile.identity,
+                  name: tile.name,
+                });
+                setStreamPopoutIdentities([...activeStreamPopoutsRef.current.values()].map((e) => e.identity));
+                emitStreamPopoutSync({
+                  accountKey: ak,
+                  channelId: cid,
+                  streamerIdentity: tile.identity,
+                  streamerName: tile.name,
+                  active: tile.screenSharing,
+                });
+              })
+              .catch((err) => showToast(String(err)));
+          }}
+          onRefreshDevices={refreshMediaDevices}
+          onSelectInputDevice={(id) => {
+            updatePrefs({ input_device: id, audio_input: id });
+            void mediaRef.current?.switchInputDevice(id).catch(() => {});
+          }}
+          onSelectOutputDevice={(id) => {
+            updatePrefs({ output_device: id, audio_output: id });
+            void mediaRef.current?.switchOutputDevice(id).catch(() => {});
+          }}
+          onSelectVideoDevice={(id) => {
+            updatePrefs({ video_device: id });
+            void mediaRef.current?.switchVideoDevice(id).catch(() => {});
+          }}
+          onCloseStage={activeConv ? () => setShowMediaStage(false) : undefined}
+        />
+      ) : activeConv && activeAccount ? (
         <ChatView
           conversation={activeConv}
           currentUserId={activeAccount.payload.user_id}
@@ -1007,9 +1591,9 @@ export function App() {
                 const next = new Map(prev);
                 const list = (next.get(k) ?? []).map((m) => (m.message_id === msgId ? updated : m));
                 next.set(k, list);
-                emitPopoutSync(activeConv.accountKey, activeConv.channelId, list);
                 return next;
               });
+              queuePopoutSync(activeConv.accountKey, activeConv.channelId);
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err));
               throw err;
@@ -1024,9 +1608,9 @@ export function App() {
                 const next = new Map(prev);
                 const list = (next.get(k) ?? []).filter((m) => m.message_id !== msgId);
                 next.set(k, list);
-                emitPopoutSync(activeConv.accountKey, activeConv.channelId, list);
                 return next;
               });
+              queuePopoutSync(activeConv.accountKey, activeConv.channelId);
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err));
             }
@@ -1118,9 +1702,9 @@ export function App() {
                   }
                 });
                 next.set(k, list);
-                emitPopoutSync(activeConv.accountKey, activeConv.channelId, list);
                 return next;
               });
+              queuePopoutSync(activeConv.accountKey, activeConv.channelId);
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err));
             }
@@ -1147,9 +1731,9 @@ export function App() {
                   }
                 });
                 next.set(k, list);
-                emitPopoutSync(activeConv.accountKey, activeConv.channelId, list);
                 return next;
               });
+              queuePopoutSync(activeConv.accountKey, activeConv.channelId);
               showToast("Poll closed");
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err));
@@ -1186,9 +1770,9 @@ export function App() {
                   }
                 });
                 next.set(k, list);
-                emitPopoutSync(activeConv.accountKey, activeConv.channelId, list);
                 return next;
               });
+              queuePopoutSync(activeConv.accountKey, activeConv.channelId);
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err));
             }
@@ -1215,10 +1799,22 @@ export function App() {
               activeConv.channelId,
             );
           }}
+          onStartAudioCall={() => {
+            if (activeConv.kind === "dm" || activeConv.kind === "group_dm") {
+              handleStartDmCall(activeConv.accountKey, activeConv.channelId, activeConv.title, "audio");
+            }
+          }}
+          onStartVideoCall={() => {
+            if (activeConv.kind === "channel") {
+              handleJoinVideoChannel(activeConv.accountKey, activeConv.channelId, activeConv.title);
+            } else {
+              handleStartDmCall(activeConv.accountKey, activeConv.channelId, activeConv.title, "video");
+            }
+          }}
           onPopout={() => {
             void invoke("open_popout_window", {
-              popoutId: `${activeConv.channelId.slice(0, 24)}`,
-              title: activeConv.title,
+              popoutId: `chat-${shortPopoutHash([activeConv.accountKey, activeConv.channelId])}`,
+              title: sanitizeSingleLineText(activeConv.title) || "Chat",
               accountKey: activeConv.accountKey,
               channelId: activeConv.channelId,
               kind: activeConv.kind,
@@ -1248,6 +1844,7 @@ export function App() {
         conversation={activeConv}
         account={activeAccount}
         members={members}
+        remoteActivities={remoteActivities}
         traces={traces}
         searchHits={searchHits}
         searchScope={searchScope}
@@ -1332,19 +1929,67 @@ export function App() {
         />
       )}
 
+      {mediaState.status !== "idle" && (
+        <VoiceDock
+          className="mobile-floating-voice-dock"
+          media={mediaState}
+          onFocusStage={() => setShowMediaStage(true)}
+          onToggleMic={handleToggleMediaMic}
+          onToggleDeafen={handleToggleMediaDeafen}
+          onToggleScreenShare={handleToggleMediaScreenShare}
+          onDisconnect={handleDisconnectMedia}
+        />
+      )}
+
       {showSettings && (
         <SettingsModal
           prefs={prefs}
           customThemes={customThemes}
+          accounts={accounts.map((a) => ({
+            accountKey: a.accountKey,
+            serverName: a.payload.server_name,
+            serverUrl: a.payload.server_url,
+          }))}
+          devices={mediaDevices}
+          hotkeyStatus={hotkeyStatus}
+          currentSteamActivity={steamRef.current?.getLastActivity() ?? null}
+          onRefreshDevices={refreshMediaDevices}
           onUpdatePrefs={updatePrefs}
           onSaveCustomTheme={(entry) =>
             setCustomThemes((prev) => ({ ...prev, [entry.id]: entry }))
           }
           onLockKeystore={() => {
             setShowSettings(false);
+            lockedCleanlyRef.current = true;
+            for (const entry of activeStreamPopoutsRef.current.values()) {
+              emitStreamPopoutSync({
+                accountKey: entry.accountKey,
+                channelId: entry.channelId,
+                streamerIdentity: entry.identity,
+                streamerName: entry.name,
+                active: false,
+              });
+            }
+            activeStreamPopoutsRef.current.clear();
+            setStreamPopoutIdentities([]);
+            steamRef.current?.dispose();
+            setIncomingCall(null);
+            setRemoteActivities(new Map());
+            setShowMediaStage(false);
+            setMediaState({ ...INITIAL_MEDIA_STATE });
             void storeLock().then((st) => setKeystore(st));
           }}
           onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {incomingCall && (
+        <IncomingCallModal
+          call={incomingCall}
+          avatarUrl={avatarUrls.get(`${incomingCall.accountKey}::${incomingCall.callerId}`)}
+          onAcceptAudio={() => handleAcceptIncomingCall(false)}
+          onAcceptVideo={() => handleAcceptIncomingCall(true)}
+          onDecline={handleDeclineIncomingCall}
         />
       )}
 
@@ -1416,9 +2061,9 @@ export function App() {
               const next = new Map(prev);
               const list = [...(next.get(k) ?? []), cached];
               next.set(k, list);
-              emitPopoutSync(activeConv.accountKey, activeConv.channelId, list);
               return next;
             });
+            queuePopoutSync(activeConv.accountKey, activeConv.channelId);
             showToast("Encrypted poll created");
           }}
           onClose={() => setShowPollModal(false)}

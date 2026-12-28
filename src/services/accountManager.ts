@@ -24,7 +24,7 @@ import {
   setServerCaPem,
 } from "../sdk/tauriAdapters";
 import { computeShouldSendDeniableDm } from "./deniablePolicy";
-import { sanitizeUntrustedText } from "../utils/chatFormat";
+import { isValidIsoTimestamp, sanitizeSingleLineText, sanitizeUntrustedText } from "../utils/chatFormat";
 import {
   makeAccountKey,
   storeDeleteAccount,
@@ -33,7 +33,7 @@ import {
   storeUpsertMessages,
   TauriPinStorage,
 } from "../sdk/storeClient";
-import type { CachedMessage, ConnectionState, PersistedAccountPayload } from "../types";
+import type { CachedMessage, ConnectionState, PersistedAccountPayload, RemoteActivity } from "../types";
 
 export interface AccountRuntimeState {
   accountKey: string;
@@ -59,6 +59,7 @@ export type ManagerEvent =
   | { type: "message"; accountKey: string; channelId: string; message: DecryptedMessage; cached: CachedMessage; raw: Record<string, any> }
   | { type: "message_deleted"; accountKey: string; channelId: string; messageId: string }
   | { type: "presence_change"; accountKey: string; userId: string; username: string; previous: string | null; next: string | null }
+  | { type: "activity_updated"; accountKey: string; userId: string; activity: RemoteActivity | null }
   | { type: "friend_request"; accountKey: string; fromHandle: string }
   | { type: "dm_call"; accountKey: string; payload: Record<string, any> }
   | { type: "p2p_signal"; accountKey: string; payload: Record<string, any> }
@@ -993,6 +994,28 @@ export class AccountManager {
       return;
     }
 
+    if (type === "activity_updated") {
+      const uid = String(payload.user_id ?? "");
+      const rawAct = payload.activity;
+      let activity: RemoteActivity | null = null;
+      if (rawAct && typeof rawAct === "object" && !Array.isArray(rawAct)) {
+        const rec = rawAct as Record<string, unknown>;
+        const appId = Number(rec.app_id);
+        const title = sanitizeSingleLineText(String(rec.title ?? "")).slice(0, 128);
+        if (Number.isInteger(appId) && appId >= 1 && appId <= 2_147_483_647 && title) {
+          activity = {
+            app_id: appId,
+            title,
+            started_at: isValidIsoTimestamp(rec.started_at) ? rec.started_at.trim() : null,
+          };
+        }
+      }
+      if (uid) {
+        this.emit({ type: "activity_updated", accountKey, userId: uid, activity });
+      }
+      return;
+    }
+
     if (type.startsWith("dm_call_")) {
       this.emit({ type: "dm_call", accountKey, payload: { ...payload, event_type: type } });
       return;
@@ -1021,6 +1044,42 @@ export class AccountManager {
         shortcode: String(payload.shortcode ?? ""),
       });
     }
+  }
+
+  sendActivity(
+    accountKey: string,
+    activity: RemoteActivity | null,
+    visibility: "friends_only" | "all_communities" = "friends_only",
+  ): boolean {
+    const acc = this.accounts.get(accountKey);
+    const ws = this.wsMap.get(accountKey);
+    if (!acc || acc.connection !== "connected" || !ws || ws.readyState !== 1) {
+      return false;
+    }
+    try {
+      ws.send(
+        JSON.stringify({
+          type: "set_activity",
+          activity: activity
+            ? {
+                app_id: activity.app_id,
+                title: sanitizeSingleLineText(activity.title).slice(0, 128),
+                ...(isValidIsoTimestamp(activity.started_at)
+                  ? { started_at: activity.started_at.trim() }
+                  : {}),
+              }
+            : null,
+          visibility,
+        }),
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  clearActivity(accountKey: string): boolean {
+    return this.sendActivity(accountKey, null, "friends_only");
   }
 
   async setGlobalPresence(status: PresenceStatus, syncAll: boolean): Promise<void> {

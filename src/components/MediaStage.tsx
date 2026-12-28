@@ -1,0 +1,685 @@
+import { useEffect, useRef, useState } from "preact/hooks";
+import type { MediaDeviceListDto } from "../services/mediaTransport";
+import { userInitials } from "../services/avatarCache";
+import type { MediaState, ParticipantTile } from "../types";
+import {
+  IconClose,
+  IconHeadphonesOff,
+  IconLock,
+  IconMaximize,
+  IconMic,
+  IconMicOff,
+  IconPanel,
+  IconPhoneOff,
+  IconPopout,
+  IconScreenShare,
+  IconSliders,
+  IconVideo,
+  IconVideoOff,
+  IconVolume,
+  IconVolumeOff,
+} from "./Icons";
+
+interface MediaStageProps {
+  state: MediaState;
+  devices: MediaDeviceListDto;
+  selectedInput: string;
+  selectedOutput: string;
+  selectedVideo: string;
+  hotkeyActiveLabel?: string | null;
+  sidebarOpen?: boolean;
+  onToggleSidebar?: () => void;
+  streamPopoutIdentities?: string[];
+  onPopoutFrame?: (identity: string, name: string, frameDataUrl: string) => void;
+  onToggleMic: () => void;
+  onToggleDeafen: () => void;
+  onToggleCam: () => void;
+  onToggleScreenShare: () => void;
+  onDisconnect: () => void;
+  onSetVolume: (identity: string, volume: number) => void;
+  onSetLocalMute: (identity: string, muted: boolean) => void;
+  onSetScreenWatched: (identity: string, watched: boolean) => void;
+  onSetSpotlight: (identity: string | null) => void;
+  onPopoutStream: (tile: ParticipantTile) => void;
+  onRefreshDevices: () => void;
+  onSelectInputDevice: (deviceId: string, label: string) => void;
+  onSelectOutputDevice: (deviceId: string, label: string) => void;
+  onSelectVideoDevice: (deviceId: string, label: string) => void;
+  onCloseStage?: () => void;
+}
+
+const STREAM_POPOUT_MAX_WIDTH = 960;
+const STREAM_POPOUT_MAX_BYTES = 512 * 1024;
+const STREAM_POPOUT_INTERVAL_MS = 250;
+
+function formatMediaStatus(status: MediaState["status"]): string {
+  switch (status) {
+    case "connecting":
+      return "Connecting…";
+    case "connected":
+      return "Connected";
+    case "error":
+      return "Call Error";
+    default:
+      return "Idle";
+  }
+}
+
+function VideoTrackSurface({
+  track,
+  muted = false,
+  mirror = false,
+  className,
+  onVideoRef,
+}: {
+  track: MediaStreamTrack;
+  muted?: boolean;
+  mirror?: boolean;
+  className?: string;
+  onVideoRef?: (el: HTMLVideoElement | null) => void;
+}) {
+  const ref = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    onVideoRef?.(el);
+    if (!el) return;
+    const stream = new MediaStream([track]);
+    el.srcObject = stream;
+    void el.play().catch(() => {});
+    return () => {
+      el.srcObject = null;
+      onVideoRef?.(null);
+    };
+  }, [track, onVideoRef]);
+
+  return (
+    <video
+      ref={ref}
+      className={className}
+      autoPlay
+      playsInline
+      muted={muted}
+      style={mirror ? { transform: "scaleX(-1)" } : undefined}
+    />
+  );
+}
+
+export function MediaStage({
+  state,
+  devices,
+  selectedInput,
+  selectedOutput,
+  selectedVideo,
+  hotkeyActiveLabel,
+  sidebarOpen = false,
+  onToggleSidebar,
+  streamPopoutIdentities = [],
+  onPopoutFrame,
+  onToggleMic,
+  onToggleDeafen,
+  onToggleCam,
+  onToggleScreenShare,
+  onDisconnect,
+  onSetVolume,
+  onSetLocalMute,
+  onSetScreenWatched,
+  onSetSpotlight,
+  onPopoutStream,
+  onRefreshDevices,
+  onSelectInputDevice,
+  onSelectOutputDevice,
+  onSelectVideoDevice,
+  onCloseStage,
+}: MediaStageProps) {
+  const [volumePopover, setVolumePopover] = useState<{
+    identity: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [showDevices, setShowDevices] = useState(false);
+  const screenVideosRef = useRef<Map<string, HTMLVideoElement>>(new Map());
+  const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    if (!volumePopover && !showDevices) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setVolumePopover(null);
+        setShowDevices(false);
+      }
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      if (volumePopover && !target?.closest(".media-popover.fixed-volume") && !target?.closest(".media-volume-trigger")) {
+        setVolumePopover(null);
+      }
+      if (showDevices && !target?.closest(".media-devices-wrap")) {
+        setShowDevices(false);
+      }
+    };
+    const onViewportChange = () => setVolumePopover(null);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("resize", onViewportChange);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("resize", onViewportChange);
+    };
+  }, [volumePopover, showDevices]);
+
+  // Capture throttled, bounded JPEG frames for any active stream pop-out window.
+  useEffect(() => {
+    if (!onPopoutFrame || streamPopoutIdentities.length === 0) return;
+    const timer = window.setInterval(() => {
+      for (const id of streamPopoutIdentities) {
+        const video = screenVideosRef.current.get(id);
+        const tile = state.participants.find((p) => p.identity === id && p.screenSharing);
+        if (!video || !tile || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+          continue;
+        }
+        const scale = Math.min(1, STREAM_POPOUT_MAX_WIDTH / video.videoWidth);
+        const w = Math.max(1, Math.round(video.videoWidth * scale));
+        const h = Math.max(1, Math.round(video.videoHeight * scale));
+        let canvas = captureCanvasRef.current;
+        if (!canvas) {
+          canvas = document.createElement("canvas");
+          captureCanvasRef.current = canvas;
+        }
+        if (canvas.width !== w) canvas.width = w;
+        if (canvas.height !== h) canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) continue;
+        try {
+          ctx.drawImage(video, 0, 0, w, h);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.7);
+          if (dataUrl.length <= STREAM_POPOUT_MAX_BYTES) {
+            onPopoutFrame(id, tile.name, dataUrl);
+          }
+        } catch {
+          // ignore tainted/transient frame error
+        }
+      }
+    }, STREAM_POPOUT_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [onPopoutFrame, streamPopoutIdentities, state.participants]);
+
+  const participants = state.participants.slice(0, 16);
+  const gridCols =
+    participants.length <= 1
+      ? 1
+      : participants.length <= 4
+        ? 2
+        : participants.length <= 9
+          ? 3
+          : 4;
+
+  const spotlightTile = state.spotlightIdentity
+    ? participants.find((p) => p.identity === state.spotlightIdentity) ?? null
+    : null;
+
+  const renderTileContent = (tile: ParticipantTile, isSpotlight = false) => {
+    const showScreen = tile.screenSharing && (tile.isLocal || tile.screenWatched) && tile.screenTrack;
+    const showUnwatchedPrompt = !tile.isLocal && tile.screenSharing && !tile.screenWatched;
+    const showCamera = !showScreen && tile.camEnabled && tile.videoTrack;
+
+    return (
+      <div
+        key={`${isSpotlight ? "spot-" : ""}${tile.identity}`}
+        className={`media-tile${tile.isSpeaking ? " speaking" : ""}${isSpotlight ? " spotlight" : ""}`}
+      >
+        {showScreen && tile.screenTrack ? (
+          <VideoTrackSurface
+            track={tile.screenTrack}
+            muted
+            className="media-video screen"
+            onVideoRef={(el) => {
+              if (el) screenVideosRef.current.set(tile.identity, el);
+              else screenVideosRef.current.delete(tile.identity);
+            }}
+          />
+        ) : showCamera && tile.videoTrack ? (
+          <VideoTrackSurface
+            track={tile.videoTrack}
+            muted={tile.isLocal}
+            mirror={tile.isLocal}
+            className="media-video"
+          />
+        ) : (
+          <div className="media-tile-placeholder">
+            <span className="avatar lg">{userInitials(tile.name)}</span>
+            {showUnwatchedPrompt && (
+              <div className="media-watch-prompt">
+                <span className="muted" style={{ fontSize: "0.82em" }}>
+                  {tile.name} is sharing their screen
+                </span>
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  aria-label={`Watch ${tile.name}'s stream`}
+                  onClick={() => {
+                    onSetScreenWatched(tile.identity, true);
+                    onSetSpotlight(tile.identity);
+                  }}
+                >
+                  Watch Stream
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="media-tile-overlay-top">
+          <div className="row-start" style={{ gap: "4px" }}>
+            {tile.screenSharing && (
+              <span className="media-pill live">
+                <IconScreenShare size={12} /> {tile.isLocal ? "Sharing" : "Stream"}
+              </span>
+            )}
+            {tile.camEnabled && !showScreen && (
+              <span className="media-pill">
+                <IconVideo size={12} />
+              </span>
+            )}
+          </div>
+          <div className="row-start" style={{ gap: "4px" }}>
+            {(tile.screenSharing && (tile.isLocal || tile.screenWatched)) && (
+              <>
+                <button
+                  type="button"
+                  className="media-tile-btn"
+                  aria-label={isSpotlight ? "Exit spotlight" : `Spotlight ${tile.name}'s stream`}
+                  title={isSpotlight ? "Exit spotlight" : "Spotlight stream"}
+                  onClick={() => onSetSpotlight(isSpotlight ? null : tile.identity)}
+                >
+                  <IconMaximize size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="media-tile-btn"
+                  aria-label={`Pop out ${tile.name}'s stream`}
+                  title="Pop out stream window"
+                  onClick={() => onPopoutStream(tile)}
+                >
+                  <IconPopout size={13} />
+                </button>
+              </>
+            )}
+            {!tile.isLocal && tile.screenSharing && tile.screenWatched && (
+              <button
+                type="button"
+                className="media-tile-btn"
+                aria-label={`Stop watching ${tile.name}'s stream`}
+                title="Stop watching stream"
+                onClick={() => {
+                  onSetScreenWatched(tile.identity, false);
+                  if (state.spotlightIdentity === tile.identity) {
+                    onSetSpotlight(null);
+                  }
+                }}
+              >
+                <IconClose size={13} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="media-tile-overlay-bottom">
+          <div className="media-tile-name">
+            <span>{tile.name}{tile.isLocal ? " (You)" : ""}</span>
+            {(tile.muted || tile.localMuted) && (
+              <span className="media-pill danger" title={tile.localMuted ? "Muted locally" : "Microphone muted"}>
+                <IconMicOff size={11} />
+              </span>
+            )}
+          </div>
+
+          {!tile.isLocal && (
+            <div className="media-tile-volume-wrap">
+              <button
+                type="button"
+                className={`media-tile-btn media-volume-trigger${tile.localMuted ? " danger" : ""}`}
+                aria-label={`Volume controls for ${tile.name}`}
+                aria-expanded={volumePopover?.identity === tile.identity}
+                title="Participant volume"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (volumePopover?.identity === tile.identity) {
+                    setVolumePopover(null);
+                    return;
+                  }
+                  const rect = (e.currentTarget as HTMLButtonElement).getBoundingClientRect();
+                  const popW = 236;
+                  const popH = 128;
+                  const left = Math.max(8, Math.min(window.innerWidth - popW - 8, rect.right - popW));
+                  const top = rect.top > popH + 16 ? rect.top - popH - 8 : Math.min(window.innerHeight - popH - 8, rect.bottom + 8);
+                  setVolumePopover({ identity: tile.identity, top, left });
+                }}
+              >
+                {tile.localMuted || tile.volume === 0 ? (
+                  <IconVolumeOff size={13} />
+                ) : (
+                  <IconVolume size={13} />
+                )}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const activeVolumeTile = volumePopover
+    ? participants.find((p) => p.identity === volumePopover.identity) ?? null
+    : null;
+  const presetLabel = state.screenPreset === "1080p60" ? "1080p 60fps" : "720p 30fps";
+
+  return (
+    <section className="media-stage" aria-label={`Media call: ${state.title}`}>
+      <header className="chat-header">
+        <div className="chat-header-left">
+          {onToggleSidebar && (
+            <button
+              type="button"
+              className={`icon-btn sidebar-toggle-btn ${sidebarOpen ? "active" : ""}`}
+              title="Toggle Channels"
+              aria-label="Toggle channels sidebar"
+              onClick={onToggleSidebar}
+            >
+              <IconPanel size={16} />
+            </button>
+          )}
+          <IconVideo size={18} />
+          <span className="chat-header-title">{state.title || "Voice & Video"}</span>
+          {state.isFederated && <span className="nav-tag">Federated</span>}
+          {state.e2eeActive ? (
+            <span className="trust-pill verified" title="Audio and video are encrypted end-to-end">
+              <IconLock size={11} /> End-to-End Encrypted
+            </span>
+          ) : state.e2eeBlockedReason ? (
+            <span className="trust-pill danger" title={state.e2eeBlockedReason}>
+              Encryption Blocked
+            </span>
+          ) : (
+            <span className="nav-tag">{formatMediaStatus(state.status)}</span>
+          )}
+        </div>
+        <div className="chat-header-actions">
+          {hotkeyActiveLabel && (
+            <span className="nav-tag" title="Global hotkey status">
+              {hotkeyActiveLabel}
+            </span>
+          )}
+          {onCloseStage && (
+            <button
+              type="button"
+              className="btn sm"
+              aria-label="Back to text chat"
+              onClick={onCloseStage}
+            >
+              Chat
+            </button>
+          )}
+        </div>
+      </header>
+
+      {state.e2eeBlockedReason && (
+        <div className="trust-banner unverified" role="alert">
+          <span>{state.e2eeBlockedReason}</span>
+        </div>
+      )}
+      {!state.e2eeBlockedReason && state.error && (
+        <div className="trust-banner unverified" role="alert">
+          <span>Media error: {state.error}</span>
+        </div>
+      )}
+
+      <div className="media-stage-body">
+        {spotlightTile && (
+          <div className="media-spotlight-wrap">
+            {renderTileContent(spotlightTile, true)}
+          </div>
+        )}
+        <div
+          className={`media-grid${spotlightTile ? " filmstrip" : ""}`}
+          style={spotlightTile ? undefined : { gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))` }}
+        >
+          {participants.length === 0 ? (
+            <div className="empty-state">
+              <div style={{ fontWeight: 600 }}>
+                {state.status === "connecting" ? "Connecting securely…" : "No active participants"}
+              </div>
+              <div className="muted" style={{ fontSize: "0.84em" }}>
+                Calls require end-to-end encryption before any audio or video is sent.
+              </div>
+            </div>
+          ) : (
+            participants
+              .filter((p) => !spotlightTile || p.identity !== spotlightTile.identity)
+              .map((tile) => renderTileContent(tile, false))
+          )}
+        </div>
+      </div>
+
+      <footer className="media-dock" role="toolbar" aria-label="Call controls">
+        <div className="media-dock-group">
+          <span className={`media-pill${state.pttPressed ? " live" : ""}`}>
+            {state.inputMode === "push_to_talk"
+              ? state.pttPressed
+                ? "PTT Talking"
+                : "PTT Standby"
+              : state.micEnabled
+                ? "Mic On"
+                : "Mic Muted"}
+          </span>
+        </div>
+
+        <div className="media-dock-group">
+          <button
+            type="button"
+            className={`media-ctrl-btn${!state.micEnabled ? " danger" : ""}`}
+            aria-label={state.micEnabled ? "Mute microphone" : "Unmute microphone"}
+            title={state.micEnabled ? "Mute microphone" : "Unmute microphone"}
+            aria-pressed={!state.micEnabled}
+            onClick={onToggleMic}
+          >
+            {state.micEnabled ? <IconMic size={18} /> : <IconMicOff size={18} />}
+          </button>
+
+          <button
+            type="button"
+            className={`media-ctrl-btn${state.deafened ? " danger" : ""}`}
+            aria-label={state.deafened ? "Undeafen audio" : "Deafen audio"}
+            title={state.deafened ? "Undeafen" : "Deafen"}
+            aria-pressed={state.deafened}
+            onClick={onToggleDeafen}
+          >
+            {state.deafened ? <IconHeadphonesOff size={18} /> : <IconVolume size={18} />}
+          </button>
+
+          <button
+            type="button"
+            className={`media-ctrl-btn${state.camEnabled ? " active" : ""}`}
+            aria-label={state.camEnabled ? "Turn camera off" : "Turn camera on"}
+            title={state.camEnabled ? "Stop camera" : "Start camera"}
+            aria-pressed={state.camEnabled}
+            onClick={onToggleCam}
+          >
+            {state.camEnabled ? <IconVideo size={18} /> : <IconVideoOff size={18} />}
+          </button>
+
+          <button
+            type="button"
+            className={`media-ctrl-btn${state.screenSharing ? " active" : ""}`}
+            aria-label={state.screenSharing ? "Stop screen share" : `Share screen (${presetLabel})`}
+            title={state.screenSharing ? `Stop sharing (${presetLabel})` : `Share screen (${presetLabel})`}
+            aria-pressed={state.screenSharing}
+            onClick={onToggleScreenShare}
+          >
+            <IconScreenShare size={18} />
+          </button>
+
+          <div className="media-devices-wrap">
+            <button
+              type="button"
+              className={`media-ctrl-btn${showDevices ? " active" : ""}`}
+              aria-label="Audio and video devices"
+              aria-expanded={showDevices}
+              title="Devices"
+              onClick={() => {
+                const next = !showDevices;
+                setShowDevices(next);
+                if (next) onRefreshDevices();
+              }}
+            >
+              <IconSliders size={18} />
+            </button>
+
+            {showDevices && (
+              <div
+                className="media-popover devices"
+                role="dialog"
+                aria-label="Media device picker"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="row-between">
+                  <strong style={{ fontSize: "0.86em" }}>Devices</strong>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="Close device picker"
+                    onClick={() => setShowDevices(false)}
+                  >
+                    <IconClose size={14} />
+                  </button>
+                </div>
+
+                <label className="field">
+                  <span className="field-label">Microphone</span>
+                  <select
+                    className="select"
+                    aria-label="Microphone device"
+                    value={selectedInput}
+                    onChange={(e) => {
+                      const sel = e.target as HTMLSelectElement;
+                      const label = sel.selectedOptions[0]?.textContent ?? sel.value;
+                      onSelectInputDevice(sel.value, label);
+                    }}
+                  >
+                    <option value="Default">Default</option>
+                    {devices.audioInputs.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="field">
+                  <span className="field-label">Speaker / Output</span>
+                  <select
+                    className="select"
+                    aria-label="Audio output device"
+                    value={selectedOutput}
+                    onChange={(e) => {
+                      const sel = e.target as HTMLSelectElement;
+                      const label = sel.selectedOptions[0]?.textContent ?? sel.value;
+                      onSelectOutputDevice(sel.value, label);
+                    }}
+                  >
+                    <option value="Default">Default</option>
+                    {devices.audioOutputs.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="field">
+                  <span className="field-label">Camera</span>
+                  <select
+                    className="select"
+                    aria-label="Camera device"
+                    value={selectedVideo}
+                    onChange={(e) => {
+                      const sel = e.target as HTMLSelectElement;
+                      const label = sel.selectedOptions[0]?.textContent ?? sel.value;
+                      onSelectVideoDevice(sel.value, label);
+                    }}
+                  >
+                    <option value="Default">Default</option>
+                    {devices.videoInputs.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="media-ctrl-btn disconnect"
+            aria-label="Disconnect from call"
+            title="Disconnect"
+            onClick={onDisconnect}
+          >
+            <IconPhoneOff size={18} />
+          </button>
+        </div>
+      </footer>
+
+      {volumePopover && activeVolumeTile && (
+        <div
+          className="media-popover fixed-volume"
+          role="dialog"
+          aria-label={`Volume for ${activeVolumeTile.name}`}
+          style={{ top: `${volumePopover.top}px`, left: `${volumePopover.left}px` }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="row-between">
+            <span style={{ fontSize: "0.8em", fontWeight: 600 }}>
+              {activeVolumeTile.name}
+            </span>
+            <span className="muted" style={{ fontSize: "0.78em" }}>
+              {Math.round(activeVolumeTile.volume * 100)}%
+              {activeVolumeTile.localMuted ? " (muted)" : ""}
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={200}
+            step={5}
+            aria-label={`${activeVolumeTile.name} volume percentage`}
+            value={Math.round(activeVolumeTile.volume * 100)}
+            onInput={(e) =>
+              onSetVolume(activeVolumeTile.identity, Number((e.target as HTMLInputElement).value) / 100)
+            }
+          />
+          <div className="row-between">
+            <button
+              type="button"
+              className={`btn sm${activeVolumeTile.localMuted ? " danger" : ""}`}
+              aria-pressed={activeVolumeTile.localMuted}
+              onClick={() => onSetLocalMute(activeVolumeTile.identity, !activeVolumeTile.localMuted)}
+            >
+              {activeVolumeTile.localMuted ? "Unmute locally" : "Mute locally"}
+            </button>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setVolumePopover(null)}
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

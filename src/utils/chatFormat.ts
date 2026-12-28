@@ -17,9 +17,28 @@ export type FormatNode =
   | { type: "emoji"; shortcode: string };
 
 const UNSAFE_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+const SINGLE_LINE_UNSAFE_RE = /[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
 
 export function sanitizeUntrustedText(raw: string): string {
   return raw.replace(UNSAFE_CHARS_RE, "");
+}
+
+export function sanitizeSingleLineText(raw: string): string {
+  return raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(SINGLE_LINE_UNSAFE_RE, "")
+    .replace(/ {2,}/g, " ")
+    .trim();
+}
+
+export function isValidIsoTimestamp(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 40) return false;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(trimmed)) {
+    return false;
+  }
+  return Number.isFinite(Date.parse(trimmed));
 }
 
 export function isSafeHttpUrl(candidate: string): string | null {
