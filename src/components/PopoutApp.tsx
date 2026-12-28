@@ -1,0 +1,179 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { applyThemeToDocument, loadThemeState, watchSystemTheme } from "../themes";
+import type { CachedMessage } from "../types";
+import { parseChatMessage, sanitizeUntrustedText } from "../utils/chatFormat";
+import { getMessageTrustBadges } from "../utils/trustBadges";
+import { formatMessageTime, parseMessageBody, renderFormatNodes } from "./ChatView";
+import { IconSend } from "./Icons";
+
+export function PopoutApp() {
+  const params = new URLSearchParams(window.location.search);
+  const accountKey = params.get("accountKey") ?? "";
+  const channelId = params.get("channelId") ?? "";
+  const title = sanitizeUntrustedText(params.get("title") ?? "Chat").trim() || "Chat";
+
+  const [messages, setMessages] = useState<CachedMessage[]>([]);
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const feedRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const theme = loadThemeState();
+    applyThemeToDocument(theme.preset, { customThemes: theme.customThemes, uiScale: theme.uiScale });
+    const stop = watchSystemTheme((prefersLight) => {
+      if (theme.preset === "system") {
+        applyThemeToDocument("system", { customThemes: theme.customThemes, uiScale: theme.uiScale, prefersLight });
+      }
+    });
+    return stop;
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{ accountKey: string; channelId: string; messages: CachedMessage[] }>(
+      "popout-sync",
+      (ev) => {
+        if (ev.payload.accountKey === accountKey && ev.payload.channelId === channelId) {
+          setMessages(ev.payload.messages);
+        }
+      },
+    ).then((fn) => {
+      if (cancelled) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+      void invoke("popout_request_sync").catch((err) => setError(String(err)));
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [accountKey, channelId]);
+
+  useEffect(() => {
+    requestAnimationFrame(() => {
+      if (feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight;
+    });
+  }, [messages.length]);
+
+  const resizeComposer = () => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(140, Math.max(36, ta.scrollHeight))}px`;
+  };
+
+  const send = async () => {
+    const text = draft.trim();
+    if (!text || sending) return;
+    setSending(true);
+    setError(null);
+    try {
+      await invoke("popout_send_message", { text });
+      setDraft("");
+      requestAnimationFrame(() => resizeComposer());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div className="popout-shell">
+      <header className="chat-header">
+        <span className="chat-header-title">{title}</span>
+      </header>
+      <div ref={feedRef} className="message-feed" role="log" aria-live="polite">
+        {messages.slice(-60).map((m) => {
+          const parsed = parseMessageBody(m.body_json);
+          const isArchivedImport =
+            Boolean(parsed.archived_origin) && m.message_type === "archived_import";
+          const badges = getMessageTrustBadges({
+            verified: m.verified,
+            verifyFailed: !m.verified,
+            bridgeActive: parsed.bridge_origin,
+            archived: isArchivedImport,
+          });
+          const authorLabel =
+            isArchivedImport && parsed.archived_origin
+              ? sanitizeUntrustedText(parsed.archived_origin.original_author)
+              : m.author_name;
+          const timeLabel =
+            isArchivedImport && parsed.archived_origin
+              ? sanitizeUntrustedText(parsed.archived_origin.original_timestamp)
+              : formatMessageTime(m.created_at);
+          return (
+            <div key={m.message_id} className="msg-row">
+              <div className="msg-content">
+                <div className="msg-meta">
+                  <span className="msg-author">{authorLabel}</span>
+                  <span className="msg-time">{timeLabel}</span>
+                  {m.edited_at && (
+                    <span className="muted" style={{ fontSize: "0.72em" }}>
+                      (edited)
+                    </span>
+                  )}
+                  {badges.map((b) => (
+                    <span key={b.label} className={`trust-pill ${b.kind}`} title={b.title}>
+                      {b.label}
+                    </span>
+                  ))}
+                </div>
+                <div className="msg-body">
+                  {renderFormatNodes(parseChatMessage(parsed.body || m.search_text), new Map(), m.message_id)}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <div className="composer-wrap">
+        {error && (
+          <div className="alert alert-danger" style={{ marginBottom: "6px" }}>
+            {error}
+          </div>
+        )}
+        <div className="composer-box">
+          <div style={{ display: "flex", alignItems: "flex-end", gap: "8px" }}>
+            <textarea
+              ref={textareaRef}
+              className="composer-textarea"
+              rows={1}
+              aria-label={`Message ${title}`}
+              placeholder={`Message ${title}...`}
+              value={draft}
+              onInput={(e) => {
+                setDraft((e.target as HTMLTextAreaElement).value);
+                resizeComposer();
+              }}
+              onKeyDown={(e) => {
+                if (e.isComposing) return;
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void send();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="btn primary sm"
+              onClick={() => void send()}
+              disabled={!draft.trim() || sending}
+              aria-label="Send message"
+            >
+              <IconSend size={14} />
+            </button>
+          </div>
+          <div className="composer-hint">Enter to send · Shift+Enter for new line</div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,25 @@
+[package]
+name = "campfire-desktop"
+version = "0.1.0"
+description = "Full 3-pane multi-account post-quantum E2EE desktop client for Campfire"
+authors = ["Campfire Contributors"]
+license = "Apache-2.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+campfire-tauri-core = { path = "../../campfire-sdk/rust/campfire-tauri-core" }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+url = "2"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

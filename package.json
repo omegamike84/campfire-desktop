@@ -1,0 +1,28 @@
+{
+  "name": "campfire-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Full 3-pane multi-account post-quantum E2EE desktop client for Campfire (Tauri v2 + Pure-Rust PQ + @campfire/sdk)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "node --test test/*.test.ts",
+    "tauri": "tauri",
+    "smoke": "node -e \"import('node:child_process').then(c=>process.exit(c.spawnSync('npx',['tauri','dev'],{stdio:'inherit',shell:true,env:{...process.env,CAMPFIRE_DESKTOP_SMOKE_CHECK:'1'}}).status??1))\""
+  },
+  "dependencies": {
+    "@campfire/sdk": "file:../campfire-sdk/ts",
+    "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-notification": "^2.2.0",
+    "livekit-client": "^2.9.0",
+    "preact": "^10.25.0"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.9.0",
+    "@tauri-apps/cli": "^2.2.0",
+    "typescript": "^5.7.0",
+    "vite": "^6.0.0"
+  }
+}

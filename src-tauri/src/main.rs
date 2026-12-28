@@ -1,0 +1,267 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod tray;
+mod windows;
+
+pub(crate) use campfire_tauri_core::require_main_window;
+use campfire_tauri_core::{
+    audio, autostart, hotkeys, install_pq_tls_provider, net, pqc, proxy, store,
+};
+use autostart::{AutostartConfig, AutostartState};
+use hotkeys::HotkeyState;
+use net::NetState;
+use proxy::ProxyState;
+use std::sync::atomic::Ordering;
+use store::{StoreConfig, StoreState};
+use tauri::webview::{PermissionKind, PermissionResponse};
+use tauri::{Manager, WindowEvent};
+use tray::TrayState;
+
+#[tauri::command]
+fn get_process_rss_kb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(num) = rest.split_whitespace().next() {
+                        if let Ok(kb) = num.parse::<u64>() {
+                            return kb;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+#[tauri::command]
+fn report_smoke_check(window: tauri::WebviewWindow, app: tauri::AppHandle, json_report: String) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    if std::env::var("CAMPFIRE_DESKTOP_SMOKE_CHECK").as_deref() == Ok("1") {
+        println!("CAMPFIRE_DESKTOP_SMOKE_REPORT={json_report}");
+        app.exit(0);
+    }
+    Ok(())
+}
+
+fn main() {
+    // Prefer post-quantum hybrid TLS 1.3 (X25519MLKEM768) via aws-lc-rs.
+    install_pq_tls_provider();
+    tauri::Builder::default()
+        .on_permission_request(|webview, kind| {
+            if webview.label() == "main" {
+                match kind {
+                    PermissionKind::Microphone | PermissionKind::Camera => {
+                        PermissionResponse::Allow
+                    }
+                    _ => PermissionResponse::Deny,
+                }
+            } else {
+                PermissionResponse::Deny
+            }
+        })
+        .plugin(tauri_plugin_notification::init())
+        .manage(NetState::default())
+        .manage(ProxyState::default())
+        .manage(StoreState::default())
+        .manage(AutostartState::new(AutostartConfig::desktop()))
+        .manage(HotkeyState::default())
+        .manage(TrayState::default())
+        .manage(windows::WindowLayoutState::default())
+        .manage(campfire_tauri_core::store::PopoutScopeState::default())
+        .setup(|app| {
+            let store_state = app.state::<StoreState>();
+            if let Err(err) = store::init_store_for_app_with_config(
+                app.handle(),
+                &store_state,
+                StoreConfig::desktop(),
+            ) {
+                eprintln!("Campfire Desktop store init error: {err}");
+            }
+            let tray_state = app.state::<TrayState>();
+            tray::init_tray(app.handle(), &tray_state);
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                if matches!(event, WindowEvent::Destroyed) {
+                    let scope_state = window
+                        .app_handle()
+                        .state::<campfire_tauri_core::store::PopoutScopeState>();
+                    scope_state.unregister(window.label());
+                }
+                return;
+            }
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let tray_state = window.app_handle().state::<TrayState>();
+                if tray_state.available.load(Ordering::Relaxed)
+                    && tray_state.close_to_tray.load(Ordering::Relaxed)
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            } else if matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(false)) {
+                let tray_state = window.app_handle().state::<TrayState>();
+                if tray_state.available.load(Ordering::Relaxed)
+                    && tray_state.minimize_to_tray.load(Ordering::Relaxed)
+                    && window.is_minimized().unwrap_or(false)
+                {
+                    let _ = window.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_process_rss_kb,
+            report_smoke_check,
+            // Pure-Rust PQ Crypto
+            pqc::pqc_random_bytes,
+            pqc::pqc_sha256,
+            pqc::pqc_sha384,
+            pqc::pqc_aead_encrypt,
+            pqc::pqc_aead_decrypt,
+            pqc::pqc_sig_keygen,
+            pqc::pqc_sig_public_from_private,
+            pqc::pqc_kem_keygen,
+            pqc::pqc_kem_public_from_private,
+            pqc::pqc_kem_encapsulate,
+            pqc::pqc_kem_decapsulate,
+            pqc::pqc_mlkem_keygen,
+            pqc::pqc_mlkem_encapsulate,
+            pqc::pqc_mlkem_decapsulate,
+            pqc::pqc_x25519_keygen,
+            pqc::pqc_x25519_dh,
+            pqc::pqc_hkdf_sha384,
+            pqc::pqc_hybrid_sign,
+            pqc::pqc_hybrid_verify,
+            pqc::pqc_derive_password_keys,
+            pqc::pqc_derive_recovery_keys,
+            pqc::pqc_sign_device_self_sig,
+            pqc::pqc_verify_device_self_sig,
+            pqc::pqc_wrap_cek_envelope,
+            pqc::pqc_unwrap_cek_envelope,
+            pqc::pqc_encrypt_message,
+            pqc::pqc_decrypt_message,
+            pqc::pqc_sign_message,
+            pqc::pqc_verify_message_signature,
+            pqc::pqc_batch_verify_messages,
+            pqc::pqc_verify_migration_cert,
+            pqc::pqc_derive_mek,
+            pqc::pqc_encrypt_attachment_blob,
+            pqc::pqc_decrypt_attachment_blob,
+            pqc::pqc_encrypt_p2p_signal,
+            pqc::pqc_decrypt_p2p_signal,
+            pqc::pqc_wrap_vault,
+            pqc::pqc_unwrap_vault,
+            pqc::pqc_encrypt_device_label,
+            pqc::pqc_decrypt_device_label,
+            pqc::pqc_encode_p2p_chunk,
+            pqc::pqc_decode_p2p_chunk,
+            // PQ-TLS HTTP, Streaming Attachments & WS Bridge
+            net::net_register_origin,
+            net::net_set_server_ca_pem,
+            net::net_http_request,
+            net::net_encrypt_and_upload_attachment,
+            net::net_download_and_decrypt_attachment,
+            net::net_ws_connect,
+            net::net_ws_send,
+            net::net_ws_close,
+            // Encrypted Keystore & Local SQLite Cache
+            store::store_status,
+            store::store_setup_passphrase,
+            store::store_unlock_passphrase,
+            store::store_switch_to_passphrase,
+            store::store_switch_to_os_keyring,
+            store::store_lock,
+            store::store_upsert_account,
+            store::store_list_accounts,
+            store::store_delete_account,
+            store::store_get_pin,
+            store::store_set_pin,
+            store::store_list_pins,
+            store::store_upsert_meta_contact,
+            store::store_list_meta_contacts,
+            store::store_delete_meta_contact,
+            store::store_get_preference,
+            store::store_set_preference,
+            store::store_upsert_messages,
+            store::store_list_messages,
+            store::store_delete_cached_message,
+            store::store_search_messages,
+            // System Tray
+            tray::tray_is_available,
+            tray::tray_set_behavior,
+            tray::tray_set_unread_badge,
+            tray::tray_show_main,
+            tray::tray_hide_main,
+            tray::is_screen_locked,
+            // Pop-Out Windows & Main Layout
+            windows::open_popout_window,
+            windows::popout_request_sync,
+            windows::popout_send_message,
+            windows::set_main_window_layout_mode,
+            // LAN LiveKit WSS Loopback Proxy
+            proxy::proxy_start_wss,
+            proxy::proxy_stop_wss,
+            // Native Linux Audio Output Detection & Routing
+            audio::media_list_output_devices,
+            audio::media_apply_output_device,
+            // Cross-Platform Launch at Startup
+            autostart::autostart_is_enabled,
+            autostart::autostart_set_enabled,
+            // Cross-Platform Global Hotkeys (PTT / Mute)
+            hotkeys::hotkeys_get_status,
+            hotkeys::hotkeys_configure,
+            hotkeys::hotkeys_stop,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Campfire Desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_configs_use_desktop_namespace() {
+        let store_cfg = StoreConfig::desktop();
+        let auto_cfg = AutostartConfig::desktop();
+        assert!(
+            format!("{store_cfg:?}").to_lowercase().contains("desktop")
+                || format!("{auto_cfg:?}").to_lowercase().contains("desktop"),
+            "Expected desktop namespace in StoreConfig/AutostartConfig"
+        );
+    }
+
+    #[test]
+    fn sanitize_popout_id_accepts_safe_chars() {
+        let safe = windows::sanitize_popout_id("acc_1-chan42");
+        assert_eq!(safe, "acc_1-chan42");
+        assert_eq!(windows::sanitize_popout_id("../evil?x=1"), "evilx1");
+        assert!(windows::sanitize_popout_id("///").is_empty());
+    }
+
+    #[test]
+    fn sanitize_popout_title_strips_controls_and_bounds() {
+        assert_eq!(
+            windows::sanitize_popout_title("  #general\u{0007}\u{202E}\n\tchat  "),
+            "#general chat"
+        );
+        assert_eq!(windows::sanitize_popout_title("\u{0000}\u{0007}   "), "Chat");
+        let long = "a".repeat(200);
+        assert_eq!(windows::sanitize_popout_title(&long).chars().count(), 80);
+    }
+
+    #[test]
+    fn popout_scope_state_registers_and_removes() {
+        let st = campfire_tauri_core::store::PopoutScopeState::default();
+        assert!(st.get("popout-1").is_none());
+        st.register("popout-1".into(), "acc1".into(), "ch1".into());
+        assert_eq!(st.get("popout-1"), Some(("acc1".into(), "ch1".into())));
+        assert!(st.authorize("popout-1", "acc1", "ch1"));
+        assert!(!st.authorize("popout-1", "acc1", "ch2"));
+        st.unregister("popout-1");
+        assert!(st.get("popout-1").is_none());
+    }
+}
