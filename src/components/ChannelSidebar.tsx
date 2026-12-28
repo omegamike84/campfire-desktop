@@ -43,6 +43,7 @@ interface ChannelSidebarProps {
   onStartDm?: (accountKey: string, peerUserId: string, peerName: string) => void;
   onOpenGroupDm: () => void;
   onOpenMetaContact: () => void;
+  onSelectMetaContact?: (contact: MetaContact) => void;
   onAcceptFriend: (accountKey: string, peerUserId: string) => void;
   onSendFriendRequest: (accountKey: string, handle: string) => Promise<void>;
   onToggleSpark: (accountKey: string, channelId: string, active: boolean) => void;
@@ -113,6 +114,7 @@ export function ChannelSidebar({
   onStartDm,
   onOpenGroupDm,
   onOpenMetaContact,
+  onSelectMetaContact,
   onAcceptFriend,
   onSendFriendRequest,
   onToggleSpark,
@@ -251,11 +253,17 @@ export function ChannelSidebar({
                 <span>Meta-Contacts ({metaContacts.length})</span>
               </div>
               {metaContacts.map((mc) => (
-                <div key={mc.id} className="nav-row">
+                <button
+                  key={mc.id}
+                  type="button"
+                  className="nav-row"
+                  title={`Open chat with ${mc.displayName}`}
+                  onClick={() => onSelectMetaContact?.(mc)}
+                >
                   <span className="avatar sm">{userInitials(mc.displayName)}</span>
                   <span className="nav-row-label">{mc.displayName}</span>
                   <span className="nav-row-meta">{mc.members.length} linked</span>
-                </div>
+                </button>
               ))}
             </>
           )}
@@ -535,6 +543,9 @@ export function ChannelSidebar({
   };
 
   const primaryAcc = activeAccount ?? accounts[0];
+  const selfAvatarUrl = primaryAcc
+    ? avatarUrls.get(`${primaryAcc.accountKey}::${primaryAcc.payload.user_id}`)
+    : undefined;
 
   return (
     <aside className={`channel-sidebar${open ? " open" : ""}`} aria-label="Channels and contacts">
@@ -553,7 +564,11 @@ export function ChannelSidebar({
 
       <div className="user-strip">
         <span className="avatar sm">
-          {userInitials(primaryAcc?.payload.display_name || "Me")}
+          {selfAvatarUrl ? (
+            <img src={selfAvatarUrl} alt={primaryAcc?.payload.display_name || "Me"} />
+          ) : (
+            userInitials(primaryAcc?.payload.display_name || "Me")
+          )}
           <span className={`presence-dot ${globalPresence}`} />
         </span>
         <div className="user-strip-info">

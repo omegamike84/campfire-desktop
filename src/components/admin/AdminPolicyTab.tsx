@@ -46,6 +46,7 @@ interface AdminPolicyTabProps {
   client: CampfirePortableClient;
   channels: Channel[];
   onConfirm: (cfg: PendingConfirm) => void;
+  onAssetsChanged?: () => void;
   onToast?: (msg: string) => void;
 }
 
@@ -99,7 +100,13 @@ async function stripImageExifToPngBytes(
   }
 }
 
-export function AdminPolicyTab({ client, channels, onConfirm, onToast }: AdminPolicyTabProps) {
+export function AdminPolicyTab({
+  client,
+  channels,
+  onConfirm,
+  onAssetsChanged,
+  onToast,
+}: AdminPolicyTabProps) {
   const [settings, setSettings] = useState<AdminSettingsData | null>(null);
   const [emojis, setEmojis] = useState<CustomEmoji[]>([]);
   const [loading, setLoading] = useState(false);
@@ -227,6 +234,7 @@ export function AdminPolicyTab({ client, channels, onConfirm, onToast }: AdminPo
       const msg = "Server icon updated (image metadata stripped).";
       setNotice(msg);
       onToast?.(msg);
+      onAssetsChanged?.();
       await loadAll();
     } catch (err) {
       setError(formatAdminError(err));
@@ -247,6 +255,7 @@ export function AdminPolicyTab({ client, channels, onConfirm, onToast }: AdminPo
         try {
           await client.deleteServerIcon();
           setNotice("Server icon removed.");
+          onAssetsChanged?.();
           await loadAll();
         } catch (err) {
           setError(formatAdminError(err));
@@ -340,6 +349,7 @@ export function AdminPolicyTab({ client, channels, onConfirm, onToast }: AdminPo
       const msg = `Added encrypted custom emoji :${sc}:.`;
       setNotice(msg);
       onToast?.(msg);
+      onAssetsChanged?.();
       await loadAll();
     } catch (err) {
       setError(formatAdminError(err));
@@ -359,6 +369,7 @@ export function AdminPolicyTab({ client, channels, onConfirm, onToast }: AdminPo
         setError(null);
         try {
           await client.deleteCustomEmoji(em.id);
+          onAssetsChanged?.();
           await loadAll();
         } catch (err) {
           setError(formatAdminError(err));

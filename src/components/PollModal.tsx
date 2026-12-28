@@ -1,5 +1,5 @@
-import { useState } from "preact/hooks";
-import { useEscapeKey } from "../utils/modal";
+import { useRef, useState } from "preact/hooks";
+import { useEscapeKey, useModalFocusTrap } from "../utils/modal";
 import { IconClose, IconPlus } from "./Icons";
 
 interface PollModalProps {
@@ -8,7 +8,9 @@ interface PollModalProps {
 }
 
 export function PollModal({ onCreate, onClose }: PollModalProps) {
+  const formRef = useRef<HTMLFormElement | null>(null);
   useEscapeKey(onClose);
+  useModalFocusTrap(formRef, true);
   const [question, setQuestion] = useState("");
   const [options, setOptions] = useState(["", ""]);
   const [multiSelect, setMultiSelect] = useState(false);
@@ -39,8 +41,16 @@ export function PollModal({ onCreate, onClose }: PollModalProps) {
   };
 
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Create Encrypted Poll" onClick={onClose}>
-      <form className="modal-card" onClick={(e) => e.stopPropagation()} onSubmit={submit}>
+    <div
+      className="modal-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Create Encrypted Poll"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <form ref={formRef} className="modal-card" onSubmit={submit}>
         <div className="modal-header">
           <span className="modal-title">Create Encrypted Poll</span>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">

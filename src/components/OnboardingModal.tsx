@@ -1,9 +1,20 @@
-import { useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
 import {
+  ARGON2_MEMORY_KIB,
+  ARGON2_PARALLELISM,
+  ARGON2_SALT_LEN,
+  ARGON2_TIME_COST,
+  VAULT_AAD_PASSWORD,
+  VAULT_AAD_RECOVERY,
+  b64Decode,
+  b64Encode,
   generateMnemonic24,
+  hexEncode,
   normalizeServerPinKey,
   pickSpotCheckIndices,
   PortableMfaRequiredError,
+  utf8Encode,
+  validateMnemonic24,
   type ServerInfo,
 } from "@campfire/sdk/browser";
 import { registerAllowedOrigin, setServerCaPem } from "../sdk/tauriAdapters";
@@ -11,10 +22,11 @@ import { normalizeServerUrl } from "../sdk/storeClient";
 import { serializeKeypairPayload, type AccountManager } from "../services/accountManager";
 import type { PersistedAccountPayload } from "../types";
 import { sanitizeDownloadFilename } from "../utils/filename";
-import { useEscapeKey } from "../utils/modal";
+import { useEscapeKey, useModalFocusTrap } from "../utils/modal";
 import { formatSafetyCode } from "./FingerprintModal";
+import { validateRecoveryWords } from "./settings/settingsHelpers";
 
-type AuthMode = "login" | "register" | "claim";
+type AuthMode = "login" | "register" | "claim" | "recover";
 
 interface Props {
   manager: AccountManager;
@@ -51,13 +63,26 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
   const [mfaIsBackup, setMfaIsBackup] = useState(false);
 
   const [mnemonic, setMnemonic] = useState("");
+  const [recoverySaltB64, setRecoverySaltB64] = useState("");
   const [spotIndices, setSpotIndices] = useState<number[]>([]);
   const [spotInputs, setSpotInputs] = useState<Record<number, string>>({});
   const [copiedBackup, setCopiedBackup] = useState(false);
 
+  // Signed-out recovery / admin reset state
+  const [recoverKind, setRecoverKind] = useState<"mnemonic" | "admin_token">("mnemonic");
+  const [recoverWords, setRecoverWords] = useState("");
+  const [recoverSaltInput, setRecoverSaltInput] = useState("");
+  const [recoverToken, setRecoverToken] = useState("");
+  const [recoverNewPass, setRecoverNewPass] = useState("");
+  const [recoverConfirmPass, setRecoverConfirmPass] = useState("");
+  const [recoverMfaCode, setRecoverMfaCode] = useState("");
+  const [recoverSuccess, setRecoverSuccess] = useState<string | null>(null);
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
   useEscapeKey(onClose, canClose);
+  useModalFocusTrap(cardRef, true);
 
   const handleDiscover = async (e: Event) => {
     e.preventDefault();
@@ -151,11 +176,252 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
     }
     setError(null);
     const words = await generateMnemonic24();
+    const saltBytes = crypto.getRandomValues(new Uint8Array(16));
     setMnemonic(words);
+    setRecoverySaltB64(b64Encode(saltBytes));
     setSpotIndices(pickSpotCheckIndices(3));
     setSpotInputs({});
     setCopiedBackup(false);
     setStep("backup");
+  };
+
+  const handleRecoverSubmit = async (e: Event) => {
+    e.preventDefault();
+    if (!serverInfo) return;
+    setError(null);
+    setRecoverSuccess(null);
+    if (!username.trim()) {
+      setError("Username is required.");
+      return;
+    }
+    if (recoverNewPass.length < 10) {
+      setError("New password must be at least 10 characters.");
+      return;
+    }
+    if (recoverNewPass !== recoverConfirmPass) {
+      setError("New passwords do not match.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const client = manager.createTemporaryClient(normalizedUrl);
+      const normUser = username.trim().toLowerCase();
+      const code = recoverMfaCode.trim();
+      const totpCode = code && /^\d{6}$/.test(code) ? code : undefined;
+      const backupCode = code && !/^\d{6}$/.test(code) ? code : undefined;
+
+      if (recoverKind === "mnemonic") {
+        const wordCheck = validateRecoveryWords(recoverWords);
+        if (!wordCheck.ok) {
+          setError(wordCheck.error ?? "Invalid 24-word recovery phrase.");
+          return;
+        }
+        const validChecksum = await validateMnemonic24(wordCheck.normalized);
+        if (!validChecksum) {
+          setError("Recovery phrase checksum did not match. Double-check every word and order.");
+          return;
+        }
+        let saltB64 = recoverSaltInput.trim();
+        let loginChallengeKdf: Record<string, unknown> = {};
+        if (!saltB64) {
+          const lc = (await client.loginChallenge(normUser)) as {
+            recovery_salt?: string;
+            kdf_params_json?: Record<string, unknown>;
+          };
+          if (lc.recovery_salt) {
+            saltB64 = lc.recovery_salt.trim();
+          }
+          loginChallengeKdf = lc.kdf_params_json ?? {};
+        }
+        if (!saltB64) {
+          setError("Recovery salt is unavailable from the server; enter the Recovery Salt from your backup kit.");
+          return;
+        }
+        const saltBytes = b64Decode(saltB64);
+        const recKeys = await client.crypto.deriveRecoveryKeys(
+          utf8Encode(wordCheck.normalized),
+          saltBytes,
+          {
+            memoryKib: Number(loginChallengeKdf.memory_kib ?? ARGON2_MEMORY_KIB),
+            timeCost: Number(loginChallengeKdf.time_cost ?? ARGON2_TIME_COST),
+            parallelism: Number(loginChallengeKdf.parallelism ?? ARGON2_PARALLELISM),
+          },
+        );
+        const ch = await client.recoveryChallenge({
+          username: normUser,
+          recovery_auth_secret_b64: b64Encode(recKeys.recoveryAuthSecret),
+          totp_code: totpCode,
+          backup_code: backupCode,
+        });
+        const kdf = ch.kdf_params_json ?? {};
+        const unwrapKeys = await client.crypto.deriveRecoveryKeys(
+          utf8Encode(wordCheck.normalized),
+          saltBytes,
+          {
+            memoryKib: Number(kdf.memory_kib ?? ARGON2_MEMORY_KIB),
+            timeCost: Number(kdf.time_cost ?? ARGON2_TIME_COST),
+            parallelism: Number(kdf.parallelism ?? ARGON2_PARALLELISM),
+          },
+        );
+        const vaultPlain = await client.crypto.unwrapVault(
+          unwrapKeys.recoveryVaultKey,
+          b64Decode(ch.recovery_wrapped_vault),
+          VAULT_AAD_RECOVERY,
+        );
+        const newAuthSalt = await client.crypto.randomBytes(ARGON2_SALT_LEN);
+        const newKdf = {
+          alg: "argon2id",
+          memory_kib: ARGON2_MEMORY_KIB,
+          parallelism: ARGON2_PARALLELISM,
+          time_cost: ARGON2_TIME_COST,
+        };
+        const newPwKeys = await client.crypto.derivePasswordKeys(
+          utf8Encode(recoverNewPass),
+          newAuthSalt,
+          {
+            memoryKib: newKdf.memory_kib,
+            timeCost: newKdf.time_cost,
+            parallelism: newKdf.parallelism,
+          },
+        );
+        const newWrappedVault = await client.crypto.wrapVault(
+          newPwKeys.vaultKey,
+          vaultPlain,
+          VAULT_AAD_PASSWORD,
+        );
+        const parsedVault = JSON.parse(new TextDecoder().decode(vaultPlain)) as {
+          device_id?: string;
+          ik_sig_priv_b64?: string;
+        };
+        if (!parsedVault.device_id || !parsedVault.ik_sig_priv_b64) {
+          throw new Error("Recovered key backup is missing device signing credentials.");
+        }
+        const recoveredIkSigPriv = b64Decode(parsedVault.ik_sig_priv_b64);
+        let sig: Uint8Array;
+        try {
+          const newAuthSaltB64 = b64Encode(newAuthSalt);
+          const newAuthSecretB64 = b64Encode(newPwKeys.authSecret);
+          const vaultSha384Hex = hexEncode(await client.crypto.sha384(newWrappedVault));
+          const canonicalKdfJson = JSON.stringify({
+            memory_kib: newKdf.memory_kib,
+            parallelism: newKdf.parallelism,
+            time_cost: newKdf.time_cost,
+          });
+          const resetMsg = utf8Encode(
+            `${ch.challenge_id}|${ch.challenge_nonce_b64}|${newAuthSaltB64}|${newAuthSecretB64}|${vaultSha384Hex}|${canonicalKdfJson}`,
+          );
+          sig = await client.crypto.hybridSign(
+            recoveredIkSigPriv,
+            utf8Encode("campfire-recovery-reset-v2|"),
+            resetMsg,
+          );
+          await client.recoveryComplete({
+            challenge_id: ch.challenge_id,
+            device_id: parsedVault.device_id,
+            new_auth_salt_b64: newAuthSaltB64,
+            new_auth_secret_b64: newAuthSecretB64,
+            new_password_wrapped_vault: b64Encode(newWrappedVault),
+            kdf_params_json: newKdf,
+            signature_b64: b64Encode(sig),
+          });
+        } finally {
+          recoveredIkSigPriv.fill(0);
+          vaultPlain.fill(0);
+        }
+        setPassword(recoverNewPass);
+        setRecoverWords("");
+        setRecoverSaltInput("");
+        setRecoverNewPass("");
+        setRecoverConfirmPass("");
+        setRecoverMfaCode("");
+        setRecoverSuccess("Password reset complete. You can now sign in with your new password.");
+        setMode("login");
+      } else {
+        if (!recoverToken.trim()) {
+          setError("Admin reset token is required.");
+          return;
+        }
+        const sigKp = await client.crypto.sigKeygen();
+        const kemKp = await client.crypto.kemKeygen();
+        const deviceId = crypto.randomUUID();
+        const authSalt = await client.crypto.randomBytes(ARGON2_SALT_LEN);
+        const kdfParams = {
+          alg: "argon2id",
+          memory_kib: ARGON2_MEMORY_KIB,
+          time_cost: ARGON2_TIME_COST,
+          parallelism: ARGON2_PARALLELISM,
+        };
+        const pwKeys = await client.crypto.derivePasswordKeys(utf8Encode(recoverNewPass), authSalt, {
+          memoryKib: kdfParams.memory_kib,
+          timeCost: kdfParams.time_cost,
+          parallelism: kdfParams.parallelism,
+        });
+        const vaultPlain = utf8Encode(
+          JSON.stringify({
+            v: 1,
+            device_id: deviceId,
+            ik_sig_priv_b64: b64Encode(sigKp.privateKey),
+            dk_kem_priv_b64: b64Encode(kemKp.privateKey),
+          }),
+        );
+        const pwVault = await client.crypto.wrapVault(pwKeys.vaultKey, vaultPlain, VAULT_AAD_PASSWORD);
+        const labelCt = await client.crypto.encryptDeviceLabel(
+          pwKeys.vaultKey,
+          deviceId,
+          deviceLabel.trim() || "Campfire Desktop",
+        );
+        const selfSig = await client.crypto.signDeviceSelfSig(
+          sigKp.privateKey,
+          deviceId,
+          sigKp.publicKey,
+          kemKp.publicKey,
+        );
+        const newWords = await generateMnemonic24();
+        const recSalt = await client.crypto.randomBytes(ARGON2_SALT_LEN);
+        const recKeys = await client.crypto.deriveRecoveryKeys(utf8Encode(newWords), recSalt, {
+          memoryKib: kdfParams.memory_kib,
+          timeCost: kdfParams.time_cost,
+          parallelism: kdfParams.parallelism,
+        });
+        const recVault = await client.crypto.wrapVault(
+          recKeys.recoveryVaultKey,
+          vaultPlain,
+          VAULT_AAD_RECOVERY,
+        );
+        await client.completeAdminReset({
+          reset_token: recoverToken.trim(),
+          auth_salt: b64Encode(authSalt),
+          auth_secret_b64: b64Encode(pwKeys.authSecret),
+          recovery_salt: b64Encode(recSalt),
+          recovery_auth_secret_b64: b64Encode(recKeys.recoveryAuthSecret),
+          device_id: deviceId,
+          device_label_ciphertext: b64Encode(labelCt),
+          ik_sig_pub: b64Encode(sigKp.publicKey),
+          dk_kem_pub: b64Encode(kemKp.publicKey),
+          device_self_sig: b64Encode(selfSig),
+          key_backup: {
+            kdf_params_json: kdfParams,
+            password_wrapped_vault: b64Encode(pwVault),
+            recovery_wrapped_vault: b64Encode(recVault),
+          },
+          totp_code: totpCode,
+          backup_code: backupCode,
+        });
+        setPassword(recoverNewPass);
+        setRecoverToken("");
+        setRecoverNewPass("");
+        setRecoverConfirmPass("");
+        setRecoverMfaCode("");
+        setRecoverSuccess(
+          "Password reset complete using admin token. Save a new 24-word recovery kit after signing in.",
+        );
+        setMode("login");
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleLogin = async (e: Event) => {
@@ -163,6 +429,10 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
     setError(null);
     if (mode === "register" || mode === "claim") {
       await startBackupFlow();
+      return;
+    }
+    if (mode === "recover") {
+      await handleRecoverSubmit(e);
       return;
     }
     if (!serverInfo) return;
@@ -228,6 +498,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
     setBusy(true);
     try {
       const client = manager.createTemporaryClient(normalizedUrl);
+      const saltBytes = recoverySaltB64 ? b64Decode(recoverySaltB64) : undefined;
       const res =
         mode === "register"
           ? await client.register({
@@ -235,16 +506,18 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
               displayName: displayName.trim() || username.trim(),
               password,
               recoveryKey: mnemonic,
+              recoverySalt: saltBytes,
               inviteCode: inviteCode.trim() || null,
               serverPassword: serverPassword || null,
               deviceLabel: deviceLabel.trim() || "Campfire Desktop",
-            })
+            } as Parameters<typeof client.register>[0] & { recoverySalt?: Uint8Array })
           : await client.claimAccount({
               claimToken: claimToken.trim(),
               password,
               recoveryKey: mnemonic,
+              recoverySalt: saltBytes,
               deviceLabel: deviceLabel.trim() || "Campfire Desktop",
-            });
+            } as Parameters<typeof client.claimAccount>[0] & { recoverySalt?: Uint8Array });
       const userObj = (res.user ?? {}) as Record<string, any>;
       const kp = serializeKeypairPayload(client);
       const payload: PersistedAccountPayload = {
@@ -282,6 +555,8 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
       "24-Word BIP-39 Recovery Key (keep offline and private):",
       mnemonic,
       "",
+      `Recovery Salt: ${recoverySaltB64}`,
+      "",
     ].join("\n");
     const blob = new Blob([content], { type: "text/plain" });
     const url = URL.createObjectURL(blob);
@@ -304,7 +579,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
         if (canClose && e.target === e.currentTarget) onClose();
       }}
     >
-      <div class="panel-card modal-card modal-lg">
+      <div ref={cardRef} class="panel-card modal-card modal-lg">
         <div class="modal-header">
           <div>
             <h2 class="panel-title">Add Campfire Server & Account</h2>
@@ -322,6 +597,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
         </div>
 
         {error && <div class="alert alert-danger">{error}</div>}
+        {recoverSuccess && <div class="trust-pill verified">{recoverSuccess}</div>}
 
         {step === "server" && (
           <form class="stack" onSubmit={handleDiscover}>
@@ -457,6 +733,9 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
               <button type="button" class={mode === "claim" ? "seg active" : "seg"} onClick={() => { setMode("claim"); setMfaNeeded(false); setError(null); }}>
                 Claim Account
               </button>
+              <button type="button" class={mode === "recover" ? "seg active" : "seg"} onClick={() => { setMode("recover"); setMfaNeeded(false); setError(null); setRecoverSuccess(null); }}>
+                Recover / Reset
+              </button>
             </div>
 
             {mode === "claim" ? (
@@ -516,26 +795,109 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
               </>
             )}
 
-            <label class="field">
-              <span>Password</span>
-              <input
-                type="password"
-                value={password}
-                onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
-                required
-              />
-            </label>
+            {mode === "recover" ? (
+              <>
+                <div class="segmented">
+                  <button
+                    type="button"
+                    class={recoverKind === "mnemonic" ? "seg active" : "seg"}
+                    onClick={() => { setRecoverKind("mnemonic"); setError(null); }}
+                  >
+                    24-Word Recovery Key
+                  </button>
+                  <button
+                    type="button"
+                    class={recoverKind === "admin_token" ? "seg active" : "seg"}
+                    onClick={() => { setRecoverKind("admin_token"); setError(null); }}
+                  >
+                    Admin Reset Token
+                  </button>
+                </div>
+                {recoverKind === "mnemonic" ? (
+                  <>
+                    <label class="field">
+                      <span>24-Word Recovery Phrase</span>
+                      <textarea
+                        rows={3}
+                        value={recoverWords}
+                        onInput={(e) => setRecoverWords((e.target as HTMLTextAreaElement).value)}
+                        placeholder="word1 word2 word3 ... word24"
+                        required
+                      />
+                    </label>
+                    <label class="field">
+                      <span>Recovery Salt (optional — auto-fetched if blank)</span>
+                      <input
+                        type="text"
+                        value={recoverSaltInput}
+                        onInput={(e) => setRecoverSaltInput((e.target as HTMLInputElement).value)}
+                        placeholder="Leave blank to fetch from server"
+                      />
+                    </label>
+                  </>
+                ) : (
+                  <label class="field">
+                    <span>One-Time Admin Reset Token</span>
+                    <input
+                      type="text"
+                      value={recoverToken}
+                      onInput={(e) => setRecoverToken((e.target as HTMLInputElement).value)}
+                      required
+                    />
+                  </label>
+                )}
+                <label class="field">
+                  <span>New Password (10+ characters)</span>
+                  <input
+                    type="password"
+                    value={recoverNewPass}
+                    onInput={(e) => setRecoverNewPass((e.target as HTMLInputElement).value)}
+                    required
+                  />
+                </label>
+                <label class="field">
+                  <span>Confirm New Password</span>
+                  <input
+                    type="password"
+                    value={recoverConfirmPass}
+                    onInput={(e) => setRecoverConfirmPass((e.target as HTMLInputElement).value)}
+                    required
+                  />
+                </label>
+                <label class="field">
+                  <span>Two-Step or Backup Code (if enabled)</span>
+                  <input
+                    type="text"
+                    value={recoverMfaCode}
+                    onInput={(e) => setRecoverMfaCode((e.target as HTMLInputElement).value)}
+                    placeholder="Optional"
+                  />
+                </label>
+              </>
+            ) : (
+              <>
+                <label class="field">
+                  <span>Password</span>
+                  <input
+                    type="password"
+                    value={password}
+                    onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
+                    required
+                  />
+                </label>
 
-            {(mode === "register" || mode === "claim") && (
-              <label class="field">
-                <span>Confirm Password</span>
-                <input
-                  type="password"
-                  value={confirmPassword}
-                  onInput={(e) => setConfirmPassword((e.target as HTMLInputElement).value)}
-                  required
-                />
-              </label>
+                {(mode === "register" || mode === "claim") && (
+                  <label class="field">
+                    <span>Confirm Password</span>
+                    <input
+                      type="password"
+                      value={confirmPassword}
+                      onInput={(e) => setConfirmPassword((e.target as HTMLInputElement).value)}
+                      required
+                    />
+                  </label>
+                )}
+              </>
             )}
 
             <label class="field">
@@ -583,7 +945,9 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
                   ? "Working…"
                   : mode === "login"
                     ? "Sign In"
-                    : "Generate Recovery Key"}
+                    : mode === "recover"
+                      ? "Reset Password"
+                      : "Generate Recovery Key"}
               </button>
             </div>
           </form>
@@ -601,16 +965,24 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
                 </div>
               ))}
             </div>
+            {recoverySaltB64 && (
+              <div class="field">
+                <span class="field-label">Recovery Salt (save alongside your 24 words)</span>
+                <code class="fingerprint-box">{recoverySaltB64}</code>
+              </div>
+            )}
             <div class="row-start">
               <button
                 class="btn"
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard.writeText(mnemonic);
+                  void navigator.clipboard.writeText(
+                    `${mnemonic}\n\nRecovery Salt: ${recoverySaltB64}`,
+                  );
                   setCopiedBackup(true);
                 }}
               >
-                {copiedBackup ? "Copied" : "Copy 24 Words"}
+                {copiedBackup ? "Copied" : "Copy 24 Words & Salt"}
               </button>
               <button class="btn" type="button" onClick={downloadBackup}>
                 Save Printable Backup (.txt)

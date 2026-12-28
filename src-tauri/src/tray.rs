@@ -9,7 +9,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 const TRAY_ID: &str = "campfire-desktop-tray";
 const SCREEN_LOCK_CACHE_TTL: Duration = Duration::from_secs(2);
-static SCREEN_LOCK_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+static SCREEN_LOCK_CACHE: Mutex<Option<(Instant, &'static str)>> = Mutex::new(None);
 
 pub struct TrayState {
     pub available: AtomicBool,
@@ -56,13 +56,13 @@ pub fn init_tray(app: &AppHandle, state: &TrayState) {
             .on_menu_event(|app, event| match event.id.as_ref() {
                 "show" => show_main_window(app),
                 "presence_online" => {
-                    let _ = app.emit("tray-presence", "online");
+                    let _ = app.emit_to("main", "tray-presence", "online");
                 }
                 "presence_idle" => {
-                    let _ = app.emit("tray-presence", "idle");
+                    let _ = app.emit_to("main", "tray-presence", "idle");
                 }
                 "presence_dnd" => {
-                    let _ = app.emit("tray-presence", "dnd");
+                    let _ = app.emit_to("main", "tray-presence", "dnd");
                 }
                 "quit" => {
                     app.exit(0);
@@ -159,46 +159,121 @@ pub fn tray_hide_main(
     Ok(false)
 }
 
-fn probe_screen_locked_uncached() -> bool {
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_valid_xdg_session_id(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+#[cfg(target_os = "linux")]
+fn query_loginctl_locked_hint(session_id: &str) -> Option<bool> {
+    if !is_valid_xdg_session_id(session_id) {
+        return None;
+    }
+    let output = std::process::Command::new("loginctl")
+        .args(["show-session", session_id.trim(), "-p", "LockedHint", "--value"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&output.stdout).trim().to_ascii_lowercase();
+    match txt.as_str() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fallback_user_session_locked() -> &'static str {
+    let username = std::env::var("USER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::process::Command::new("id")
+                .args(["-un"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let Some(user) = username else {
+        return "unknown";
+    };
+    let Ok(output) = std::process::Command::new("loginctl")
+        .args(["list-sessions", "--no-legend"])
+        .output()
+    else {
+        return "unknown";
+    };
+    if !output.status.success() {
+        return "unknown";
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut saw_verified = false;
+    for line in stdout.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let sid = cols[0];
+        let row_user = cols[2];
+        if row_user != user || !is_valid_xdg_session_id(sid) {
+            continue;
+        }
+        if let Some(locked) = query_loginctl_locked_hint(sid) {
+            if locked {
+                return "locked";
+            }
+            saw_verified = true;
+        }
+    }
+    if saw_verified {
+        "unlocked"
+    } else {
+        "unknown"
+    }
+}
+
+fn probe_screen_locked_uncached() -> &'static str {
     #[cfg(target_os = "linux")]
     {
         if let Ok(session_id) = std::env::var("XDG_SESSION_ID") {
-            if !session_id.trim().is_empty() {
-                if let Ok(output) = std::process::Command::new("loginctl")
-                    .args([
-                        "show-session",
-                        session_id.trim(),
-                        "-p",
-                        "LockedHint",
-                        "--value",
-                    ])
-                    .output()
-                {
-                    if output.status.success() {
-                        let txt = String::from_utf8_lossy(&output.stdout);
-                        return txt.trim().eq_ignore_ascii_case("yes");
-                    }
+            let trimmed = session_id.trim();
+            if is_valid_xdg_session_id(trimmed) {
+                if let Some(locked) = query_loginctl_locked_hint(trimmed) {
+                    return if locked { "locked" } else { "unlocked" };
                 }
             }
         }
+        return fallback_user_session_locked();
     }
-    false
+    #[cfg(not(target_os = "linux"))]
+    {
+        "unknown"
+    }
 }
 
 #[tauri::command]
-pub async fn is_screen_locked() -> bool {
+pub async fn is_screen_locked() -> String {
     if let Ok(guard) = SCREEN_LOCK_CACHE.lock() {
         if let Some((at, val)) = *guard {
             if at.elapsed() < SCREEN_LOCK_CACHE_TTL {
-                return val;
+                return val.to_string();
             }
         }
     }
-    let locked = tokio::task::spawn_blocking(probe_screen_locked_uncached)
+    let state = tokio::task::spawn_blocking(probe_screen_locked_uncached)
         .await
-        .unwrap_or(false);
+        .unwrap_or("unknown");
     if let Ok(mut guard) = SCREEN_LOCK_CACHE.lock() {
-        *guard = Some((Instant::now(), locked));
+        *guard = Some((Instant::now(), state));
     }
-    locked
+    state.to_string()
 }

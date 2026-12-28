@@ -79,6 +79,7 @@ export interface MediaTransport {
   switchInputDevice(deviceId: string, label?: string): Promise<void>;
   switchOutputDevice(deviceId: string, label?: string): Promise<void>;
   switchVideoDevice(deviceId: string, label?: string): Promise<void>;
+  updateSFrameKey(newMek: Uint8Array): Promise<void>;
   enumerateDevices(): Promise<MediaDeviceListDto>;
   getState(): MediaState;
   onStateChange(listener: (state: MediaState) => void): () => void;
@@ -264,6 +265,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
 
   private lk: LiveKitLikeModule | null = null;
   private room: LiveKitLikeRoom | null = null;
+  private keyProvider: { setKey(key: ArrayBufferLike): Promise<void> } | null = null;
   private worker: Worker | null = null;
   private proxyId: string | null = null;
   private activeParams: MediaConnectParams | null = null;
@@ -361,8 +363,27 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     }
   }
 
+  private applySinkId(target: string): void {
+    const sinkId = !target || target === "Default" ? "" : target;
+    try {
+      const ctxAny = this.sharedAudioCtx as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null;
+      if (ctxAny && typeof ctxAny.setSinkId === "function") {
+        void ctxAny.setSinkId(sinkId).catch(() => {});
+      }
+    } catch {
+      // setSinkId may be unsupported on some runtimes
+    }
+    for (const pipe of this.audioPipelines.values()) {
+      const elAny = pipe.el as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+      if (elAny && typeof elAny.setSinkId === "function") {
+        void elAny.setSinkId(sinkId).catch(() => {});
+      }
+    }
+  }
+
   private scheduleOutputRoute(labelOrId?: string): void {
     const target = labelOrId ?? this.preferredOutput;
+    this.applySinkId(target);
     if (!target || target === "Default") return;
     void this.audioOutputOps.applyOutput(target);
     if (this.outputRouteTimer !== null) {
@@ -370,6 +391,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     }
     this.outputRouteTimer = setTimeout(() => {
       this.outputRouteTimer = null;
+      this.applySinkId(this.preferredOutput);
       void this.audioOutputOps.applyOutput(this.preferredOutput);
     }, 450);
   }
@@ -455,6 +477,11 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         el.srcObject = new MediaStream([track]);
         el.volume = Math.max(0, Math.min(1, effectiveGain));
         el.muted = effectiveGain === 0;
+        const elAny = el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+        if (typeof elAny.setSinkId === "function") {
+          const sinkId = this.preferredOutput === "Default" ? "" : this.preferredOutput;
+          void elAny.setSinkId(sinkId).catch(() => {});
+        }
         void el.play?.().catch(() => {});
         this.audioPipelines.set(key, {
           trackId: track.id,
@@ -738,6 +765,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       this.worker = worker;
 
       const keyProvider = new lk.ExternalE2EEKeyProvider();
+      this.keyProvider = keyProvider;
       try {
         await keyProvider.setKey(mekCopy.buffer);
       } finally {
@@ -802,6 +830,21 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           this.state.error =
             "A media encryption error occurred. Some participants may be using a mismatched key.";
           this.emit();
+        });
+      }
+      if (ev.Reconnecting) {
+        room.on(ev.Reconnecting, () => {
+          if (this.connectGen !== myGen || this.room !== room) return;
+          this.state.status = "reconnecting";
+          this.emit();
+        });
+      }
+      if (ev.Reconnected) {
+        room.on(ev.Reconnected, () => {
+          if (this.connectGen !== myGen || this.room !== room) return;
+          this.state.status = "connected";
+          this.state.error = null;
+          this.syncParticipants();
         });
       }
       room.on(ev.Disconnected, () => {
@@ -1308,16 +1351,38 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     this.emit();
   }
 
+  async updateSFrameKey(newMek: Uint8Array): Promise<void> {
+    if (!validateSframeMek(newMek)) {
+      const raw = newMek as unknown;
+      if (raw instanceof Uint8Array) raw.fill(0);
+      throw new Error("Invalid 32-byte SFrame MEK for rotation.");
+    }
+    const kp = this.keyProvider;
+    const copy = new Uint8Array(32);
+    try {
+      if (!kp) return;
+      copy.set(newMek);
+      await kp.setKey(copy.buffer);
+    } finally {
+      copy.fill(0);
+      newMek.fill(0);
+    }
+  }
+
   async switchInputDevice(deviceId: string, _label?: string): Promise<void> {
-    if (!this.room || !deviceId || deviceId === "Default") return;
-    await this.room.switchActiveDevice("audioinput", deviceId);
+    if (!this.room || !deviceId) return;
+    const target = deviceId === "Default" ? "default" : deviceId;
+    await this.room.switchActiveDevice("audioinput", target);
   }
 
   async switchOutputDevice(deviceId: string, _label?: string): Promise<void> {
     const target = deviceId || "Default";
     this.preferredOutput = target;
-    if (this.room && target !== "Default") {
-      await this.room.switchActiveDevice("audiooutput", target).catch(() => {});
+    this.applySinkId(target);
+    if (this.room) {
+      await this.room
+        .switchActiveDevice("audiooutput", target === "Default" ? "default" : target)
+        .catch(() => {});
     }
     if (target !== "Default") {
       await this.audioOutputOps.applyOutput(target);
@@ -1325,8 +1390,9 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   }
 
   async switchVideoDevice(deviceId: string, _label?: string): Promise<void> {
-    if (!this.room || !deviceId || deviceId === "Default") return;
-    await this.room.switchActiveDevice("videoinput", deviceId);
+    if (!this.room || !deviceId) return;
+    const target = deviceId === "Default" ? "default" : deviceId;
+    await this.room.switchActiveDevice("videoinput", target);
   }
 
   async enumerateDevices(): Promise<MediaDeviceListDto> {
@@ -1387,6 +1453,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       }
       this.room = null;
     }
+    this.keyProvider = null;
     if (this.worker) {
       try {
         this.worker.terminate();

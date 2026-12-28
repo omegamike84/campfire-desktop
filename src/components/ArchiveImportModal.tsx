@@ -5,7 +5,7 @@ import {
   type ArchiveImportProgress,
   type ArchiveParseResult,
 } from "../services/archiveImporter";
-import { useEscapeKey } from "../utils/modal";
+import { useEscapeKey, useModalFocusTrap } from "../utils/modal";
 import { IconClose } from "./Icons";
 
 interface ArchiveImportModalProps {
@@ -35,7 +35,9 @@ export function ArchiveImportModal({ channelTitle, onImport, onClose }: ArchiveI
     abortRef.current?.abort();
     onClose();
   };
+  const cardRef = useRef<HTMLDivElement | null>(null);
   useEscapeKey(requestClose);
+  useModalFocusTrap(cardRef, true);
 
   const onFile = async (e: Event) => {
     setError(null);
@@ -91,9 +93,11 @@ export function ArchiveImportModal({ channelTitle, onImport, onClose }: ArchiveI
       role="dialog"
       aria-modal="true"
       aria-label={`Import Archive into #${channelTitle}`}
-      onClick={requestClose}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) requestClose();
+      }}
     >
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div ref={cardRef} className="modal-card">
         <div className="modal-header">
           <span className="modal-title">Import Archive into #{channelTitle}</span>
           <button type="button" className="icon-btn" onClick={requestClose} aria-label="Close">

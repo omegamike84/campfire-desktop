@@ -30,13 +30,16 @@ export function VoiceDock({
 }: VoiceDockProps) {
   if (media.status === "idle") return null;
 
-  const statusText = media.e2eeActive
-    ? "Encrypted Call"
-    : media.status === "connecting"
-      ? "Connecting…"
-      : media.e2eeBlockedReason
-        ? "Encryption Blocked"
-        : "Call Error";
+  const statusText =
+    media.status === "reconnecting"
+      ? "Reconnecting…"
+      : media.e2eeActive
+        ? "Encrypted Call"
+        : media.status === "connecting"
+          ? "Connecting…"
+          : media.e2eeBlockedReason
+            ? "Encryption Blocked"
+            : "Call Error";
   const subText = media.deafened
     ? "Deafened"
     : media.inputMode === "push_to_talk"

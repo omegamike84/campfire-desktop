@@ -56,6 +56,8 @@ function formatMediaStatus(status: MediaState["status"]): string {
   switch (status) {
     case "connecting":
       return "Connecting…";
+    case "reconnecting":
+      return "Reconnecting…";
     case "connected":
       return "Connected";
     case "error":

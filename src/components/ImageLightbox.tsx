@@ -1,4 +1,5 @@
-import { useEscapeKey } from "../utils/modal";
+import { useRef } from "preact/hooks";
+import { useEscapeKey, useModalFocusTrap } from "../utils/modal";
 import { IconClose, IconDownload } from "./Icons";
 
 interface ImageLightboxProps {
@@ -11,13 +12,23 @@ interface ImageLightboxProps {
 const SAFE_IMAGE_SRC_RE = /^(blob:|data:image\/(png|jpeg|webp);base64,)/i;
 
 export function ImageLightbox({ src, filename, onDownload, onClose }: ImageLightboxProps) {
+  const cardRef = useRef<HTMLDivElement | null>(null);
   useEscapeKey(onClose);
+  useModalFocusTrap(cardRef, true);
   const safeSrc = SAFE_IMAGE_SRC_RE.test(src) ? src : null;
   return (
-    <div className="modal-overlay" onClick={onClose} role="dialog" aria-modal="true" aria-label={filename}>
+    <div
+      className="modal-overlay"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      role="dialog"
+      aria-modal="true"
+      aria-label={filename}
+    >
       <div
+        ref={cardRef}
         style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "10px" }}
-        onClick={(e) => e.stopPropagation()}
       >
         {safeSrc ? (
           <img className="lightbox-img" src={safeSrc} alt={filename} />

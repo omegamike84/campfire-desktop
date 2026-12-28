@@ -7,6 +7,7 @@ import {
   PRESET_ORDER,
   REQUIRED_TOKENS,
   SYSTEM_PRESET,
+  computeContrast,
   exportThemeJson,
   getPalette,
   isValidHexColor,
@@ -115,6 +116,14 @@ export function AppearanceTab({
   };
 
   const customList = Object.values(customThemes);
+  const primaryContrast = computeContrast(draftTokens.text_primary, draftTokens.bg_surface);
+  const mutedContrast = computeContrast(draftTokens.text_muted, draftTokens.bg_surface);
+  const lowContrastWarning =
+    primaryContrast > 0 && primaryContrast < 4.5
+      ? `Low contrast: Primary Text on Panel Surface is ${primaryContrast.toFixed(1)}:1 (WCAG AA recommends ≥ 4.5:1).`
+      : mutedContrast > 0 && mutedContrast < 3.0
+        ? `Low contrast: Muted Text on Panel Surface is ${mutedContrast.toFixed(1)}:1 (recommend ≥ 3.0:1).`
+        : null;
 
   return (
     <div className="stack" style={{ gap: "14px" }}>
@@ -290,6 +299,11 @@ export function AppearanceTab({
           })}
         </div>
 
+        {lowContrastWarning && (
+          <div className="alert alert-warning" role="status">
+            {lowContrastWarning}
+          </div>
+        )}
         {themeErr && (
           <div className="alert alert-danger" role="alert">
             {themeErr}

@@ -43,7 +43,7 @@ export const ADMIN_TABS: readonly AdminTabMeta[] = [
     id: "invites",
     label: "Invites & Accounts",
     shortLabel: "Invites",
-    ownerAdminOnly: false,
+    ownerAdminOnly: true,
     description: "Create invite links and pre-provision accounts with one-time claim links.",
   },
   {
@@ -113,7 +113,6 @@ export const MAX_REPITCH_JSON_BYTES = 25 * 1024 * 1024; // 25 MiB
 const MODERATOR_ALLOWED_TABS = new Set<AdminTabId>([
   "members",
   "audit",
-  "invites",
   "channels",
 ]);
 

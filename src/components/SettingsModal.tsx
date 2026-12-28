@@ -1,10 +1,11 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { AccountRuntimeState } from "../services/accountManager";
 import type { HotkeyStatus } from "../services/hotkeyService";
 import type { MediaDeviceListDto } from "../services/mediaTransport";
 import type { CustomThemeEntry } from "../themes";
 import type { DesktopPreferences, RemoteActivity } from "../types";
-import { useEscapeKey } from "../utils/modal";
+import { useEscapeKey, useModalFocusTrap } from "../utils/modal";
+import { ConfirmModal } from "./ConfirmModal";
 import { IconClose } from "./Icons";
 import { AboutTab } from "./settings/AboutTab";
 import { ActivityTab, type ActivityAccountSummary } from "./settings/ActivityTab";
@@ -34,6 +35,9 @@ export interface SettingsModalProps {
   onLockKeystore: () => void;
   onAccountRefresh?: (accountKey?: string) => void | Promise<void>;
   onAccountDeleted?: (accountKey: string) => void | Promise<void>;
+  onSignOutDevice?: (accountKey: string) => void | Promise<void>;
+  onReconnectAccount?: (accountKey: string) => void;
+  onAvatarChanged?: (accountKey: string, userId: string) => void;
   onOpenFingerprint?: (accountKey?: string) => void;
   onShowToast?: (message: string, kind?: "info" | "success" | "warning" | "danger") => void;
   onClose: () => void;
@@ -61,11 +65,17 @@ export function SettingsModal({
   onLockKeystore,
   onAccountRefresh,
   onAccountDeleted,
+  onSignOutDevice,
+  onReconnectAccount,
+  onAvatarChanged,
   onOpenFingerprint,
   onShowToast,
   onClose,
 }: SettingsModalProps) {
-  useEscapeKey(onClose);
+  const [confirmLock, setConfirmLock] = useState(false);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  useEscapeKey(onClose, !confirmLock);
+  useModalFocusTrap(cardRef, !confirmLock);
 
   const runtimeAccounts: AccountRuntimeState[] = [];
   const summaryAccounts: SettingsAccountSummary[] = [];
@@ -129,14 +139,17 @@ export function SettingsModal({
   const activeTabDef = SETTINGS_TABS.find((t) => t.id === activeTab) ?? SETTINGS_TABS[0];
 
   return (
-    <div
-      className="modal-overlay"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Settings"
-      onClick={onClose}
-    >
-      <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
+    <>
+      <div
+        className="modal-overlay"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
+      >
+        <div ref={cardRef} className="modal-card wide">
         <div className="modal-header">
           <span className="modal-title">Settings — {activeTabDef.label}</span>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
@@ -181,6 +194,9 @@ export function SettingsModal({
                 onSelectAccountKey={setSelectedAccountKey}
                 onAccountRefresh={onAccountRefresh}
                 onAccountDeleted={onAccountDeleted}
+                onSignOutDevice={onSignOutDevice}
+                onReconnectAccount={onReconnectAccount}
+                onAvatarChanged={onAvatarChanged}
                 onShowToast={onShowToast}
                 onCloseModal={onClose}
               />
@@ -244,8 +260,8 @@ export function SettingsModal({
         </div>
 
         <div className="modal-footer">
-          <button type="button" className="btn danger" onClick={onLockKeystore}>
-            Lock Keystore
+          <button type="button" className="btn" onClick={() => setConfirmLock(true)}>
+            Lock Keystore…
           </button>
           <button type="button" className="btn primary" onClick={onClose}>
             Done
@@ -253,5 +269,19 @@ export function SettingsModal({
         </div>
       </div>
     </div>
+    {confirmLock && (
+      <ConfirmModal
+        title="Lock Encrypted Keystore?"
+        body="Disconnects active voice/video calls, closes pop-out windows, and clears unlocked keys and messages from memory until you unlock again."
+        confirmLabel="Lock Keystore"
+        danger
+        onConfirm={() => {
+          setConfirmLock(false);
+          onLockKeystore();
+        }}
+        onCancel={() => setConfirmLock(false)}
+      />
+    )}
+    </>
   );
 }

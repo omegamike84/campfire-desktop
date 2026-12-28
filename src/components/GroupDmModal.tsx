@@ -1,14 +1,14 @@
-import { useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
 import { b64Encode, utf8Encode, type DmThread } from "@campfire/sdk/browser";
 import type { AccountRuntimeState } from "../services/accountManager";
-import { useEscapeKey } from "../utils/modal";
+import { useEscapeKey, useModalFocusTrap } from "../utils/modal";
 
 interface Props {
   accounts: AccountRuntimeState[];
   existingDm?: { accountKey: string; dm: DmThread } | null;
   onEnsureChannelCek: (accountKey: string, channelId: string, isDm: boolean) => Promise<{ epoch: number; cek: Uint8Array }>;
   onPersistAccount: (accountKey: string) => Promise<void>;
-  onDone: () => void;
+  onDone: (accountKey: string) => void;
   onClose: () => void;
 }
 
@@ -18,7 +18,9 @@ export function GroupDmModal({ accounts, existingDm, onEnsureChannelCek, onPersi
   const [groupName, setGroupName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
   useEscapeKey(onClose);
+  useModalFocusTrap(cardRef, true);
 
   const acc = accounts.find((a) => a.accountKey === accountKey);
   const friends = acc?.friends.filter((f) => f.status === "accepted" && f.peer_user_id) ?? [];
@@ -48,7 +50,7 @@ export function GroupDmModal({ accounts, existingDm, onEnsureChannelCek, onPersi
         );
         await acc.client.updateGroupDmName(dm.dm_id, b64Encode(ct), b64Encode(nonce)).catch(() => {});
       }
-      onDone();
+      onDone(acc.accountKey);
       onClose();
     } catch (err) {
       setError(String(err));
@@ -71,7 +73,7 @@ export function GroupDmModal({ accounts, existingDm, onEnsureChannelCek, onPersi
         utf8Encode(`campfire-dm-name-v1|${existingDm.dm.dm_id}`),
       );
       await acc.client.updateGroupDmName(existingDm.dm.dm_id, b64Encode(ct), b64Encode(nonce));
-      onDone();
+      onDone(acc.accountKey);
       onClose();
     } catch (err) {
       setError(String(err));
@@ -91,7 +93,7 @@ export function GroupDmModal({ accounts, existingDm, onEnsureChannelCek, onPersi
           .catch(() => {});
         await onPersistAccount(acc.accountKey);
       }
-      onDone();
+      onDone(acc.accountKey);
     } catch (err) {
       setError(String(err));
     }
@@ -110,7 +112,7 @@ export function GroupDmModal({ accounts, existingDm, onEnsureChannelCek, onPersi
       } catch {
         // another member may rotate concurrently
       }
-      onDone();
+      onDone(acc.accountKey);
     } catch (err) {
       setError(String(err));
     }
@@ -126,7 +128,7 @@ export function GroupDmModal({ accounts, existingDm, onEnsureChannelCek, onPersi
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div class="panel-card modal-card">
+      <div ref={cardRef} class="panel-card modal-card">
         <div class="modal-header">
           <h2 class="panel-title">{existingDm ? "Manage Group DM" : "New Group DM"}</h2>
           <button class="icon-btn" onClick={onClose} aria-label="Close">×</button>

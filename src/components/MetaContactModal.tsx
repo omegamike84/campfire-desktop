@@ -1,7 +1,7 @@
-import { useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
 import type { AccountRuntimeState } from "../services/accountManager";
 import type { MetaContact } from "../types";
-import { useEscapeKey } from "../utils/modal";
+import { useEscapeKey, useModalFocusTrap } from "../utils/modal";
 
 interface SeedFriend {
   accountKey: string;
@@ -20,7 +20,9 @@ interface Props {
 export function MetaContactModal({ seed, accounts, onSave, onClose }: Props) {
   const [name, setName] = useState(seed.displayName);
   const [selected, setSelected] = useState<string[]>([`${seed.accountKey}::${seed.peerUserId}`]);
+  const formRef = useRef<HTMLFormElement | null>(null);
   useEscapeKey(onClose);
+  useModalFocusTrap(formRef, true);
 
   const candidates: SeedFriend[] = [];
   for (const acc of accounts) {
@@ -63,7 +65,7 @@ export function MetaContactModal({ seed, accounts, onSave, onClose }: Props) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <form class="panel-card modal-card" onSubmit={handleSubmit}>
+      <form ref={formRef} class="panel-card modal-card" onSubmit={handleSubmit}>
         <div class="modal-header">
           <h2 class="panel-title">Merge into Local Meta-Contact</h2>
           <button class="icon-btn" type="button" onClick={onClose} aria-label="Close">×</button>

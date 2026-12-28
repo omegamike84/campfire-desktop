@@ -9,7 +9,8 @@ import type {
   SearchHit,
 } from "../types";
 import { DEFAULT_PREFERENCES } from "../types.ts";
-export { makeAccountKey, normalizeServerUrl } from "./url.ts";
+import { makeAccountKey, normalizeServerUrl } from "./url.ts";
+export { makeAccountKey, normalizeServerUrl };
 
 export async function storeStatus(): Promise<KeystoreStatus> {
   return invoke<KeystoreStatus>("store_status");
@@ -300,6 +301,7 @@ export async function storeSearchMessages(
 
 export class TauriPinStorage implements PinStorage {
   private lastSaved = new Map<string, string>();
+  private loaded = false;
 
   async load(): Promise<Record<string, string>> {
     const all = await invoke<Record<string, string>>("store_list_pins");
@@ -307,20 +309,85 @@ export class TauriPinStorage implements PinStorage {
     for (const [k, v] of Object.entries(all)) {
       this.lastSaved.set(k, v);
     }
+    this.loaded = true;
     return all;
   }
 
   async save(pins: Record<string, string>): Promise<void> {
-    const writes: Promise<void>[] = [];
+    const ops: Promise<void>[] = [];
     for (const [k, v] of Object.entries(pins)) {
       if (this.lastSaved.get(k) !== v) {
-        writes.push(
+        ops.push(
           invoke<void>("store_set_pin", { pinKey: k, fingerprint: v }).then(() => {
             this.lastSaved.set(k, v);
           }),
         );
       }
     }
-    await Promise.all(writes);
+    for (const oldKey of [...this.lastSaved.keys()]) {
+      if (!(oldKey in pins)) {
+        ops.push(
+          invoke<void>("store_delete_pin", { pinKey: oldKey }).then(() => {
+            this.lastSaved.delete(oldKey);
+          }),
+        );
+      }
+    }
+    await Promise.all(ops);
+  }
+
+  createOriginScopedPinStorage(rawOrigin: string): PinStorage {
+    const origin = normalizeServerUrl(rawOrigin).replace(/\/+$/, "").toLowerCase();
+    const devicePrefix = `device:${origin}:`;
+    const isScopedDeviceKey = (k: string): boolean =>
+      k.startsWith("device:") && !k.startsWith("device:http://") && !k.startsWith("device:https://");
+    const toGlobal = (k: string): string =>
+      isScopedDeviceKey(k) ? `${devicePrefix}${k.slice("device:".length).toLowerCase()}` : k;
+
+    return {
+      load: async (): Promise<Record<string, string>> => {
+        if (!this.loaded) {
+          await this.load();
+        }
+        const scoped: Record<string, string> = {};
+        for (const [k, v] of this.lastSaved.entries()) {
+          if (k.startsWith(devicePrefix)) {
+            scoped[`device:${k.slice(devicePrefix.length)}`] = v;
+          } else if (!k.startsWith("device:")) {
+            scoped[k] = v;
+          }
+        }
+        return scoped;
+      },
+      save: async (pins: Record<string, string>): Promise<void> => {
+        if (!this.loaded) {
+          await this.load();
+        }
+        const nextGlobal = new Map<string, string>();
+        for (const [k, v] of Object.entries(pins)) {
+          nextGlobal.set(toGlobal(k), v);
+        }
+        const ops: Promise<void>[] = [];
+        for (const [gk, v] of nextGlobal.entries()) {
+          if (this.lastSaved.get(gk) !== v) {
+            ops.push(
+              invoke<void>("store_set_pin", { pinKey: gk, fingerprint: v }).then(() => {
+                this.lastSaved.set(gk, v);
+              }),
+            );
+          }
+        }
+        for (const oldKey of [...this.lastSaved.keys()]) {
+          if (oldKey.startsWith(devicePrefix) && !nextGlobal.has(oldKey)) {
+            ops.push(
+              invoke<void>("store_delete_pin", { pinKey: oldKey }).then(() => {
+                this.lastSaved.delete(oldKey);
+              }),
+            );
+          }
+        }
+        await Promise.all(ops);
+      },
+    };
   }
 }

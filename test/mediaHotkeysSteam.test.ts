@@ -1062,3 +1062,38 @@ test("SteamPresenceService normalizes URLs, discards stale polls, and checks sen
   assert.deepEqual(sentTitles, ["Portal Fake"]);
   svc.dispose();
 });
+
+test("MediaTransport reflects RoomEvent.Reconnecting and RoomEvent.Reconnected in state", async () => {
+  const { room, handlers } = makeFakeRoom();
+  const lk: LiveKitLikeModule = {
+    ...makeFakeLk({ e2eeSupported: true, room }),
+    RoomEvent: {
+      ...makeFakeLk({ e2eeSupported: true, room }).RoomEvent,
+      Reconnecting: "reconnecting",
+      Reconnected: "reconnected",
+    },
+  };
+  const t = new LiveKitJsMediaTransport({
+    lkLoader: async () => lk,
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+    enumerateNavigatorDevices: async () => [],
+  });
+  await t.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Voice",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://example.org/lk",
+    token: "tok",
+    mek: new Uint8Array(32).fill(9),
+  });
+  assert.equal(t.getState().status, "connected");
+  handlers.get("reconnecting")?.forEach((fn) => fn());
+  assert.equal(t.getState().status, "reconnecting");
+  handlers.get("reconnected")?.forEach((fn) => fn());
+  assert.equal(t.getState().status, "connected");
+  await t.disconnect();
+});

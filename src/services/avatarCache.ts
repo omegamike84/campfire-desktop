@@ -1,4 +1,5 @@
 import type { CampfirePortableClient } from "@campfire/sdk/browser";
+import { isAllowedImageMagic, isSafeImageHeader } from "./fileTransfer";
 
 interface CachedAvatar {
   url: string | null;
@@ -86,7 +87,13 @@ export class AvatarCache {
         this.map.delete(k);
         const safeCopy = new Uint8Array(res.data.byteLength);
         safeCopy.set(res.data);
-        const blob = new Blob([safeCopy], { type: res.mimeType ?? "image/png" });
+        const detectedMime = isAllowedImageMagic(safeCopy);
+        if (!detectedMime || !isSafeImageHeader(safeCopy)) {
+          this.map.set(k, { url: null, bytes: 0, etag: null, checkedAt: Date.now() });
+          this.evictIfNeeded();
+          return null;
+        }
+        const blob = new Blob([safeCopy], { type: detectedMime });
         const url = URL.createObjectURL(blob);
         this.map.set(k, { url, bytes: safeCopy.byteLength, etag: res.etag, checkedAt: Date.now() });
         this.totalBytes += safeCopy.byteLength;

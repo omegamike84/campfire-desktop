@@ -1,5 +1,5 @@
-import { useState } from "preact/hooks";
-import { useEscapeKey } from "../utils/modal";
+import { useRef, useState } from "preact/hooks";
+import { useEscapeKey, useModalFocusTrap } from "../utils/modal";
 import { IconClose, IconShield } from "./Icons";
 
 export function formatSafetyCode(hex: string): string {
@@ -32,7 +32,9 @@ export function FingerprintModal({
   onRepin,
   onClose,
 }: FingerprintModalProps) {
+  const cardRef = useRef<HTMLDivElement | null>(null);
   useEscapeKey(onClose);
+  useModalFocusTrap(cardRef, true);
   const [confirmStep, setConfirmStep] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,9 +67,11 @@ export function FingerprintModal({
       role="dialog"
       aria-modal="true"
       aria-label={isKeyChange ? `Key Changed: ${peerName}` : `Safety Fingerprint: ${peerName}`}
-      onClick={onClose}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div ref={cardRef} className="modal-card">
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
             <IconShield />

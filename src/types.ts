@@ -127,6 +127,7 @@ export interface PersistedAccountPayload {
   dm_ratchet_states?: Record<string, Record<string, any>>;
   presence_override?: PresenceStatus | null;
   server_sig_fingerprint?: string;
+  pinned_community_root?: Record<string, any> | null;
 }
 
 export interface MetaContactMember {
@@ -323,7 +324,7 @@ export interface ParticipantTile {
 }
 
 export interface MediaState {
-  status: "idle" | "connecting" | "connected" | "error";
+  status: "idle" | "connecting" | "connected" | "reconnecting" | "error";
   mode: "channel" | "dm_call" | null;
   accountKey: string | null;
   channelId: string | null;

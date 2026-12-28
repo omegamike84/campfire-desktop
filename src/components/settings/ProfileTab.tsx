@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { AccountRuntimeState } from "../../services/accountManager";
 import { isAllowedImageMagic, isSafeImageHeader } from "../../services/fileTransfer";
 import { formatByteSize } from "../../utils/filename";
+import { ConfirmModal } from "../ConfirmModal";
 import {
   MAX_AVATAR_BYTES,
   computeSquareCropRect,
@@ -16,6 +17,9 @@ interface ProfileTabProps {
   onSelectAccountKey: (key: string) => void;
   onAccountRefresh?: (accountKey?: string) => void | Promise<void>;
   onAccountDeleted?: (accountKey: string) => void | Promise<void>;
+  onSignOutDevice?: (accountKey: string) => void | Promise<void>;
+  onReconnectAccount?: (accountKey: string) => void;
+  onAvatarChanged?: (accountKey: string, userId: string) => void;
   onShowToast?: (message: string, kind?: "info" | "success" | "warning" | "danger") => void;
   onCloseModal: () => void;
 }
@@ -28,6 +32,9 @@ export function ProfileTab({
   onSelectAccountKey,
   onAccountRefresh,
   onAccountDeleted,
+  onSignOutDevice,
+  onReconnectAccount,
+  onAvatarChanged,
   onShowToast,
   onCloseModal,
 }: ProfileTabProps) {
@@ -68,12 +75,13 @@ export function ProfileTab({
   const [emailBusy, setEmailBusy] = useState(false);
   const [confirmRemoveEmail, setConfirmRemoveEmail] = useState(false);
 
-  // Delete account danger zone state
+  // Delete / Sign-out state
   const [deleteConfirmName, setDeleteConfirmName] = useState("");
   const [deletePassword, setDeletePassword] = useState("");
   const [deleteTotp, setDeleteTotp] = useState("");
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteArmed, setDeleteArmed] = useState(false);
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
 
   useEffect(() => {
     decodeGenRef.current += 1;
@@ -232,6 +240,7 @@ export function ProfileTab({
       cropBitmap.close();
       setCropBitmap(null);
       setCropFileName("");
+      onAvatarChanged?.(account.accountKey, account.payload.user_id);
       await onAccountRefresh?.(account.accountKey);
       if (mountedRef.current && activeKeyRef.current === account.accountKey) {
         notify(`Avatar updated (${formatByteSize(bytes.byteLength)}, metadata stripped).`, "success");
@@ -252,6 +261,7 @@ export function ProfileTab({
     try {
       await account.client.deleteAvatar();
       setConfirmDeleteAvatar(false);
+      onAvatarChanged?.(account.accountKey, account.payload.user_id);
       await onAccountRefresh?.(account.accountKey);
       notify("Avatar removed.", "success");
     } catch (err) {
@@ -304,12 +314,12 @@ export function ProfileTab({
     try {
       const authSecretB64 = await deriveAuthSecret(account.client, account.payload.username, emailPassword);
       const code = emailTotp.trim();
-      const res = await account.client.deleteAccountEmail({
+      await account.client.deleteAccountEmail({
         auth_secret_b64: authSecretB64,
         totp_code: code && /^\d{6}$/.test(code) ? code : undefined,
         backup_code: code && !/^\d{6}$/.test(code) ? code : undefined,
       });
-      setEmailConfigured(Boolean(res.email_configured));
+      setEmailConfigured(false);
       setConfirmRemoveEmail(false);
       setEmailPassword("");
       setEmailTotp("");
@@ -429,7 +439,43 @@ export function ProfileTab({
             </div>
           </div>
         </div>
+        <div className="pill-row">
+          {account.connection === "auth_required" && onReconnectAccount && (
+            <button
+              type="button"
+              className="btn sm primary"
+              onClick={() => onReconnectAccount(account.accountKey)}
+            >
+              Authenticate / Reconnect
+            </button>
+          )}
+          {onSignOutDevice && (
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setConfirmSignOut(true)}
+            >
+              Sign Out of This Device
+            </button>
+          )}
+        </div>
       </div>
+
+      {confirmSignOut && onSignOutDevice && (
+        <ConfirmModal
+          title="Sign Out of This Device?"
+          body={`Removes @${account.payload.username} on ${account.payload.server_name} from this computer without deleting your server account. You can sign back in anytime.`}
+          confirmLabel="Sign Out"
+          danger
+          onConfirm={() => {
+            const key = account.accountKey;
+            setConfirmSignOut(false);
+            void onSignOutDevice(key);
+            onCloseModal();
+          }}
+          onCancel={() => setConfirmSignOut(false)}
+        />
+      )}
 
       <div className="settings-section">
         <div className="row-between">

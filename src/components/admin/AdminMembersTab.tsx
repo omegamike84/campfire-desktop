@@ -479,34 +479,41 @@ export function AdminMembersTab({
                       </select>
                     )}
 
-                    {canAct && !isSelf && !u.is_banned && u.status !== "deleted" && modChannelId && (
-                      <>
-                        <button
-                          type="button"
-                          className="btn sm"
-                          disabled={busy}
-                          onClick={() => void handleMuteToggle(u, true)}
-                        >
-                          Mute
-                        </button>
-                        <button
-                          type="button"
-                          className="btn sm"
-                          disabled={busy}
-                          onClick={() => void handleMuteToggle(u, false)}
-                        >
-                          Unmute
-                        </button>
-                        <button
-                          type="button"
-                          className="btn sm"
-                          disabled={busy}
-                          onClick={() => handleKick(u)}
-                        >
-                          Kick
-                        </button>
-                      </>
-                    )}
+                    {canAct && !isSelf && !u.is_banned && u.status !== "deleted" && modChannelId && (() => {
+                      const targetCh = channels.find((c) => c.id === modChannelId);
+                      const chLabel = targetCh ? `#${targetCh.name}` : "selected channel";
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={busy}
+                            title={`Mute ${u.display_name} in ${chLabel}`}
+                            onClick={() => void handleMuteToggle(u, true)}
+                          >
+                            Mute in {chLabel}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={busy}
+                            title={`Unmute ${u.display_name} in ${chLabel}`}
+                            onClick={() => void handleMuteToggle(u, false)}
+                          >
+                            Unmute in {chLabel}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={busy}
+                            title={`Kick ${u.display_name} from ${chLabel}`}
+                            onClick={() => handleKick(u)}
+                          >
+                            Kick
+                          </button>
+                        </>
+                      );
+                    })()}
 
                     {canManageRolesAndSecurity && canAct && !isSelf && !u.is_bot && u.mfa_enabled && (
                       <button

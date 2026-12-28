@@ -20,6 +20,7 @@ import type {
   SlashCommandItem,
 } from "../types";
 import { EmojiPicker } from "./EmojiPicker";
+import { ConfirmModal } from "./ConfirmModal";
 import {
   IconClose,
   IconDownload,
@@ -34,6 +35,7 @@ import {
   IconShield,
   IconSmile,
   IconTrash,
+  IconUsers,
   IconVideo,
 } from "./Icons";
 
@@ -64,6 +66,8 @@ interface ChatViewProps {
   inspectorOpen: boolean;
   sidebarOpen?: boolean;
   uploadingAttachment?: boolean;
+  focusMessageId?: string | null;
+  onFocusMessageHandled?: () => void;
   onToggleSidebar?: () => void;
   onToggleInspector: () => void;
   onChangeRetention: (mode: RetentionMode) => void;
@@ -77,12 +81,13 @@ interface ChatViewProps {
   onOpenLightbox: (src: string, meta: AttachmentMeta) => void;
   onVotePoll: (poll: PollView, optionId: string) => Promise<void>;
   onClosePoll: (poll: PollView) => Promise<void>;
-  onReact: (messageId: string, emoji: string) => Promise<void>;
+  onReact: (messageId: string, emoji: string, removeSlotId?: string) => Promise<void>;
   onAcceptP2p?: (transferId: string) => void;
   onCancelP2p?: (transferId: string) => void;
   onOpenPollModal: () => void;
   onOpenArchiveModal: () => void;
   onOpenFingerprint: () => void;
+  onManageGroupDm?: () => void;
   onStartAudioCall?: () => void;
   onStartVideoCall?: () => void;
   onPopout: () => void;
@@ -184,6 +189,8 @@ export function ChatView({
   inspectorOpen,
   sidebarOpen = false,
   uploadingAttachment = false,
+  focusMessageId = null,
+  onFocusMessageHandled,
   onToggleSidebar,
   onToggleInspector,
   onChangeRetention,
@@ -203,6 +210,7 @@ export function ChatView({
   onOpenPollModal,
   onOpenArchiveModal,
   onOpenFingerprint,
+  onManageGroupDm,
   onStartAudioCall,
   onStartVideoCall,
   onPopout,
@@ -215,9 +223,41 @@ export function ChatView({
   const [windowStart, setWindowStart] = useState<number>(Math.max(0, messages.length - MAX_VISIBLE_DOM_ROWS));
   const [slashIdx, setSlashIdx] = useState(0);
   const [sending, setSending] = useState(false);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+
+  const jumpToMessage = (targetId: string) => {
+    const idx = messages.findIndex((m) => m.message_id === targetId);
+    if (idx < 0) return false;
+    setWindowStart(Math.max(0, Math.min(idx - 10, Math.max(0, messages.length - MAX_VISIBLE_DOM_ROWS))));
+    setHighlightedId(targetId);
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedId((cur) => (cur === targetId ? null : cur));
+    }, 2200);
+    requestAnimationFrame(() => {
+      const el = feedRef.current?.querySelector(`[data-message-id="${CSS.escape(targetId)}"]`) as HTMLElement | null;
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    return true;
+  };
+
+  useEffect(() => {
+    if (!focusMessageId) return;
+    if (jumpToMessage(focusMessageId)) {
+      onFocusMessageHandled?.();
+    }
+  }, [focusMessageId, messages.length]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
 
   // Clear conversation-scoped composer state and re-anchor virtualized window on switch.
   useEffect(() => {
@@ -409,6 +449,11 @@ export function ChatView({
               <IconShield size={16} />
             </button>
           )}
+          {conversation.kind === "group_dm" && onManageGroupDm && (
+            <button type="button" className="icon-btn" title="Manage Group" aria-label="Manage Group" onClick={onManageGroupDm}>
+              <IconUsers size={16} />
+            </button>
+          )}
           <button type="button" className="icon-btn" title="Create Poll" aria-label="Create Poll" onClick={onOpenPollModal}>
             <IconPoll size={16} />
           </button>
@@ -505,7 +550,11 @@ export function ChatView({
           }
 
           return (
-            <article key={msg.message_id} className="msg-row">
+            <article
+              key={msg.message_id}
+              data-message-id={msg.message_id}
+              className={`msg-row${highlightedId === msg.message_id ? " highlighted" : ""}`}
+            >
               <span className="avatar">
                 {av ? <img src={av} alt={authorLabel} /> : userInitials(authorLabel)}
               </span>
@@ -521,10 +570,21 @@ export function ChatView({
                   ))}
                 </div>
 
-                {replyMsg && (
-                  <div className="msg-reply-quote">
-                    Replying to <strong>{replyMsg.author_name}</strong>: {parseMessageBody(replyMsg.body_json).body.slice(0, 90)}
-                  </div>
+                {msg.reply_to_id && (
+                  replyMsg ? (
+                    <button
+                      type="button"
+                      className="msg-reply-quote"
+                      style={{ textAlign: "left", cursor: "pointer", background: "transparent", border: "none", padding: 0 }}
+                      onClick={() => jumpToMessage(replyMsg.message_id)}
+                    >
+                      Replying to <strong>{replyMsg.author_name}</strong>: {parseMessageBody(replyMsg.body_json).body.slice(0, 90)}
+                    </button>
+                  ) : (
+                    <div className="msg-reply-quote muted">
+                      Replying to an earlier message
+                    </div>
+                  )
                 )}
 
                 {parsed.body && (
@@ -656,8 +716,11 @@ export function ChatView({
                       <button
                         key={r.emoji}
                         type="button"
-                        className={`reaction-pill ${r.mine ? "active" : ""}`}
-                        onClick={() => void onReact(msg.message_id, r.emoji)}
+                        className={`reaction-pill ${r.mine ? "active mine" : ""}`}
+                        onClick={() => {
+                          const removeSlotId = r.mine ? r.slotIds[r.slotIds.length - 1] : undefined;
+                          void onReact(msg.message_id, r.emoji, removeSlotId);
+                        }}
                       >
                         <span>{r.emoji}</span>
                         <span>{r.count}</span>
@@ -707,9 +770,15 @@ export function ChatView({
                     <button
                       type="button"
                       className="msg-action-btn danger"
-                      title="Delete"
+                      title="Delete (Shift+Click to skip confirmation)"
                       aria-label="Delete message"
-                      onClick={() => void onDelete(msg.message_id)}
+                      onClick={(e) => {
+                        if (e.shiftKey) {
+                          void onDelete(msg.message_id);
+                        } else {
+                          setConfirmDeleteId(msg.message_id);
+                        }
+                      }}
                     >
                       <IconTrash size={13} />
                     </button>
@@ -890,6 +959,21 @@ export function ChatView({
           <div className="composer-hint">Enter to send · Shift+Enter for new line</div>
         </div>
       </div>
+
+      {confirmDeleteId && (
+        <ConfirmModal
+          title="Delete Message?"
+          body="This permanently removes the message from the server and your local history. Tip: Shift+Click Delete to skip this prompt."
+          confirmLabel="Delete"
+          danger
+          onConfirm={() => {
+            const id = confirmDeleteId;
+            setConfirmDeleteId(null);
+            void onDelete(id);
+          }}
+          onCancel={() => setConfirmDeleteId(null)}
+        />
+      )}
     </section>
   );
 }

@@ -404,12 +404,8 @@ export function SecurityTab({
       report("Recovery phrase checksum did not match. Double-check every word and order.", "danger");
       return;
     }
-    if (!recSalt.trim()) {
-      report("Enter your base64 Recovery Salt to derive your recovery key.", "danger");
-      return;
-    }
-    if (recNewPass.length < 8) {
-      report("New password must be at least 8 characters.", "danger");
+    if (recNewPass.length < 10) {
+      report("New password must be at least 10 characters.", "danger");
       return;
     }
     if (recNewPass !== recNewPassConfirm) {
@@ -419,10 +415,31 @@ export function SecurityTab({
 
     setRecBusy(true);
     try {
-      const saltBytes = b64Decode(recSalt.trim());
+      let saltB64 = recSalt.trim();
+      let loginKdf: Record<string, unknown> = {};
+      if (!saltB64) {
+        const lc = (await account.client.loginChallenge(account.payload.username)) as {
+          recovery_salt?: string;
+          kdf_params_json?: Record<string, unknown>;
+        };
+        if (lc.recovery_salt) {
+          saltB64 = lc.recovery_salt.trim();
+        }
+        loginKdf = lc.kdf_params_json ?? {};
+      }
+      if (!saltB64) {
+        report("Recovery Salt was not returned by the server. Enter it from your saved recovery kit.", "danger");
+        return;
+      }
+      const saltBytes = b64Decode(saltB64);
       const recKeys = await account.client.crypto.deriveRecoveryKeys(
         utf8Encode(wordCheck.normalized),
         saltBytes,
+        {
+          memoryKib: Number(loginKdf.memory_kib ?? ARGON2_MEMORY_KIB),
+          timeCost: Number(loginKdf.time_cost ?? ARGON2_TIME_COST),
+          parallelism: Number(loginKdf.parallelism ?? ARGON2_PARALLELISM),
+        },
       );
       const code = recCode.trim();
       const ch = await account.client.recoveryChallenge({
@@ -450,6 +467,7 @@ export function SecurityTab({
 
       const newAuthSalt = await account.client.crypto.randomBytes(ARGON2_SALT_LEN);
       const newKdf = {
+        alg: "argon2id",
         memory_kib: ARGON2_MEMORY_KIB,
         parallelism: ARGON2_PARALLELISM,
         time_cost: ARGON2_TIME_COST,
@@ -495,7 +513,7 @@ export function SecurityTab({
       });
       clearRecoveryForm();
       setRecOpen(false);
-      report("Password updated and key backup re-encrypted. Sign back in on other devices.");
+      report("Password updated and key backup re-encrypted. All devices (including this one) must sign back in.");
     } catch (err) {
       report(friendlySettingsError(err, "Could not reset password using that recovery kit."), "danger");
     } finally {
@@ -1063,16 +1081,16 @@ export function SecurityTab({
                 </label>
                 <div className="settings-grid">
                   <label className="field">
-                    <span className="field-label">Recovery Salt (from saved recovery kit)</span>
+                    <span className="field-label">Recovery Salt (optional — auto-fetched if blank)</span>
                     <input
                       type="text"
                       className="input"
-                      placeholder="Base64 value saved alongside your 24 words"
+                      placeholder="Leave blank to fetch from server"
                       value={recSalt}
                       onInput={(e) => setRecSalt((e.target as HTMLInputElement).value)}
                     />
                     <span className="muted" style={{ fontSize: "0.72em" }}>
-                      Included in your recovery kit when you created your account (separate from the 24 words).
+                      Automatically fetched from the server if blank, or paste the value saved with your recovery kit.
                     </span>
                   </label>
                   <label className="field">

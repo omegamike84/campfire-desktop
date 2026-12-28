@@ -369,3 +369,28 @@ pub fn popout_emit_stream_sync(
     }
     Ok(())
 }
+
+#[tauri::command]
+pub fn windows_close_all_popouts(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    scope: State<'_, PopoutScopeState>,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    let mut labels = scope.all_labels();
+    for label in app.webview_windows().keys() {
+        if label.starts_with("popout-") && !labels.contains(label) {
+            labels.push(label.clone());
+        }
+    }
+    for label in labels {
+        if !label.starts_with("popout-") {
+            continue;
+        }
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.close();
+        }
+    }
+    scope.clear();
+    Ok(())
+}

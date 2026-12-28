@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
-import type { CampfirePortableClient } from "@campfire/sdk/browser";
+import type { CampfirePortableClient, Channel } from "@campfire/sdk/browser";
 import { formatAdminError, formatDateTime } from "./adminHelpers";
 import {
   AdminBanner,
@@ -34,11 +34,12 @@ interface AuditLogRow {
 
 interface AdminAuditTabProps {
   client: CampfirePortableClient;
+  channels?: Channel[];
   onConfirm: (cfg: PendingConfirm) => void;
   onToast?: (msg: string) => void;
 }
 
-export function AdminAuditTab({ client, onConfirm, onToast }: AdminAuditTabProps) {
+export function AdminAuditTab({ client, channels = [], onConfirm, onToast }: AdminAuditTabProps) {
   const limit = 25;
 
   const [bans, setBans] = useState<BannedUserRow[]>([]);
@@ -259,7 +260,13 @@ export function AdminAuditTab({ client, onConfirm, onToast }: AdminAuditTabProps
                   <div className="muted" style={{ fontSize: "0.79em" }}>
                     {entry.actor_id ? `Actor: ${entry.actor_id}` : "Actor: system"}
                     {entry.target_user_id ? ` · Target: ${entry.target_user_id}` : ""}
-                    {entry.channel_id ? ` · Channel: ${entry.channel_id}` : ""}
+                    {entry.channel_id
+                      ? ` · Channel: ${
+                          channels.find((c) => c.id === entry.channel_id)?.name
+                            ? `#${channels.find((c) => c.id === entry.channel_id)!.name}`
+                            : entry.channel_id
+                        }`
+                      : ""}
                   </div>
                   {entry.notes && (
                     <div

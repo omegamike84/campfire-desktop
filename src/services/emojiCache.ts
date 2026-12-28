@@ -1,4 +1,5 @@
 import { b64Encode, type CampfirePortableClient, type CustomEmoji } from "@campfire/sdk/browser";
+import { isAllowedImageMagic, isSafeImageHeader } from "./fileTransfer";
 
 export interface UnicodeEmojiItem {
   char: string;
@@ -103,25 +104,11 @@ export class EmojiCache {
           if (this.totalBytes + plain.byteLength > MAX_EMOJI_BYTES) break;
           const copy = new Uint8Array(plain.byteLength);
           copy.set(plain);
-          const isPng =
-            copy.byteLength >= 8 &&
-            copy[0] === 0x89 &&
-            copy[1] === 0x50 &&
-            copy[2] === 0x4e &&
-            copy[3] === 0x47;
-          const isWebp =
-            copy.byteLength >= 12 &&
-            copy[0] === 0x52 &&
-            copy[1] === 0x49 &&
-            copy[2] === 0x46 &&
-            copy[3] === 0x46 &&
-            copy[8] === 0x57 &&
-            copy[9] === 0x45 &&
-            copy[10] === 0x42 &&
-            copy[11] === 0x50;
-          if (!isPng && !isWebp) continue;
-          const mime = isPng ? "image/png" : "image/webp";
-          const url = `data:${mime};base64,${b64Encode(copy)}`;
+          const detectedMime = isAllowedImageMagic(copy);
+          if ((detectedMime !== "image/png" && detectedMime !== "image/webp") || !isSafeImageHeader(copy)) {
+            continue;
+          }
+          const url = `data:${detectedMime};base64,${b64Encode(copy)}`;
           if (existing) {
             this.totalBytes -= existing.bytes;
           }

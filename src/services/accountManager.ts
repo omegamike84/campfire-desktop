@@ -50,6 +50,7 @@ export interface AccountRuntimeState {
   dmRatchets: Map<string, PortableSpqrDoubleRatchet>;
   missingHistoricalKeysNotice: boolean;
   capabilities: string[];
+  role: string;
 }
 
 export type ManagerEvent =
@@ -102,6 +103,8 @@ export class AccountManager {
   readonly tofuStore = new PortableTofuPinStore(this.crypto, this.pinStorage);
 
   private accounts = new Map<string, AccountRuntimeState>();
+  private originTofuStores = new Map<string, PortableTofuPinStore>();
+  private activeConversation: { accountKey: string; channelId: string } | null = null;
   private wsMap = new Map<string, WsLike>();
   private reconnectTimers = new Map<string, number>();
   private reconnectAttempts = new Map<string, number>();
@@ -145,6 +148,37 @@ export class AccountManager {
     return total;
   }
 
+  setActiveConversation(ref: { accountKey: string; channelId: string } | null): void {
+    this.activeConversation = ref ? { accountKey: ref.accountKey, channelId: ref.channelId } : null;
+  }
+
+  getOriginTofuStore(serverUrl: string): PortableTofuPinStore {
+    const norm = serverUrl.trim().replace(/\/+$/, "").toLowerCase();
+    let store = this.originTofuStores.get(norm);
+    if (!store) {
+      store = new PortableTofuPinStore(
+        this.crypto,
+        this.pinStorage.createOriginScopedPinStorage(norm),
+      );
+      this.originTofuStores.set(norm, store);
+    }
+    return store;
+  }
+
+  private isConversationFocused(accountKey: string, channelId: string): boolean {
+    if (!this.activeConversation) return false;
+    if (
+      this.activeConversation.accountKey !== accountKey ||
+      this.activeConversation.channelId !== channelId
+    ) {
+      return false;
+    }
+    if (typeof document !== "undefined" && typeof document.hasFocus === "function") {
+      return document.hasFocus() && !document.hidden;
+    }
+    return true;
+  }
+
   async initialize(globalPresence: PresenceStatus, syncGlobalPresence: boolean): Promise<void> {
     this.disposed = false;
     this.globalPresence = globalPresence;
@@ -175,6 +209,7 @@ export class AccountManager {
         dmRatchets,
         missingHistoricalKeysNotice: false,
         capabilities: [],
+        role: "member",
       };
       this.accounts.set(row.accountKey, state);
       if (row.enabled) {
@@ -185,16 +220,38 @@ export class AccountManager {
     this.emit({ type: "accounts_changed" });
   }
 
+  private restoreDmRatchets(
+    client: CampfirePortableClient,
+    rawStates?: Record<string, Record<string, any>>,
+  ): Map<string, PortableSpqrDoubleRatchet> {
+    const dmRatchets = new Map<string, PortableSpqrDoubleRatchet>();
+    if (rawStates && typeof rawStates === "object") {
+      for (const [channelId, rawState] of Object.entries(rawStates)) {
+        if (!rawState || typeof rawState !== "object") continue;
+        try {
+          const normCid = channelId.trim().toLowerCase();
+          const ratchet = PortableSpqrDoubleRatchet.fromState(rawState, this.mlkem);
+          dmRatchets.set(normCid, ratchet);
+          client.setDmRatchet(normCid, ratchet);
+        } catch (err) {
+          console.warn("[CampfireDesktop] Failed to restore DM ratchet state:", channelId, err);
+        }
+      }
+    }
+    return dmRatchets;
+  }
+
   private buildClient(payload: PersistedAccountPayload): {
     client: CampfirePortableClient;
     dmRatchets: Map<string, PortableSpqrDoubleRatchet>;
   } {
+    const scopedTofu = this.getOriginTofuStore(payload.server_url);
     const client = new CampfirePortableClient(payload.server_url, {
       cryptoProvider: this.crypto,
       fetchImpl: this.fetchImpl,
       wsFactory: this.wsFactory,
-      pinStorage: this.pinStorage,
-      tofuStore: this.tofuStore,
+      pinStorage: this.pinStorage.createOriginScopedPinStorage(payload.server_url),
+      tofuStore: scopedTofu,
       accessToken: payload.access_token,
       refreshToken: payload.refresh_token,
       deviceId: payload.device_id,
@@ -211,20 +268,7 @@ export class AccountManager {
     if (payload.cek_keyring && Object.keys(payload.cek_keyring).length > 0) {
       client.importKeyring(payload.cek_keyring);
     }
-    const dmRatchets = new Map<string, PortableSpqrDoubleRatchet>();
-    if (payload.dm_ratchet_states && typeof payload.dm_ratchet_states === "object") {
-      for (const [channelId, rawState] of Object.entries(payload.dm_ratchet_states)) {
-        if (!rawState || typeof rawState !== "object") continue;
-        try {
-          const normCid = channelId.trim().toLowerCase();
-          const ratchet = PortableSpqrDoubleRatchet.fromState(rawState, this.mlkem);
-          dmRatchets.set(normCid, ratchet);
-          client.setDmRatchet(normCid, ratchet);
-        } catch (err) {
-          console.warn("[CampfireDesktop] Failed to restore DM ratchet state:", channelId, err);
-        }
-      }
-    }
+    const dmRatchets = this.restoreDmRatchets(client, payload.dm_ratchet_states);
     return { client, dmRatchets };
   }
 
@@ -237,12 +281,13 @@ export class AccountManager {
   }
 
   createTemporaryClient(serverUrl: string): CampfirePortableClient {
+    const scopedTofu = this.getOriginTofuStore(serverUrl);
     return new CampfirePortableClient(serverUrl, {
       cryptoProvider: this.crypto,
       fetchImpl: this.fetchImpl,
       wsFactory: this.wsFactory,
-      pinStorage: this.pinStorage,
-      tofuStore: this.tofuStore,
+      pinStorage: this.pinStorage.createOriginScopedPinStorage(serverUrl),
+      tofuStore: scopedTofu,
     });
   }
 
@@ -262,6 +307,7 @@ export class AccountManager {
     await storeUpsertAccount(accountKey, merged.server_url, merged.username, true, merged);
     this.stopAccountTimersAndWs(accountKey);
 
+    const dmRatchets = this.restoreDmRatchets(client, merged.dm_ratchet_states);
     const state: AccountRuntimeState = {
       accountKey,
       payload: merged,
@@ -276,9 +322,10 @@ export class AccountManager {
       dms: [],
       channels: [],
       readStates: new Map(),
-      dmRatchets: new Map(),
+      dmRatchets,
       missingHistoricalKeysNotice: Boolean(options.missingHistoricalKeys),
       capabilities: [],
+      role: "member",
     };
     this.accounts.set(accountKey, state);
     this.emit({ type: "accounts_changed" });
@@ -393,6 +440,25 @@ export class AccountManager {
       acc.payload.home_domain = info.home_domain || acc.payload.home_domain;
       acc.payload.server_sig_fingerprint = info.server_sig_fingerprint_sha384;
       acc.capabilities = Array.isArray(info.capabilities) ? [...info.capabilities] : [];
+
+      if (acc.payload.pinned_community_root && !acc.client.getPinnedCommunityRoot()) {
+        await acc.client.pinCommunityRoot(acc.payload.pinned_community_root).catch(() => {});
+      }
+      if (!acc.client.getPinnedCommunityRoot()) {
+        try {
+          const root = await acc.client.getCommunityRoot();
+          if (root && typeof root === "object") {
+            const pinned = await acc.client.pinCommunityRoot(root);
+            acc.payload.pinned_community_root = {
+              ...root,
+              monotonic_seq: pinned.monotonic_seq,
+            };
+            await this.persistAccount(accountKey);
+          }
+        } catch {
+          // Server may not have steward quorum configured yet.
+        }
+      }
 
       await this.refreshDirectoryState(accountKey, { deferCekUnwrap: true });
       this.openWebSocket(accountKey);
@@ -627,16 +693,22 @@ export class AccountManager {
   ): Promise<void> {
     const acc = this.accounts.get(accountKey);
     if (!acc) return;
-    const [friends, dms, channels, readStates] = await Promise.all([
+    const [friends, dms, channels, readStates, me] = await Promise.all([
       acc.client.listFriends().catch(() => acc.friends),
       acc.client.listDms().catch(() => acc.dms),
       acc.client.listChannels().catch(() => acc.channels),
       acc.client.listReadStates().catch(() => [...acc.readStates.values()]),
+      acc.client.getMe().catch(() => null),
     ]);
     acc.friends = friends;
     acc.dms = dms;
     acc.channels = channels;
     acc.readStates = new Map(readStates.map((r) => [r.channel_id, r]));
+    if (me && typeof me.role === "string" && me.role.trim()) {
+      acc.role = me.role.trim().toLowerCase();
+    } else if (!acc.role) {
+      acc.role = "member";
+    }
 
     await this.decryptGroupDmNames(acc);
     this.emit({ type: "accounts_changed" });
@@ -807,8 +879,8 @@ export class AccountManager {
           Boolean(dec.requires_delivery_ack || payload.requires_delivery_ack),
         );
 
-        // Bump unread counters if not sent by self
-        if (dec.author_id !== acc.payload.user_id) {
+        // Bump unread counters if not sent by self and not actively open & focused
+        if (dec.author_id !== acc.payload.user_id && !this.isConversationFocused(accountKey, channelId)) {
           const dm = acc.dms.find((d) => d.channel_id === channelId);
           if (dm) dm.unread_count = (dm.unread_count || 0) + 1;
           else {
@@ -906,14 +978,34 @@ export class AccountManager {
 
     if (type === "community_migration_announced") {
       try {
+        const oldUrl = acc.payload.server_url;
         const verified = await acc.client.verifyAndApplyDomainMigration(payload);
         await registerAllowedOrigin(verified.new_api_base_url);
-        if (acc.payload.ca_pem) {
+        let sameHost = false;
+        try {
+          sameHost =
+            new URL(oldUrl).hostname.toLowerCase() ===
+            new URL(verified.new_api_base_url).hostname.toLowerCase();
+        } catch {
+          sameHost = false;
+        }
+        if (sameHost && acc.payload.ca_pem) {
           await setServerCaPem(verified.new_api_base_url, acc.payload.ca_pem).catch(() => {});
+        } else {
+          // Never carry a custom CA certificate across a hostname migration.
+          acc.payload.ca_pem = null;
+          await setServerCaPem(verified.new_api_base_url, null).catch(() => {});
         }
         acc.payload.server_url = verified.new_api_base_url;
         acc.payload.home_domain = verified.new_domain || acc.payload.home_domain;
         acc.payload.server_sig_fingerprint = verified.new_server_sig_fp;
+        const pinned = acc.client.getPinnedCommunityRoot();
+        if (pinned && acc.payload.pinned_community_root) {
+          acc.payload.pinned_community_root = {
+            ...acc.payload.pinned_community_root,
+            monotonic_seq: pinned.monotonic_seq,
+          };
+        }
         await this.persistAccount(accountKey);
         this.stopAccountTimersAndWs(accountKey);
         this.reconnectAttempts.set(accountKey, 0);
@@ -1233,6 +1325,29 @@ export class AccountManager {
       if (muted !== undefined) rs.muted = muted;
     }
     this.emit({ type: "accounts_changed" });
+  }
+
+  async markConversationRead(
+    accountKey: string,
+    channelId: string,
+    lastReadMessageId?: string | null,
+  ): Promise<void> {
+    await this.updateReadStateLocal(accountKey, channelId, 0);
+    const acc = this.accounts.get(accountKey);
+    if (!acc || acc.connection !== "connected") return;
+    try {
+      const updated = await acc.client.markChannelRead(channelId, {
+        lastReadMessageId: lastReadMessageId ?? null,
+      });
+      acc.readStates.set(channelId, updated);
+      const dm = acc.dms.find((d) => d.channel_id === channelId);
+      if (dm) {
+        dm.unread_count = updated.unread_count;
+      }
+      this.emit({ type: "accounts_changed" });
+    } catch {
+      // Best-effort server read sync; local counter already cleared.
+    }
   }
 
   dispose(): void {

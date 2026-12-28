@@ -37,7 +37,9 @@ test("Admin role gating enforces owner/admin/moderator/member boundaries", () =>
   assert.equal(getAccessibleAdminTabs("owner").length, 11);
   assert.equal(getAccessibleAdminTabs("admin").length, 11);
   const modTabs = getAccessibleAdminTabs("moderator").map((t) => t.id);
-  assert.deepEqual(modTabs, ["members", "audit", "invites", "channels"]);
+  assert.deepEqual(modTabs, ["members", "audit", "channels"]);
+  assert.equal(ADMIN_TABS.find((t) => t.id === "invites")?.ownerAdminOnly, true);
+  assert.equal(canAccessAdminTab("moderator", "invites"), false);
   assert.equal(canAccessAdminTab("moderator", "quorum"), false);
   assert.equal(canAccessAdminTab("moderator", "federation"), false);
   assert.equal(getAccessibleAdminTabs("member").length, 0);

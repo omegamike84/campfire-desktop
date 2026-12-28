@@ -55,6 +55,10 @@ export function VoiceTab({
   onUpdatePrefsRef.current = onUpdatePrefs;
 
   useEffect(() => {
+    onRefreshDevices?.();
+  }, []);
+
+  useEffect(() => {
     setPttDraft(prefs.ptt_binding);
     pttLatestRef.current = prefs.ptt_binding;
     pttDirtyRef.current = false;

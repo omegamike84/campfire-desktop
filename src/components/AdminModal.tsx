@@ -1,6 +1,6 @@
-import { useMemo, useState } from "preact/hooks";
+import { useMemo, useRef, useState } from "preact/hooks";
 import type { CampfirePortableClient, Channel } from "@campfire/sdk/browser";
-import { useEscapeKey } from "../utils/modal";
+import { useEscapeKey, useModalFocusTrap } from "../utils/modal";
 import { ConfirmModal } from "./ConfirmModal";
 import { IconClose } from "./Icons";
 import {
@@ -32,6 +32,7 @@ export interface AdminModalProps {
   initialTab?: AdminTabId;
   onOpenArchiveImport?: (channelId?: string) => void;
   onChannelsChanged?: () => void;
+  onAssetsChanged?: () => void;
   onShowToast?: (message: string) => void;
 }
 
@@ -45,6 +46,7 @@ export function AdminModal({
   initialTab,
   onOpenArchiveImport,
   onChannelsChanged,
+  onAssetsChanged,
   onShowToast,
 }: AdminModalProps) {
   const staff = isStaffRole(role);
@@ -58,7 +60,9 @@ export function AdminModal({
   const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
 
+  const cardRef = useRef<HTMLDivElement | null>(null);
   useEscapeKey(onClose, confirmState === null);
+  useModalFocusTrap(cardRef, confirmState === null);
 
   const currentTabMeta =
     accessibleTabs.find((t) => t.id === activeTab) ?? accessibleTabs[0] ?? null;
@@ -105,12 +109,14 @@ export function AdminModal({
         role="dialog"
         aria-modal="true"
         aria-label={`Server Admin — ${serverName}`}
-        onClick={onClose}
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
       >
         <div
+          ref={cardRef}
           className="modal-card wide"
           style={{ maxWidth: "1040px", width: "min(96vw, 1040px)", maxHeight: "90vh" }}
-          onClick={(e) => e.stopPropagation()}
         >
           <div className="modal-header">
             <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
@@ -216,6 +222,7 @@ export function AdminModal({
                     {currentTabMeta.id === "audit" && (
                       <AdminAuditTab
                         client={client}
+                        channels={channels}
                         onConfirm={setConfirmState}
                         onToast={onShowToast}
                       />
@@ -252,6 +259,7 @@ export function AdminModal({
                         client={client}
                         channels={channels}
                         onConfirm={setConfirmState}
+                        onAssetsChanged={onAssetsChanged}
                         onToast={onShowToast}
                       />
                     )}

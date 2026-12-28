@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import {
   hexEncode,
   PortableTofuMismatchError,
+  type DmThread,
   type HearthStatus,
   type PresenceStatus,
 } from "@campfire/sdk/browser";
@@ -21,7 +22,7 @@ import {
   toggleHearthSpark,
 } from "./services/desktopFeatures";
 import { EmojiCache } from "./services/emojiCache";
-import { AttachmentCache } from "./services/fileTransfer";
+import { AttachmentCache, isAllowedImageMagic, isSafeImageHeader } from "./services/fileTransfer";
 import { HotkeyService, type HotkeyStatus } from "./services/hotkeyService";
 import { LiveKitJsMediaTransport, type MediaDeviceListDto } from "./services/mediaTransport";
 import { maybeNotify } from "./services/notifications";
@@ -176,6 +177,7 @@ export function App() {
   const mediaStateRef = useRef<MediaState>({ ...INITIAL_MEDIA_STATE });
   const incomingCallRef = useRef<IncomingCallInfo | null>(null);
   const messagesByConvRef = useRef<Map<string, CachedMessage[]>>(new Map());
+  const reloadMessagesRef = useRef<((ak: string, cid: string) => Promise<void>) | null>(null);
   const pendingPopoutSyncRef = useRef<Set<string>>(new Set());
   const activeStreamPopoutsRef = useRef<Map<string, { accountKey: string; channelId: string; identity: string; name: string }>>(new Map());
   const lockedCleanlyRef = useRef(false);
@@ -229,6 +231,8 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showAdmin, setShowAdmin] = useState(false);
   const [showGroupDm, setShowGroupDm] = useState(false);
+  const [manageGroupDm, setManageGroupDm] = useState<{ accountKey: string; dm: DmThread } | null>(null);
+  const [focusMessageId, setFocusMessageId] = useState<string | null>(null);
   const [showMetaContact, setShowMetaContact] = useState(false);
   const [showPollModal, setShowPollModal] = useState(false);
   const [showArchiveModal, setShowArchiveModal] = useState(false);
@@ -253,6 +257,9 @@ export function App() {
 
   useEffect(() => {
     activeConvRef.current = activeConv;
+    managerRef.current?.setActiveConversation(
+      activeConv ? { accountKey: activeConv.accountKey, channelId: activeConv.channelId } : null,
+    );
   }, [activeConv]);
 
   const queuePopoutSync = useCallback((accountKey: string, channelId: string) => {
@@ -446,6 +453,46 @@ export function App() {
       });
   }, []);
 
+  // Sync system tray minimize/close behavior with user preferences.
+  useEffect(() => {
+    if (!keystore?.unlocked) return;
+    void invoke("tray_set_behavior", {
+      minimizeToTray: prefs.minimize_to_tray,
+      closeToTray: prefs.close_to_tray,
+    }).catch(() => {});
+  }, [keystore?.unlocked, prefs.minimize_to_tray, prefs.close_to_tray]);
+
+  const refreshServerIcon = useCallback((accountKey: string, acc: AccountRuntimeState) => {
+    void acc.client
+      .getServerIcon()
+      .then((res) => {
+        if (res.data && res.data.byteLength > 0) {
+          const copy = new Uint8Array(res.data.byteLength);
+          copy.set(res.data);
+          const detectedMime = isAllowedImageMagic(copy);
+          if (!detectedMime || !isSafeImageHeader(copy)) return;
+          const url = URL.createObjectURL(new Blob([copy], { type: detectedMime }));
+          const oldUrl = serverIconsRef.current.get(accountKey);
+          if (oldUrl && oldUrl !== url) URL.revokeObjectURL(oldUrl);
+          serverIconsRef.current.set(accountKey, url);
+          setServerIcons((prev) => new Map(prev).set(accountKey, url));
+        } else {
+          const oldUrl = serverIconsRef.current.get(accountKey);
+          if (oldUrl) {
+            URL.revokeObjectURL(oldUrl);
+            serverIconsRef.current.delete(accountKey);
+          }
+          setServerIcons((prev) => {
+            if (!prev.has(accountKey)) return prev;
+            const next = new Map(prev);
+            next.delete(accountKey);
+            return next;
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   const handleSendTo = useCallback(
     async (
       accountKey: string,
@@ -468,6 +515,9 @@ export function App() {
             ? attachments.map((a) => ({ ...a } as unknown as Record<string, unknown>))
             : undefined,
       });
+      if (deniable || manager.hasActiveDmRatchet(accountKey, channelId)) {
+        await manager.persistAccount(accountKey);
+      }
       const bodyData: MessageBodyData = {
         body: text,
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
@@ -624,6 +674,22 @@ export function App() {
     };
 
     const unsub = manager.onEvent((ev) => {
+      const refreshAvatar = (accountKey: string, userId: string) => {
+        const acc = manager.getAccount(accountKey);
+        if (!acc || !userId) return;
+        const avKey = `${accountKey}::${userId}`;
+        avatarCacheRef.current.invalidate(accountKey, userId);
+        void avatarCacheRef.current.fetchAvatar(accountKey, acc.client, userId).then((url) => {
+          if (cancelled) return;
+          setAvatarUrls((prev) => {
+            const next = new Map(prev);
+            if (url) next.set(avKey, url);
+            else next.delete(avKey);
+            return next;
+          });
+        });
+      };
+
       if (ev.type === "accounts_changed") {
         refreshList();
       } else if (ev.type === "session_ready") {
@@ -635,21 +701,55 @@ export function App() {
           void emojiCacheRef.current
             .refreshServerEmojis(ev.accountKey, acc.client, emojiCid)
             .then((map) => setCustomEmojisByAcc((prev) => new Map(prev).set(ev.accountKey, map)));
-          void acc.client
-            .getServerIcon()
-            .then((res) => {
-              if (cancelled) return;
-              if (res.data && res.data.byteLength > 0) {
-                const copy = new Uint8Array(res.data.byteLength);
-                copy.set(res.data);
-                const url = URL.createObjectURL(new Blob([copy], { type: res.contentType ?? "image/png" }));
-                const oldUrl = serverIconsRef.current.get(ev.accountKey);
-                if (oldUrl && oldUrl !== url) URL.revokeObjectURL(oldUrl);
-                serverIconsRef.current.set(ev.accountKey, url);
-                setServerIcons((prev) => new Map(prev).set(ev.accountKey, url));
-              }
-            })
-            .catch(() => {});
+          refreshServerIcon(ev.accountKey, acc);
+          refreshAvatar(ev.accountKey, acc.payload.user_id);
+          if (curConv?.accountKey === ev.accountKey) {
+            void reloadMessagesRef.current?.(curConv.accountKey, curConv.channelId).catch(() => {});
+          }
+        }
+      } else if (ev.type === "cek_updated") {
+        const ms = mediaStateRef.current;
+        const acc = manager.getAccount(ev.accountKey);
+        if (
+          acc &&
+          (ms.status === "connected" || ms.status === "reconnecting") &&
+          ms.accountKey === ev.accountKey &&
+          ms.channelId === ev.channelId
+        ) {
+          const latest = acc.client.getLatestChannelCek(ev.channelId);
+          if (latest) {
+            void acc.client.crypto
+              .deriveMek(latest.cek, ev.channelId, latest.epoch)
+              .then((newMek) => mediaRef.current?.updateSFrameKey(newMek))
+              .catch(() => {});
+          }
+        }
+      } else if (ev.type === "avatar_updated") {
+        if (ev.userId) refreshAvatar(ev.accountKey, ev.userId);
+      } else if (ev.type === "emoji_updated") {
+        const acc = manager.getAccount(ev.accountKey);
+        if (acc) {
+          const curConv = activeConvRef.current;
+          const emojiCid = curConv?.accountKey === ev.accountKey ? curConv.channelId : acc.channels[0]?.id;
+          void emojiCacheRef.current
+            .refreshServerEmojis(ev.accountKey, acc.client, emojiCid)
+            .then((map) => setCustomEmojisByAcc((prev) => new Map(prev).set(ev.accountKey, map)));
+        }
+      } else if (ev.type === "friend_request") {
+        playCue(prefsRef.current, "message");
+        void maybeNotify(
+          prefsRef.current,
+          "friend_request",
+          "Friend Request",
+          `${ev.fromHandle} sent you a friend request.`,
+        );
+      } else if (ev.type === "presence_change") {
+        if (ev.previous !== ev.next) {
+          if (ev.next === "online" && ev.previous === "offline") {
+            playCue(prefsRef.current, "buddy_online");
+          } else if (ev.next === "offline" && ev.previous && ev.previous !== "offline") {
+            playCue(prefsRef.current, "buddy_offline");
+          }
         }
       } else if (ev.type === "message") {
         const k = convKey(ev.accountKey, ev.channelId);
@@ -665,8 +765,32 @@ export function App() {
         });
         const acc = manager.getAccount(ev.accountKey);
         if (acc && ev.cached.author_id !== acc.payload.user_id) {
-          playCue(prefsRef.current, "message");
-          void maybeNotify(prefsRef.current, "dm", ev.cached.author_name, ev.cached.search_text);
+          const cur = activeConvRef.current;
+          const isFocusedActive =
+            Boolean(cur && cur.accountKey === ev.accountKey && cur.channelId === ev.channelId) &&
+            (typeof document === "undefined" || (document.hasFocus() && !document.hidden));
+          const dm = acc.dms.find((d) => d.channel_id === ev.channelId);
+          const rs = acc.readStates.get(ev.channelId);
+          const isMuted = Boolean(dm?.muted ?? rs?.muted);
+          if (isFocusedActive) {
+            void manager.markConversationRead(ev.accountKey, ev.channelId, ev.cached.message_id);
+          } else if (!isMuted) {
+            const bodyLower = (ev.cached.search_text || "").toLowerCase();
+            const uname = acc.payload.username.toLowerCase();
+            const dname = acc.payload.display_name.toLowerCase();
+            const isMention = Boolean(
+              (uname && bodyLower.includes(`@${uname}`)) ||
+                (dname && bodyLower.includes(`@${dname}`)),
+            );
+            playCue(prefsRef.current, "message");
+            if (dm) {
+              void maybeNotify(prefsRef.current, "dm", ev.cached.author_name, ev.cached.search_text);
+            } else if (isMention) {
+              void maybeNotify(prefsRef.current, "mention", ev.cached.author_name, ev.cached.search_text);
+            } else {
+              void maybeNotify(prefsRef.current, "channel", ev.cached.author_name, ev.cached.search_text);
+            }
+          }
         }
       } else if (ev.type === "message_deleted") {
         const k = convKey(ev.accountKey, ev.channelId);
@@ -846,6 +970,9 @@ export function App() {
       setMetaContacts(metas);
       await manager.initialize(loadedPrefs.global_presence, loadedPrefs.sync_global_presence);
       if (cancelled) return;
+      if (loadedPrefs.start_minimized) {
+        void invoke("tray_hide_main").catch(() => {});
+      }
       const list = manager.getAccounts();
       setAccounts(list);
       if (list.length === 0) {
@@ -891,7 +1018,7 @@ export function App() {
       manager.dispose();
       managerRef.current = null;
     };
-  }, [keystore?.unlocked, clearPeerVerified, handleSendTo, queuePopoutSync, showToast, updatePrefs]);
+  }, [keystore?.unlocked, clearPeerVerified, handleSendTo, queuePopoutSync, refreshServerIcon, showToast, updatePrefs]);
 
   const reloadMessagesFromServer = useCallback(
     async (accountKey: string, channelId: string, before?: { id?: string | null; createdAt?: string | null }) => {
@@ -932,6 +1059,16 @@ export function App() {
         });
       if (mapped.length > 0) {
         await storeUpsertMessages(mapped);
+        if (!before) {
+          await manager.ackDmMessagesIfNeeded(
+            accountKey,
+            channelId,
+            mapped.map((m) => m.message_id),
+          );
+        }
+      }
+      if (manager.hasActiveDmRatchet(accountKey, channelId)) {
+        await manager.persistAccount(accountKey);
       }
       const k = convKey(accountKey, channelId);
       setMessagesByConv((prev) => {
@@ -973,10 +1110,24 @@ export function App() {
     const acc = manager?.getAccount(activeConv.accountKey);
     if (!manager || !acc) return;
     const k = convKey(activeConv.accountKey, activeConv.channelId);
+    let cancelled = false;
+    let serverLoaded = false;
 
     void storeListMessages(activeConv.accountKey, activeConv.channelId, 500)
       .then((rows) => {
-        setMessagesByConv((prev) => new Map(prev).set(k, rows));
+        if (cancelled || serverLoaded) return;
+        setMessagesByConv((prev) => {
+          const next = new Map(prev);
+          const existing = next.get(k) ?? [];
+          const byId = new Map<string, CachedMessage>();
+          for (const m of rows) byId.set(m.message_id, m);
+          for (const m of existing) byId.set(m.message_id, m);
+          const merged = [...byId.values()].sort(
+            (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
+          );
+          next.set(k, merged);
+          return next;
+        });
         setHistoryMetaByConv((prev) =>
           new Map(prev).set(k, {
             hasMore: rows.length >= 50,
@@ -990,18 +1141,39 @@ export function App() {
       })
       .catch(() => {});
 
+    void reloadMessagesFromServer(activeConv.accountKey, activeConv.channelId)
+      .then(() => {
+        serverLoaded = true;
+        if (cancelled) return;
+        const latest = messagesByConvRef.current.get(k);
+        const lastId = latest?.[latest.length - 1]?.message_id ?? null;
+        void manager.markConversationRead(activeConv.accountKey, activeConv.channelId, lastId);
+      })
+      .catch(() => {});
+
     void emojiCacheRef.current
       .refreshServerEmojis(activeConv.accountKey, acc.client, activeConv.channelId)
-      .then((map) => setCustomEmojisByAcc((prev) => new Map(prev).set(activeConv.accountKey, map)));
+      .then((map) => {
+        if (!cancelled) {
+          setCustomEmojisByAcc((prev) => new Map(prev).set(activeConv.accountKey, map));
+        }
+      });
 
-    void fetchChannelCommands(acc, activeConv.channelId).then(setSlashCommands);
-    void fetchDecryptedTraces(acc, activeConv.channelId).then(setTraces);
-    void fetchHearthStatus(acc).then(setHearthStatus);
+    void fetchChannelCommands(acc, activeConv.channelId).then((cmds) => {
+      if (!cancelled) setSlashCommands(cmds);
+    });
+    void fetchDecryptedTraces(acc, activeConv.channelId).then((nextTraces) => {
+      if (!cancelled) setTraces(nextTraces);
+    });
+    void fetchHearthStatus(acc).then((status) => {
+      if (!cancelled) setHearthStatus(status);
+    });
 
     if (activeConv.kind === "channel") {
       void acc.client
         .listChannelMembers(activeConv.channelId)
         .then((res) => {
+          if (cancelled) return;
           const items = Array.isArray(res) ? res : res.items;
           setMembers(
             items.map((m) => ({
@@ -1012,7 +1184,19 @@ export function App() {
             })),
           );
         })
-        .catch(() => setMembers([]));
+        .catch(() => {
+          if (!cancelled) setMembers([]);
+        });
+    } else if (activeConv.kind === "group_dm") {
+      const dm = acc.dms.find((d) => d.channel_id === activeConv.channelId);
+      setMembers(
+        (dm?.participants ?? []).map((p) => ({
+          userId: p.id,
+          name: p.display_name || p.handle,
+          role: p.id === acc.payload.user_id ? "you" : "member",
+          presence: acc.friends.find((f) => f.peer_user_id === p.id)?.presence ?? "offline",
+        })),
+      );
     } else {
       setMembers(
         acc.friends
@@ -1035,9 +1219,13 @@ export function App() {
       const avKey = `${acc.accountKey}::${peerId}`;
       if (avatarCacheRef.current.hasFreshEntry(acc.accountKey, peerId).hit) continue;
       void avatarCacheRef.current.fetchAvatar(acc.accountKey, acc.client, peerId).then((url) => {
-        if (url) setAvatarUrls((prev) => new Map(prev).set(avKey, url));
+        if (!cancelled && url) setAvatarUrls((prev) => new Map(prev).set(avKey, url));
       });
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [activeConv?.accountKey, activeConv?.channelId]);
 
   const openPeerFingerprint = useCallback(
@@ -1270,20 +1458,37 @@ export function App() {
       .catch(() => {});
   }, []);
 
+  useEffect(() => {
+    reloadMessagesRef.current = (ak, cid) => reloadMessagesFromServer(ak, cid);
+  }, [reloadMessagesFromServer]);
+
+  useEffect(() => {
+    if (!keystore?.unlocked) return;
+    const md = navigator?.mediaDevices;
+    if (!md || typeof md.addEventListener !== "function") return;
+    const onChange = () => refreshMediaDevices();
+    md.addEventListener("devicechange", onChange);
+    return () => md.removeEventListener("devicechange", onChange);
+  }, [keystore?.unlocked, refreshMediaDevices]);
+
   const handleJoinVideoChannel = useCallback(
     (accountKey: string, channelId: string, title: string) => {
-      const acc = managerRef.current?.getAccount(accountKey);
+      const manager = managerRef.current;
+      const acc = manager?.getAccount(accountKey);
       const media = mediaRef.current;
-      if (!acc || !media) {
+      if (!manager || !acc || !media) {
         showToast("Account or media engine is not ready.");
         return;
       }
       setSidebarOpen(false);
-      void media
-        .joinVideoChannel(acc, channelId, title, {
-          inputMode: prefsRef.current.input_mode,
-          preferredDevices: preferredDevicesFromPrefs(),
-        })
+      void manager
+        .ensureChannelCek(accountKey, channelId, { isDm: false })
+        .then(() =>
+          media.joinVideoChannel(acc, channelId, title, {
+            inputMode: prefsRef.current.input_mode,
+            preferredDevices: preferredDevicesFromPrefs(),
+          }),
+        )
         .then(() => {
           setShowMediaStage(true);
           refreshMediaDevices();
@@ -1295,19 +1500,24 @@ export function App() {
 
   const handleStartDmCall = useCallback(
     (accountKey: string, dmChannelId: string, title: string, callType: "audio" | "video") => {
-      const acc = managerRef.current?.getAccount(accountKey);
+      const manager = managerRef.current;
+      const acc = manager?.getAccount(accountKey);
       const media = mediaRef.current;
-      if (!acc || !media) {
+      if (!manager || !acc || !media) {
         showToast("Account or media engine is not ready.");
         return;
       }
       const dm = acc.dms.find((d) => d.channel_id === dmChannelId || d.dm_id === dmChannelId);
       const dmId = dm?.dm_id ?? dmChannelId;
-      void media
-        .ringDmCall(acc, dmId, title, callType, {
-          inputMode: prefsRef.current.input_mode,
-          preferredDevices: preferredDevicesFromPrefs(),
-        })
+      const cekChannelId = dm?.channel_id ?? dmChannelId;
+      void manager
+        .ensureChannelCek(accountKey, cekChannelId, { isDm: true })
+        .then(() =>
+          media.ringDmCall(acc, dmId, title, callType, {
+            inputMode: prefsRef.current.input_mode,
+            preferredDevices: preferredDevicesFromPrefs(),
+          }),
+        )
         .then(() => {
           setShowMediaStage(true);
           refreshMediaDevices();
@@ -1321,18 +1531,24 @@ export function App() {
     (asVideo: boolean) => {
       const inc = incomingCallRef.current;
       if (!inc) return;
-      const acc = managerRef.current?.getAccount(inc.accountKey);
+      const manager = managerRef.current;
+      const acc = manager?.getAccount(inc.accountKey);
       const media = mediaRef.current;
       setIncomingCall(null);
-      if (!acc || !media) {
+      if (!manager || !acc || !media) {
         showToast("Account is not connected.");
         return;
       }
-      void media
-        .acceptDmCall(acc, inc.dmId, inc.callId, inc.callerName, asVideo, {
-          inputMode: prefsRef.current.input_mode,
-          preferredDevices: preferredDevicesFromPrefs(),
-        })
+      const dm = acc.dms.find((d) => d.dm_id === inc.dmId || d.channel_id === inc.dmId);
+      const cekChannelId = dm?.channel_id ?? inc.dmId;
+      void manager
+        .ensureChannelCek(inc.accountKey, cekChannelId, { isDm: true })
+        .then(() =>
+          media.acceptDmCall(acc, inc.dmId, inc.callId, inc.callerName, asVideo, {
+            inputMode: prefsRef.current.input_mode,
+            preferredDevices: preferredDevicesFromPrefs(),
+          }),
+        )
         .then(() => {
           setShowMediaStage(true);
           refreshMediaDevices();
@@ -1430,6 +1646,7 @@ export function App() {
 
   const userRole = useMemo(() => {
     if (!sidebarAccount) return undefined;
+    if (sidebarAccount.role) return sidebarAccount.role;
     const me = members.find((m) => m.userId === sidebarAccount.payload.user_id);
     return me?.role;
   }, [sidebarAccount, members]);
@@ -1499,7 +1716,9 @@ export function App() {
           setActiveConv(ref);
           setShowMediaStage(false);
           setSidebarOpen(false);
-          void managerRef.current?.updateReadStateLocal(ref.accountKey, ref.channelId, 0);
+          const list = messagesByConvRef.current.get(convKey(ref.accountKey, ref.channelId));
+          const lastId = list?.[list.length - 1]?.message_id ?? null;
+          void managerRef.current?.markConversationRead(ref.accountKey, ref.channelId, lastId);
         }}
         onJoinMediaChannel={handleJoinVideoChannel}
         onFocusMediaStage={() => setShowMediaStage(true)}
@@ -1508,8 +1727,46 @@ export function App() {
         onToggleMediaScreenShare={handleToggleMediaScreenShare}
         onDisconnectMedia={handleDisconnectMedia}
         onStartDm={handleStartDm}
-        onOpenGroupDm={() => setShowGroupDm(true)}
-        onOpenMetaContact={() => setShowMetaContact(true)}
+        onOpenGroupDm={() => {
+          setManageGroupDm(null);
+          setShowGroupDm(true);
+        }}
+        onOpenMetaContact={() => {
+          const hasAcceptedFriend = accounts.some((a) =>
+            a.friends.some((f) => f.status === "accepted" && f.peer_user_id),
+          );
+          if (!hasAcceptedFriend) {
+            showToast("Add at least one accepted friend before creating a Meta-Contact.");
+            return;
+          }
+          setShowMetaContact(true);
+        }}
+        onSelectMetaContact={(mc) => {
+          const first = mc.members[0];
+          if (!first) return;
+          const acc = accounts.find((a) => a.accountKey === first.accountKey);
+          if (!acc) {
+            showToast("That contact's server account is not connected.");
+            return;
+          }
+          const matchingDm = acc.dms.find((d) => !d.is_group && d.peer_id === first.peerUserId);
+          if (matchingDm) {
+            setActiveConv({
+              accountKey: acc.accountKey,
+              channelId: matchingDm.channel_id,
+              kind: "dm",
+              title: mc.displayName,
+              serverName: acc.payload.server_name,
+              peerUserId: first.peerUserId,
+              peerHandle: first.handle,
+              metaContactId: mc.id,
+            });
+            setShowMediaStage(false);
+            setSidebarOpen(false);
+          } else {
+            handleStartDm(acc.accountKey, first.peerUserId, mc.displayName);
+          }
+        }}
         onAcceptFriend={(ak, uid) => {
           const acc = managerRef.current?.getAccount(ak);
           if (!acc) return;
@@ -1619,7 +1876,7 @@ export function App() {
             updatePrefs({ video_device: id });
             void mediaRef.current?.switchVideoDevice(id).catch(() => {});
           }}
-          onCloseStage={activeConv ? () => setShowMediaStage(false) : undefined}
+          onCloseStage={() => setShowMediaStage(false)}
         />
       ) : activeConv && activeAccount ? (
         <ChatView
@@ -1638,6 +1895,8 @@ export function App() {
           inspectorOpen={inspectorOpen}
           sidebarOpen={sidebarOpen}
           uploadingAttachment={uploadingAttachment}
+          focusMessageId={focusMessageId}
+          onFocusMessageHandled={() => setFocusMessageId(null)}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           onToggleInspector={() => {
             const next = !inspectorOpen;
@@ -1756,7 +2015,25 @@ export function App() {
                 file,
               );
               if (res.suggestP2p) {
-                showToast("File exceeds server upload limit — use direct peer-to-peer transfer.");
+                const dm = activeAccount.dms.find((d) => d.channel_id === activeConv.channelId);
+                if (activeConv.kind === "dm" && dm && !dm.is_group && activeConv.peerUserId && p2pRef.current && managerRef.current) {
+                  const { epoch } = await managerRef.current.ensureChannelCek(
+                    activeConv.accountKey,
+                    activeConv.channelId,
+                    { isDm: true },
+                  );
+                  await p2pRef.current.sendFileDirect(
+                    activeAccount,
+                    dm.dm_id,
+                    activeConv.peerUserId,
+                    epoch,
+                    file,
+                  );
+                  showToast(`Started direct P2P transfer for ${file.name}.`);
+                } else {
+                  const capMiB = Math.round((activeAccount.payload.max_upload_bytes ?? 25 * 1024 * 1024) / (1024 * 1024));
+                  showToast(`File exceeds server upload limit (${capMiB} MiB). Direct P2P transfer is only available in 1:1 DMs.`);
+                }
                 return;
               }
               if (res.meta) {
@@ -1849,10 +2126,43 @@ export function App() {
               showToast(err instanceof Error ? err.message : String(err));
             }
           }}
-          onReact={async (messageId, emoji) => {
+          onReact={async (messageId, emoji, removeSlotId) => {
             try {
-              const slotId = await addEncryptedReaction(activeAccount, activeConv.channelId, messageId, emoji);
               const k = convKey(activeConv.accountKey, activeConv.channelId);
+              if (removeSlotId) {
+                await activeAccount.client.removeReaction(activeConv.channelId, messageId, removeSlotId);
+                setMessagesByConv((prev) => {
+                  const next = new Map(prev);
+                  const list = (next.get(k) ?? []).map((m) => {
+                    if (m.message_id !== messageId) return m;
+                    try {
+                      const body = JSON.parse(m.body_json) as MessageBodyData;
+                      const reactions = (body.reactions ?? [])
+                        .map((r) => {
+                          if (r.emoji !== emoji) return r;
+                          const nextSlots = r.slotIds.filter((s) => s !== removeSlotId);
+                          return {
+                            ...r,
+                            count: Math.max(0, r.count - 1),
+                            mine: nextSlots.length > 0 && r.mine,
+                            slotIds: nextSlots,
+                          };
+                        })
+                        .filter((r) => r.count > 0);
+                      const updatedMsg = { ...m, body_json: JSON.stringify({ ...body, reactions }) };
+                      void storeUpsertMessages([updatedMsg]).catch(() => {});
+                      return updatedMsg;
+                    } catch {
+                      return m;
+                    }
+                  });
+                  next.set(k, list);
+                  return next;
+                });
+                queuePopoutSync(activeConv.accountKey, activeConv.channelId);
+                return;
+              }
+              const slotId = await addEncryptedReaction(activeAccount, activeConv.channelId, messageId, emoji);
               setMessagesByConv((prev) => {
                 const next = new Map(prev);
                 const list = (next.get(k) ?? []).map((m) => {
@@ -1908,6 +2218,12 @@ export function App() {
               activeConv.title,
               activeConv.channelId,
             );
+          }}
+          onManageGroupDm={() => {
+            const dm = activeAccount.dms.find((d) => d.channel_id === activeConv.channelId && d.is_group);
+            if (!dm) return;
+            setManageGroupDm({ accountKey: activeConv.accountKey, dm });
+            setShowGroupDm(true);
           }}
           onStartAudioCall={() => {
             if (activeConv.kind === "dm" || activeConv.kind === "group_dm") {
@@ -1992,6 +2308,7 @@ export function App() {
             channelKind: ch?.type,
             isArchived: Boolean(ch?.is_archived),
           });
+          setFocusMessageId(hit.message_id);
         }}
         onPostNoteTrace={async (text) => {
           if (!activeAccount || !activeConv) return;
@@ -2078,6 +2395,58 @@ export function App() {
             await managerRef.current.refreshDirectoryState(targetKey);
           }}
           onAccountDeleted={handleAccountDeleted}
+          onSignOutDevice={async (ak) => {
+            const manager = managerRef.current;
+            if (mediaStateRef.current.accountKey === ak) {
+              void mediaRef.current?.disconnect().catch(() => {});
+              setShowMediaStage(false);
+            }
+            const oldIcon = serverIconsRef.current.get(ak);
+            if (oldIcon) {
+              URL.revokeObjectURL(oldIcon);
+              serverIconsRef.current.delete(ak);
+            }
+            setServerIcons((prev) => {
+              if (!prev.has(ak)) return prev;
+              const next = new Map(prev);
+              next.delete(ak);
+              return next;
+            });
+            setMessagesByConv((prev) => {
+              const next = new Map(prev);
+              const prefix = `${ak}::`;
+              for (const k of [...next.keys()]) {
+                if (k.startsWith(prefix)) next.delete(k);
+              }
+              return next;
+            });
+            setActiveConv((cur) => (cur?.accountKey === ak ? null : cur));
+            if (manager) {
+              await manager.removeAccount(ak, { skipLogout: false });
+              const remaining = manager.getAccounts();
+              setAccounts(remaining);
+              setActiveView((cur) => (cur === ak ? (remaining[0]?.accountKey ?? "home") : cur));
+            }
+            showToast("Signed out of this device.");
+          }}
+          onReconnectAccount={() => {
+            setShowSettings(false);
+            setShowOnboarding(true);
+          }}
+          onAvatarChanged={(ak, userId) => {
+            const acc = managerRef.current?.getAccount(ak);
+            if (!acc) return;
+            const avKey = `${ak}::${userId}`;
+            avatarCacheRef.current.invalidate(ak, userId);
+            void avatarCacheRef.current.fetchAvatar(ak, acc.client, userId).then((url) => {
+              setAvatarUrls((prev) => {
+                const next = new Map(prev);
+                if (url) next.set(avKey, url);
+                else next.delete(avKey);
+                return next;
+              });
+            });
+          }}
           onOpenFingerprint={(accountKey) => {
             const target = accounts.find((a) => a.accountKey === accountKey) ?? activeAccount;
             if (!target) return;
@@ -2087,6 +2456,14 @@ export function App() {
           onShowToast={(msg) => showToast(msg)}
           onLockKeystore={() => {
             setShowSettings(false);
+            setShowAdmin(false);
+            setShowGroupDm(false);
+            setShowMetaContact(false);
+            setShowPollModal(false);
+            setShowArchiveModal(false);
+            setShowOnboarding(false);
+            setFpModal(null);
+            setLightbox(null);
             lockedCleanlyRef.current = true;
             for (const entry of activeStreamPopoutsRef.current.values()) {
               emitStreamPopoutSync({
@@ -2099,11 +2476,26 @@ export function App() {
             }
             activeStreamPopoutsRef.current.clear();
             setStreamPopoutIdentities([]);
+            void mediaRef.current?.disconnect().catch(() => {});
+            void invoke("windows_close_all_popouts").catch(() => {});
             steamRef.current?.dispose();
             setIncomingCall(null);
             setRemoteActivities(new Map());
             setShowMediaStage(false);
             setMediaState({ ...INITIAL_MEDIA_STATE });
+            setMessagesByConv(new Map());
+            setHistoryMetaByConv(new Map());
+            setTraces([]);
+            setSearchHits([]);
+            setMembers([]);
+            setAccounts([]);
+            setActiveConv(null);
+            setActiveView("home");
+            for (const url of serverIconsRef.current.values()) {
+              URL.revokeObjectURL(url);
+            }
+            serverIconsRef.current.clear();
+            setServerIcons(new Map());
             void storeLock().then((st) => setKeystore(st));
           }}
           onClose={() => setShowSettings(false)}
@@ -2147,6 +2539,19 @@ export function App() {
           onChannelsChanged={() => {
             void managerRef.current?.refreshDirectoryState(sidebarAccount.accountKey);
           }}
+          onAssetsChanged={() => {
+            refreshServerIcon(sidebarAccount.accountKey, sidebarAccount);
+            const curConv = activeConvRef.current;
+            const emojiCid =
+              curConv?.accountKey === sidebarAccount.accountKey
+                ? curConv.channelId
+                : sidebarAccount.channels[0]?.id;
+            void emojiCacheRef.current
+              .refreshServerEmojis(sidebarAccount.accountKey, sidebarAccount.client, emojiCid)
+              .then((map) =>
+                setCustomEmojisByAcc((prev) => new Map(prev).set(sidebarAccount.accountKey, map)),
+              );
+          }}
           onShowToast={(msg) => showToast(msg)}
           onClose={() => setShowAdmin(false)}
         />
@@ -2155,36 +2560,54 @@ export function App() {
       {showGroupDm && managerRef.current && (
         <GroupDmModal
           accounts={accounts}
+          existingDm={manageGroupDm}
           onEnsureChannelCek={(ak, cid, isDm) =>
             managerRef.current!.ensureChannelCek(ak, cid, { isDm })
           }
           onPersistAccount={(ak) => managerRef.current!.persistAccount(ak)}
-          onDone={() => {
+          onDone={(ak) => {
             setShowGroupDm(false);
-            setAccounts(managerRef.current?.getAccounts() ?? []);
+            setManageGroupDm(null);
+            void managerRef.current?.refreshDirectoryState(ak).then(() => {
+              setAccounts(managerRef.current?.getAccounts() ?? []);
+            });
           }}
-          onClose={() => setShowGroupDm(false)}
+          onClose={() => {
+            setShowGroupDm(false);
+            setManageGroupDm(null);
+          }}
         />
       )}
 
-      {showMetaContact && accounts[0] && (
-        <MetaContactModal
-          seed={{
-            accountKey: accounts[0].accountKey,
-            peerUserId: accounts[0].friends[0]?.peer_user_id ?? accounts[0].payload.user_id,
-            handle: accounts[0].friends[0]?.peer_handle ?? accounts[0].payload.username,
-            displayName: accounts[0].friends[0]?.display_name ?? accounts[0].payload.display_name,
-          }}
-          accounts={accounts}
-          onSave={(contact) => {
-            void storeUpsertMetaContact(contact).then(async () => {
-              setMetaContacts(await storeListMetaContacts());
-              setShowMetaContact(false);
-            });
-          }}
-          onClose={() => setShowMetaContact(false)}
-        />
-      )}
+      {showMetaContact && (() => {
+        let seedFriend: { accountKey: string; peerUserId: string; handle: string; displayName: string } | null = null;
+        for (const a of accounts) {
+          const f = a.friends.find((fr) => fr.status === "accepted" && fr.peer_user_id);
+          if (f && f.peer_user_id) {
+            seedFriend = {
+              accountKey: a.accountKey,
+              peerUserId: f.peer_user_id,
+              handle: f.peer_handle,
+              displayName: f.display_name || f.peer_handle,
+            };
+            break;
+          }
+        }
+        if (!seedFriend) return null;
+        return (
+          <MetaContactModal
+            seed={seedFriend}
+            accounts={accounts}
+            onSave={(contact) => {
+              void storeUpsertMetaContact(contact).then(async () => {
+                setMetaContacts(await storeListMetaContacts());
+                setShowMetaContact(false);
+              });
+            }}
+            onClose={() => setShowMetaContact(false)}
+          />
+        );
+      })()}
 
       {showPollModal && activeAccount && activeConv && (
         <PollModal
@@ -2320,10 +2743,16 @@ export function App() {
                   if (!fpModal.deviceId) {
                     throw new Error("Device ID unavailable for re-pinning.");
                   }
-                  await manager.tofuStore.repinKey(
-                    `device:${fpModal.deviceId.toLowerCase()}`,
-                    fpModal.rawFingerprint!,
-                  );
+                  const targetAcc = manager.getAccount(fpModal.accountKey!);
+                  if (!targetAcc) {
+                    throw new Error("Account disconnected.");
+                  }
+                  await manager
+                    .getOriginTofuStore(targetAcc.payload.server_url)
+                    .repinKey(
+                      `device:${fpModal.deviceId.toLowerCase()}`,
+                      fpModal.rawFingerprint!,
+                    );
                   if (fpModal.userId) {
                     clearPeerVerified(fpModal.accountKey!, fpModal.userId);
                   }

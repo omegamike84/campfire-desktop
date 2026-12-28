@@ -214,9 +214,12 @@ export async function fetchDecryptedTraces(
         const senderPub = tr.sender_device_id
           ? keyByDev.get(tr.sender_device_id.toLowerCase())
           : undefined;
+        const normChan = channelId.toLowerCase();
+        const normTraceId = tr.trace_id.toLowerCase();
+        const normAuthorId = tr.author_id.toLowerCase();
         if (senderPub && tr.sender_sig) {
           try {
-            const aad = utf8Encode(`campfire-msg-aad-v1|${channelId}|${tr.trace_id}|${tr.author_id}|${tr.epoch}|`);
+            const aad = utf8Encode(`campfire-msg-aad-v1|${normChan}|${normTraceId}|${normAuthorId}|${tr.epoch}|`);
             verified = await acc.client.crypto.verifyMessageSignature(
               senderPub,
               aad,
@@ -228,62 +231,95 @@ export async function fetchDecryptedTraces(
             verified = false;
           }
         }
-        try {
-          const pt = await acc.client.crypto.decryptMessage({
-            cek,
-            channelId,
-            objUuid: tr.trace_id,
-            authorId: tr.author_id,
-            epoch: tr.epoch,
-            nonce: metaNonce,
-            ciphertext: metaCt,
-          });
-          const raw = utf8Decode(pt);
+        // Strict verify-before-decrypt: refuse to AEAD-decrypt metadata or blob if signature is invalid.
+        if (!verified) {
+          text = "[Unverified trace — blocked]";
+        } else {
           try {
-            const parsed = JSON.parse(raw) as {
-              text?: string;
-              caption?: string;
-              mime_type?: string;
-              blob_nonce_b64?: string;
-            };
-            text = String(parsed.text ?? parsed.caption ?? raw);
-            mimeType = parsed.mime_type;
-            blobNonceB64 = parsed.blob_nonce_b64;
-          } catch {
-            text = raw;
-          }
-          if (verified && tr.blob_uploaded && blobNonceB64 && (tr.trace_kind === "pin_image" || tr.trace_kind === "audio_postcard")) {
+            const pt = await acc.client.crypto.decryptMessage({
+              cek,
+              channelId: normChan,
+              objUuid: normTraceId,
+              authorId: normAuthorId,
+              epoch: tr.epoch,
+              nonce: metaNonce,
+              ciphertext: metaCt,
+            });
+            const raw = utf8Decode(pt);
+            let blobKeyB64: string | undefined;
+            let blobSha384Hex: string | undefined;
+            let blobPadV: number | undefined;
             try {
-              const ctBlob = await acc.client.downloadTraceBlob(channelId, tr.trace_id);
-              const ptBlob = await acc.client.crypto.decryptMessage({
-                cek,
-                channelId,
-                objUuid: `${tr.trace_id}:blob`,
-                authorId: tr.author_id,
-                epoch: tr.epoch,
-                nonce: b64Decode(blobNonceB64),
-                ciphertext: ctBlob,
-              });
-              if (tr.trace_kind === "pin_image") {
-                const imgMime = isAllowedImageMagic(ptBlob);
-                if (imgMime && isSafeImageHeader(ptBlob)) {
-                  blobUrl = `data:${imgMime};base64,${b64Encode(ptBlob)}`;
-                  mimeType = imgMime;
-                }
-              } else if (tr.trace_kind === "audio_postcard") {
-                const safeAudioMime =
-                  mimeType && ALLOWED_AUDIO_MIME_RE.test(mimeType)
-                    ? mimeType.split(";")[0]
-                    : "audio/webm";
-                blobUrl = `data:${safeAudioMime};base64,${b64Encode(ptBlob)}`;
-                mimeType = safeAudioMime;
-              }
+              const parsed = JSON.parse(raw) as {
+                text?: string;
+                caption?: string;
+                mime_type?: string;
+                blob_nonce_b64?: string;
+                blob_key_b64?: string;
+                blob_sha384_hex?: string;
+                blob_pad_v?: number;
+              };
+              text = String(parsed.text ?? parsed.caption ?? raw);
+              mimeType = parsed.mime_type;
+              blobNonceB64 = parsed.blob_nonce_b64;
+              blobKeyB64 = parsed.blob_key_b64;
+              blobSha384Hex = parsed.blob_sha384_hex;
+              blobPadV = parsed.blob_pad_v;
             } catch {
-              blobUrl = null;
+              text = raw;
             }
+            if (tr.blob_uploaded && blobNonceB64 && (tr.trace_kind === "pin_image" || tr.trace_kind === "audio_postcard")) {
+              try {
+                const ctBlob = await acc.client.downloadTraceBlob(channelId, tr.trace_id);
+                let ptBlob: Uint8Array;
+                if (blobKeyB64) {
+                  const fileKey = b64Decode(blobKeyB64);
+                  try {
+                    ptBlob = await acc.client.crypto.decryptAttachmentBlob({
+                      ciphertext: ctBlob,
+                      channelId: normChan,
+                      attachmentId: normTraceId,
+                      fileKey,
+                      nonce: b64Decode(blobNonceB64),
+                      isPreview: false,
+                      expectedSha384Hex: blobSha384Hex,
+                      padV: blobPadV ?? 0,
+                    });
+                  } finally {
+                    fileKey.fill(0);
+                  }
+                } else {
+                  ptBlob = await acc.client.crypto.decryptMessage({
+                    cek,
+                    channelId: normChan,
+                    objUuid: `${normTraceId}:blob`,
+                    authorId: normAuthorId,
+                    epoch: tr.epoch,
+                    nonce: b64Decode(blobNonceB64),
+                    ciphertext: ctBlob,
+                  });
+                }
+                if (tr.trace_kind === "pin_image") {
+                  const imgMime = isAllowedImageMagic(ptBlob);
+                  if (imgMime && isSafeImageHeader(ptBlob)) {
+                    blobUrl = `data:${imgMime};base64,${b64Encode(ptBlob)}`;
+                    mimeType = imgMime;
+                  }
+                } else if (tr.trace_kind === "audio_postcard") {
+                  const safeAudioMime =
+                    mimeType && ALLOWED_AUDIO_MIME_RE.test(mimeType)
+                      ? mimeType.split(";")[0]
+                      : "audio/webm";
+                  blobUrl = `data:${safeAudioMime};base64,${b64Encode(ptBlob)}`;
+                  mimeType = safeAudioMime;
+                }
+              } catch {
+                blobUrl = null;
+              }
+            }
+          } catch {
+            text = "[Encrypted trace]";
           }
-        } catch {
-          text = "[Encrypted trace]";
         }
       }
       out.push({
@@ -318,12 +354,14 @@ export async function postNoteTrace(
   if (!latest || !acc.client.sigKeypair || !acc.client.userId) {
     throw new Error("Channel key or identity unavailable");
   }
-  const traceId = randomUuid();
+  const traceId = randomUuid().toLowerCase();
+  const normChan = channelId.toLowerCase();
+  const normAuthorId = acc.client.userId.toLowerCase();
   const enc = await acc.client.crypto.encryptMessage({
     cek: latest.cek,
-    channelId,
+    channelId: normChan,
     objUuid: traceId,
-    authorId: acc.client.userId,
+    authorId: normAuthorId,
     epoch: latest.epoch,
     plaintext: utf8Encode(JSON.stringify({ text: text.trim() })),
   });
@@ -379,35 +417,45 @@ export async function postBlobTrace(
     safeMime = "audio/webm";
   }
 
-  const traceId = randomUuid();
-  const blobEnc = await acc.client.crypto.encryptMessage({
-    cek: latest.cek,
-    channelId,
-    objUuid: `${traceId}:blob`,
-    authorId: acc.client.userId,
-    epoch: latest.epoch,
+  const traceId = randomUuid().toLowerCase();
+  const normChan = channelId.toLowerCase();
+  const normAuthorId = acc.client.userId.toLowerCase();
+  const blobEnc = await acc.client.crypto.encryptAttachmentBlob({
     plaintext: safeBytes,
+    channelId: normChan,
+    attachmentId: traceId,
+    isPreview: false,
+    pad: true,
   });
-  const metaEnc = await acc.client.crypto.encryptMessage({
-    cek: latest.cek,
-    channelId,
-    objUuid: traceId,
-    authorId: acc.client.userId,
-    epoch: latest.epoch,
-    plaintext: utf8Encode(
-      JSON.stringify({
-        text: caption.trim(),
-        mime_type: safeMime,
-        blob_nonce_b64: b64Encode(blobEnc.nonce),
-      }),
-    ),
-  });
-  const sig = await acc.client.crypto.signMessage(
-    acc.client.sigKeypair.privateKey,
-    metaEnc.aad,
-    metaEnc.nonce,
-    metaEnc.ciphertext,
-  );
+  let metaEnc;
+  let sig;
+  try {
+    metaEnc = await acc.client.crypto.encryptMessage({
+      cek: latest.cek,
+      channelId: normChan,
+      objUuid: traceId,
+      authorId: normAuthorId,
+      epoch: latest.epoch,
+      plaintext: utf8Encode(
+        JSON.stringify({
+          text: caption.trim(),
+          mime_type: safeMime,
+          blob_key_b64: b64Encode(blobEnc.fileKey),
+          blob_nonce_b64: b64Encode(blobEnc.nonce),
+          blob_sha384_hex: blobEnc.sha384Hex,
+          blob_pad_v: blobEnc.padV ?? 1,
+        }),
+      ),
+    });
+    sig = await acc.client.crypto.signMessage(
+      acc.client.sigKeypair.privateKey,
+      metaEnc.aad,
+      metaEnc.nonce,
+      metaEnc.ciphertext,
+    );
+  } finally {
+    blobEnc.fileKey.fill(0);
+  }
   await acc.client.createChannelTrace(channelId, {
     traceId,
     surfaceId: kind === "audio" ? "postcard" : "pinboard",

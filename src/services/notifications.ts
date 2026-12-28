@@ -6,7 +6,7 @@ import {
 } from "@tauri-apps/plugin-notification";
 import type { DesktopPreferences } from "../types";
 
-export type NotifyKind = "dm" | "mention" | "friend_request" | "call";
+export type NotifyKind = "dm" | "mention" | "channel" | "friend_request" | "call";
 
 export async function maybeNotify(
   prefs: DesktopPreferences,
@@ -18,6 +18,7 @@ export async function maybeNotify(
   if (prefs.global_presence === "dnd" && kind !== "call") return;
   if (kind === "dm" && !prefs.notify_dm) return;
   if (kind === "mention" && !prefs.notify_mention) return;
+  if (kind === "channel" && !prefs.notify_mention) return;
   if (kind === "friend_request" && !prefs.notify_friend_request) return;
   if (kind === "call" && !prefs.notify_call) return;
 
@@ -29,13 +30,18 @@ export async function maybeNotify(
     }
     if (!granted) return;
 
-    const screenLocked = await invoke<boolean>("is_screen_locked").catch(() => false);
-    const hidePreviews = prefs.hide_notification_previews || screenLocked;
+    const lockState = await invoke<string | boolean>("is_screen_locked").catch(() => "unknown");
+    const hidePreviews =
+      prefs.hide_notification_previews ||
+      lockState === true ||
+      lockState !== "unlocked";
 
     const preview = hidePreviews
       ? kind === "call"
         ? "Incoming call"
-        : "New encrypted message"
+        : kind === "friend_request"
+          ? "New friend request"
+          : "New encrypted message"
       : body.slice(0, 120);
 
     sendNotification({

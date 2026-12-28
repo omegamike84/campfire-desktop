@@ -180,6 +180,7 @@ fn main() {
             store::store_delete_account,
             store::store_get_pin,
             store::store_set_pin,
+            store::store_delete_pin,
             store::store_list_pins,
             store::store_upsert_meta_contact,
             store::store_list_meta_contacts,
@@ -203,6 +204,7 @@ fn main() {
             windows::popout_send_message,
             windows::popout_emit_sync,
             windows::popout_emit_stream_sync,
+            windows::windows_close_all_popouts,
             windows::set_main_window_layout_mode,
             // LAN LiveKit WSS Loopback Proxy
             proxy::proxy_start_wss,
@@ -319,5 +321,16 @@ mod tests {
             .labels_for_scope("acc1", "ch1", Some("stream"), Some("bob"))
             .is_empty());
         assert_eq!(st.get_entry("popout-stream").unwrap().kind, "stream");
+    }
+
+    #[test]
+    fn xdg_session_id_validation_is_strict() {
+        assert!(tray::is_valid_xdg_session_id("c2"));
+        assert!(tray::is_valid_xdg_session_id("42"));
+        assert!(!tray::is_valid_xdg_session_id(""));
+        assert!(!tray::is_valid_xdg_session_id("-p"));
+        assert!(!tray::is_valid_xdg_session_id("c2;id"));
+        assert!(!tray::is_valid_xdg_session_id("c2 foo"));
+        assert!(!tray::is_valid_xdg_session_id(&"a".repeat(65)));
     }
 }

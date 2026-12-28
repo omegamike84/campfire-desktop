@@ -5,6 +5,7 @@ import { applyThemeToDocument, loadThemeState, watchSystemTheme } from "../theme
 import type { CachedMessage } from "../types";
 import { parseChatMessage, sanitizeSingleLineText, sanitizeUntrustedText } from "../utils/chatFormat";
 import { getMessageTrustBadges } from "../utils/trustBadges";
+import { formatByteSize } from "../utils/filename";
 import { formatMessageTime, parseMessageBody, renderFormatNodes } from "./ChatView";
 import { IconLock, IconSend, IconVideo } from "./Icons";
 
@@ -225,6 +226,30 @@ export function PopoutApp() {
                 <div className="msg-body">
                   {renderFormatNodes(parseChatMessage(parsed.body || m.search_text), new Map(), m.message_id)}
                 </div>
+                {parsed.attachments && parsed.attachments.length > 0 && (
+                  <div className="msg-attachments">
+                    {parsed.attachments.map((att) => (
+                      <div key={att.attachment_id} className="attachment-card">
+                        <span style={{ fontWeight: 600, fontSize: "0.84em" }}>
+                          Attachment: {sanitizeUntrustedText(att.filename).trim() || "file"}
+                        </span>
+                        <span className="muted" style={{ fontSize: "0.74em" }}>
+                          {formatByteSize(att.size_bytes)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {parsed.poll && (
+                  <div className="poll-card">
+                    <div className="poll-question">Poll: {parsed.poll.question}</div>
+                    <div className="muted" style={{ fontSize: "0.76em" }}>
+                      {parsed.poll.options.length} options · {parsed.poll.totalVotes}{" "}
+                      {parsed.poll.totalVotes === 1 ? "vote" : "votes"} ·{" "}
+                      {parsed.poll.closed ? "Closed" : "Open"}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           );

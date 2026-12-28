@@ -681,6 +681,129 @@ async function run() {
       return `quota_bytes=${st.quota_bytes}`;
     });
 
+    await step("5h. setAccountEmail() -> deleteAccountEmail() (204)", async () => {
+      const ch = await member.loginChallenge("member_e2e");
+      const kdf = ch.kdf_params_json ?? {};
+      const pwKeys = await cryptoProvider.derivePasswordKeys(
+        Buffer.from("MemberStrongPassword!123", "utf8"),
+        Buffer.from(ch.auth_salt, "base64"),
+        {
+          memoryKib: Number(kdf.memory_kib ?? 65536),
+          timeCost: Number(kdf.time_cost ?? 3),
+          parallelism: Number(kdf.parallelism ?? 4),
+        },
+      );
+      const authSecretB64 = Buffer.from(pwKeys.authSecret).toString("base64");
+      const setRes = await member.setAccountEmail({
+        email: "member-e2e@example.org",
+        auth_secret_b64: authSecretB64,
+      });
+      assert.equal(Boolean(setRes.email_configured), true);
+      const delRes = await member.deleteAccountEmail({
+        auth_secret_b64: authSecretB64,
+      });
+      assert.equal(delRes, undefined, "deleteAccountEmail returns 204 No Content");
+      const mfaSt = await member.getMfaStatus();
+      assert.equal(Boolean(mfaSt.email_configured), false);
+      return "email set then removed (204)";
+    });
+
+    await step("5i. 24-word recovery E2E round-trip (register w/ recoverySalt -> challenge -> complete -> login)", async () => {
+      const recInvite = await owner.createInvite({ grants_role: "member", max_uses: 1, expires_in_hours: 24 });
+      const recClient = new CampfirePortableClient(baseUrl, { cryptoProvider });
+      await recClient.getInfo(true);
+      const explicitSalt = nodeCrypto.randomBytes(16);
+      const recWords = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+      const regRes = await recClient.register({
+        username: "recover_e2e",
+        displayName: "Recover E2E",
+        password: "OldStrongPassword!123",
+        recoveryKey: recWords,
+        recoverySalt: explicitSalt,
+        inviteCode: recInvite.code,
+        deviceLabel: "Recover E2E Device",
+      });
+      assert.equal(regRes.user.username, "recover_e2e");
+
+      const lc = await recClient.loginChallenge("recover_e2e");
+      const saltToUse = lc.recovery_salt ? Buffer.from(lc.recovery_salt, "base64") : explicitSalt;
+      assert.equal(saltToUse.toString("base64"), explicitSalt.toString("base64"), "server recovery_salt matches registered salt");
+
+      const recKeys = await cryptoProvider.deriveRecoveryKeys(
+        Buffer.from(recWords, "utf8"),
+        saltToUse,
+      );
+      const rc = await recClient.recoveryChallenge({
+        username: "recover_e2e",
+        recovery_auth_secret_b64: Buffer.from(recKeys.recoveryAuthSecret).toString("base64"),
+      });
+      const kdf = rc.kdf_params_json ?? {};
+      const unwrapKeys = await cryptoProvider.deriveRecoveryKeys(
+        Buffer.from(recWords, "utf8"),
+        saltToUse,
+        {
+          memoryKib: Number(kdf.memory_kib ?? 65536),
+          timeCost: Number(kdf.time_cost ?? 3),
+          parallelism: Number(kdf.parallelism ?? 4),
+        },
+      );
+      const vaultPlain = await cryptoProvider.unwrapVault(
+        unwrapKeys.recoveryVaultKey,
+        Buffer.from(rc.recovery_wrapped_vault, "base64"),
+        Buffer.from("campfire-vault-wrap-v1|recovery", "utf8"),
+      );
+      const newAuthSalt = await cryptoProvider.randomBytes(16);
+      const newKdf = { alg: "argon2id", memory_kib: 65536, parallelism: 4, time_cost: 3 };
+      const newPwKeys = await cryptoProvider.derivePasswordKeys(
+        Buffer.from("NewStrongPassword!456", "utf8"),
+        newAuthSalt,
+        { memoryKib: newKdf.memory_kib, timeCost: newKdf.time_cost, parallelism: newKdf.parallelism },
+      );
+      const newWrappedVault = await cryptoProvider.wrapVault(
+        newPwKeys.vaultKey,
+        vaultPlain,
+        Buffer.from("campfire-vault-wrap-v1|password", "utf8"),
+      );
+      const newAuthSaltB64 = Buffer.from(newAuthSalt).toString("base64");
+      const newAuthSecretB64 = Buffer.from(newPwKeys.authSecret).toString("base64");
+      const vaultSha384Hex = Buffer.from(await cryptoProvider.sha384(newWrappedVault)).toString("hex");
+      const canonicalKdfJson = JSON.stringify({
+        memory_kib: newKdf.memory_kib,
+        parallelism: newKdf.parallelism,
+        time_cost: newKdf.time_cost,
+      });
+      const resetMsg = Buffer.from(
+        `${rc.challenge_id}|${rc.challenge_nonce_b64}|${newAuthSaltB64}|${newAuthSecretB64}|${vaultSha384Hex}|${canonicalKdfJson}`,
+        "utf8",
+      );
+      const sig = await cryptoProvider.hybridSign(
+        recClient.sigKeypair.privateKey,
+        Buffer.from("campfire-recovery-reset-v2|", "utf8"),
+        resetMsg,
+      );
+      const done = await recClient.recoveryComplete({
+        challenge_id: rc.challenge_id,
+        device_id: recClient.deviceId,
+        new_auth_salt_b64: newAuthSaltB64,
+        new_auth_secret_b64: newAuthSecretB64,
+        new_password_wrapped_vault: Buffer.from(newWrappedVault).toString("base64"),
+        kdf_params_json: newKdf,
+        signature_b64: Buffer.from(sig).toString("base64"),
+      });
+      assert.equal(done.sessions_revoked, true);
+
+      const reloginClient = new CampfirePortableClient(baseUrl, { cryptoProvider });
+      await reloginClient.getInfo(true);
+      const loginRes = await reloginClient.login({
+        username: "recover_e2e",
+        password: "NewStrongPassword!456",
+        registerDeviceIfNew: true,
+        deviceLabel: "Recover E2E Relogin",
+      });
+      assert.equal(loginRes.user.username, "recover_e2e");
+      return `vault_v=${done.vault_version}, relogin=ok`;
+    });
+
     // 6. Admin Panel
     await step("6a. listAdminUsers()", async () => {
       const res = await owner.listAdminUsers();
