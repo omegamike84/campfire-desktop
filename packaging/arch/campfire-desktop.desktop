@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Campfire Desktop
+Comment=Full 3-pane multi-account post-quantum E2EE desktop client for Campfire
+Exec=campfire-desktop
+Icon=campfire-desktop
+Terminal=false
+Type=Application
+Categories=Network;InstantMessaging;Chat;
+StartupWMClass=campfire-desktop

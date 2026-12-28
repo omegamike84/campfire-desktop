@@ -1,3 +1,4 @@
+import { useId } from "preact/hooks";
 import { useEscapeKey } from "../utils/modal";
 
 interface ConfirmModalProps {
@@ -18,14 +19,23 @@ export function ConfirmModal({
   onCancel,
 }: ConfirmModalProps) {
   useEscapeKey(onCancel);
+  const titleId = useId();
+  const bodyId = useId();
   return (
-    <div className="modal-overlay" onClick={onCancel}>
-      <div className="modal-card" role="alertdialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-overlay confirm-overlay" onClick={onCancel}>
+      <div
+        className="modal-card"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={bodyId}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
-          <span className="modal-title">{title}</span>
+          <span id={titleId} className="modal-title">{title}</span>
         </div>
         <div className="modal-body">
-          <p style={{ margin: 0 }}>{body}</p>
+          <p id={bodyId} style={{ margin: 0 }}>{body}</p>
         </div>
         <div className="modal-footer">
           <button type="button" className="btn" onClick={onCancel}>

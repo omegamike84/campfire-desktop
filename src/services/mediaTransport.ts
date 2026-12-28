@@ -119,7 +119,10 @@ export interface LiveKitLikeParticipant {
 }
 
 export interface LiveKitLikeLocalParticipant extends LiveKitLikeParticipant {
-  setMicrophoneEnabled(enabled: boolean): Promise<unknown>;
+  setMicrophoneEnabled(
+    enabled: boolean,
+    options?: AudioProcessingPrefs | Record<string, unknown>,
+  ): Promise<unknown>;
   setCameraEnabled(enabled: boolean): Promise<unknown>;
   publishTrack(track: MediaStreamTrack, options?: Record<string, unknown>): Promise<unknown>;
   unpublishTrack(track: MediaStreamTrack, stopOnUnpublish?: boolean): Promise<unknown>;
@@ -178,6 +181,34 @@ const DEFAULT_AUDIO_OUTPUT_OPS: AudioOutputOps = {
   applyOutput: (labelOrId) =>
     invoke("media_apply_output_device", { labelOrId }).catch(() => 0),
 };
+
+export const AUDIO_PROCESSING_STORAGE_KEY = "campfire_desktop_audio_processing_v1";
+
+export interface AudioProcessingPrefs {
+  echoCancellation: boolean;
+  noiseSuppression: boolean;
+  autoGainControl: boolean;
+}
+
+export function loadAudioProcessingPrefs(): AudioProcessingPrefs {
+  const fallback: AudioProcessingPrefs = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+  };
+  try {
+    const raw = globalThis.localStorage?.getItem(AUDIO_PROCESSING_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<AudioProcessingPrefs>;
+    return {
+      echoCancellation: parsed.echoCancellation ?? true,
+      noiseSuppression: parsed.noiseSuppression ?? true,
+      autoGainControl: parsed.autoGainControl ?? true,
+    };
+  } catch {
+    return fallback;
+  }
+}
 
 export function clampVolume(value: number): number {
   if (!Number.isFinite(value)) return 1;
@@ -718,11 +749,17 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         return;
       }
 
+      const audioProcessing = loadAudioProcessingPrefs();
       const roomOpts: Record<string, unknown> = {
         adaptiveStream: true,
         dynacast: true,
         autoSubscribe: false,
         e2ee: { keyProvider, worker },
+        audioCaptureDefaults: {
+          echoCancellation: audioProcessing.echoCancellation,
+          noiseSuppression: audioProcessing.noiseSuppression,
+          autoGainControl: audioProcessing.autoGainControl,
+        },
       };
       const room = new lk.Room(roomOpts);
       localRoom = room;
@@ -808,7 +845,10 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         this.scheduleOutputRoute(this.preferredOutput);
       }
 
-      await room.localParticipant.setMicrophoneEnabled(startMic);
+      await room.localParticipant.setMicrophoneEnabled(
+        startMic,
+        startMic ? audioProcessing : undefined,
+      );
       if (startVideo) {
         await room.localParticipant.setCameraEnabled(true);
       }
@@ -1024,7 +1064,10 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   async setMicEnabled(enabled: boolean): Promise<void> {
     this.state.micEnabled = enabled;
     if (this.room) {
-      await this.room.localParticipant.setMicrophoneEnabled(enabled);
+      await this.room.localParticipant.setMicrophoneEnabled(
+        enabled,
+        enabled ? loadAudioProcessingPrefs() : undefined,
+      );
       this.syncParticipants();
     } else {
       this.emit();

@@ -1,0 +1,396 @@
+/**
+ * Pure, unit-testable helpers and RBAC policies for the Server Admin Panel.
+ * Zero DOM/Preact dependencies so Node `--test` can import this file directly.
+ */
+
+export type AdminTabId =
+  | "members"
+  | "audit"
+  | "invites"
+  | "channels"
+  | "bots"
+  | "policy"
+  | "health"
+  | "federation"
+  | "discovery"
+  | "quorum"
+  | "assets";
+
+export interface AdminTabMeta {
+  id: AdminTabId;
+  label: string;
+  shortLabel: string;
+  ownerAdminOnly: boolean;
+  description: string;
+}
+
+export const ADMIN_TABS: readonly AdminTabMeta[] = [
+  {
+    id: "members",
+    label: "Members",
+    shortLabel: "Members",
+    ownerAdminOnly: false,
+    description: "Search members, update roles, moderate channels, or issue recovery actions.",
+  },
+  {
+    id: "audit",
+    label: "Bans & Audit Log",
+    shortLabel: "Bans & Log",
+    ownerAdminOnly: false,
+    description: "Review active bans, unban accounts, and inspect the server activity log.",
+  },
+  {
+    id: "invites",
+    label: "Invites & Accounts",
+    shortLabel: "Invites",
+    ownerAdminOnly: false,
+    description: "Create invite links and pre-provision accounts with one-time claim links.",
+  },
+  {
+    id: "channels",
+    label: "Channels",
+    shortLabel: "Channels",
+    ownerAdminOnly: false,
+    description: "Manage channels, encryption scaling mode, member lists, and archive imports.",
+  },
+  {
+    id: "bots",
+    label: "Bots & AI",
+    shortLabel: "Bots & AI",
+    ownerAdminOnly: true,
+    description: "Manage bots, bridge badges, access tokens, channel grants, and AI helpers.",
+  },
+  {
+    id: "policy",
+    label: "Policy & Emojis",
+    shortLabel: "Policy",
+    ownerAdminOnly: true,
+    description: "Edit server rules, upload limits, icon, and encrypted custom emojis.",
+  },
+  {
+    id: "health",
+    label: "Server Health",
+    shortLabel: "Health",
+    ownerAdminOnly: true,
+    description: "Check database, voice/video, live connections, and storage diagnostics.",
+  },
+  {
+    id: "federation",
+    label: "Federation",
+    shortLabel: "Federation",
+    ownerAdminOnly: true,
+    description: "Configure connected servers, block/allow rules, outbox retries, and portals.",
+  },
+  {
+    id: "discovery",
+    label: "Discovery",
+    shortLabel: "Discovery",
+    ownerAdminOnly: true,
+    description: "Control public listing, peer directory sync, and preview your server card.",
+  },
+  {
+    id: "quorum",
+    label: "Stewards & Recovery",
+    shortLabel: "Recovery",
+    ownerAdminOnly: true,
+    description: "Manage steward quorum signing, domain moves, and full community restore.",
+  },
+  {
+    id: "assets",
+    label: "Worlds & Music",
+    shortLabel: "Worlds & Music",
+    ownerAdminOnly: true,
+    description: "Upload custom rooms and jukebox audio (3D playback happens in Campfire 3D).",
+  },
+];
+
+export const MAX_ROOM_UPLOAD_BYTES = 32 * 1024 * 1024; // 32 MiB
+export const MAX_JUKEBOX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MiB
+export const MAX_SERVER_ICON_UPLOAD_BYTES = 512 * 1024; // 512 KiB
+export const SERVER_ICON_RECOMMENDED_BYTES = 256 * 1024; // Server enforces 256 KiB
+export const MAX_REPITCH_JSON_BYTES = 25 * 1024 * 1024; // 25 MiB
+
+const MODERATOR_ALLOWED_TABS = new Set<AdminTabId>([
+  "members",
+  "audit",
+  "invites",
+  "channels",
+]);
+
+const HEX_96_RE = /^[0-9a-f]{96}$/i;
+const EMOJI_SHORTCODE_RE = /^[a-z0-9_]{2,32}$/;
+const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+const ROLE_RANK: Record<string, number> = {
+  member: 0,
+  moderator: 1,
+  admin: 2,
+  owner: 3,
+};
+
+export function normalizeRole(role: string | null | undefined): string {
+  return (role ?? "").trim().toLowerCase();
+}
+
+export function getRoleRank(role: string | null | undefined): number {
+  return ROLE_RANK[normalizeRole(role)] ?? -1;
+}
+
+export function formatRoleLabel(role: string | null | undefined): string {
+  const norm = normalizeRole(role);
+  if (!norm) return "Member";
+  return norm.charAt(0).toUpperCase() + norm.slice(1);
+}
+
+export function canModerateTarget(
+  actorRole: string | null | undefined,
+  targetRole: string | null | undefined,
+): boolean {
+  if (isOwnerRole(actorRole)) return true;
+  return getRoleRank(actorRole) > getRoleRank(targetRole);
+}
+
+export function isOwnerOrAdmin(role: string | null | undefined): boolean {
+  const norm = normalizeRole(role);
+  return norm === "owner" || norm === "admin";
+}
+
+export function isOwnerRole(role: string | null | undefined): boolean {
+  return normalizeRole(role) === "owner";
+}
+
+export function isStaffRole(role: string | null | undefined): boolean {
+  const norm = normalizeRole(role);
+  return norm === "owner" || norm === "admin" || norm === "moderator";
+}
+
+export function canAccessAdminTab(role: string | null | undefined, tabId: AdminTabId): boolean {
+  if (isOwnerOrAdmin(role)) return true;
+  if (normalizeRole(role) === "moderator") {
+    return MODERATOR_ALLOWED_TABS.has(tabId);
+  }
+  return false;
+}
+
+export function getAccessibleAdminTabs(role: string | null | undefined): AdminTabMeta[] {
+  return ADMIN_TABS.filter((tab) => canAccessAdminTab(role, tab.id));
+}
+
+export interface QuorumStewardDraft {
+  label: string;
+  steward_sig_fp: string;
+  steward_sig_pub: string;
+}
+
+export interface QuorumValidationResult {
+  ok: boolean;
+  error?: string;
+}
+
+export function validateQuorumConfig(
+  threshold: number,
+  stewards: ReadonlyArray<QuorumStewardDraft>,
+): QuorumValidationResult {
+  if (!Number.isInteger(threshold) || threshold < 1 || threshold > 16) {
+    return { ok: false, error: "Approval threshold must be a whole number between 1 and 16." };
+  }
+  if (!Array.isArray(stewards) || stewards.length < 1) {
+    return { ok: false, error: "Add at least one steward before saving." };
+  }
+  if (stewards.length > 16) {
+    return { ok: false, error: "A community can have at most 16 stewards." };
+  }
+  if (threshold > stewards.length) {
+    return {
+      ok: false,
+      error: `Approval threshold (${threshold}) cannot exceed the number of stewards (${stewards.length}).`,
+    };
+  }
+  const seen = new Set<string>();
+  for (let i = 0; i < stewards.length; i++) {
+    const s = stewards[i];
+    const fp = (s?.steward_sig_fp ?? "").trim().toLowerCase();
+    const pub = (s?.steward_sig_pub ?? "").trim();
+    if (!HEX_96_RE.test(fp)) {
+      return {
+        ok: false,
+        error: `Steward #${i + 1} needs a 96-character hex fingerprint.`,
+      };
+    }
+    if (seen.has(fp)) {
+      return {
+        ok: false,
+        error: `Steward #${i + 1} duplicates an existing fingerprint.`,
+      };
+    }
+    seen.add(fp);
+    if (!pub) {
+      return {
+        ok: false,
+        error: `Steward #${i + 1} is missing its public signing key.`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+export type AssetUploadKind = "room" | "jukebox" | "icon";
+
+export interface AssetUploadValidationResult {
+  ok: boolean;
+  maxBytes: number;
+  error?: string;
+}
+
+export function validateAssetUpload(
+  kind: AssetUploadKind,
+  sizeBytes: number,
+): AssetUploadValidationResult {
+  const maxBytes =
+    kind === "room"
+      ? MAX_ROOM_UPLOAD_BYTES
+      : kind === "jukebox"
+        ? MAX_JUKEBOX_UPLOAD_BYTES
+        : MAX_SERVER_ICON_UPLOAD_BYTES;
+  const label =
+    kind === "room"
+      ? "Custom world file"
+      : kind === "jukebox"
+        ? "Jukebox audio file"
+        : "Server icon";
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+    return { ok: false, maxBytes, error: `${label} is empty.` };
+  }
+  if (sizeBytes > maxBytes) {
+    return {
+      ok: false,
+      maxBytes,
+      error: `${label} is too large (${formatBytes(sizeBytes)}). Maximum allowed is ${formatBytes(maxBytes)}.`,
+    };
+  }
+  return { ok: true, maxBytes };
+}
+
+export const MAX_SAFE_JSON_BYTES = 1024 * 1024; // 1 MiB default cap for pasted JSON objects
+
+export interface SafeJsonParseResult {
+  ok: boolean;
+  value?: Record<string, any>;
+  error?: string;
+}
+
+export function parseSafeJsonObject(
+  text: string,
+  maxBytes: number = MAX_SAFE_JSON_BYTES,
+  label = "JSON",
+): SafeJsonParseResult {
+  if (typeof text !== "string" || text.trim().length === 0) {
+    return { ok: false, error: `${label} is empty.` };
+  }
+  const byteLength = new TextEncoder().encode(text).byteLength;
+  if (byteLength > maxBytes) {
+    return {
+      ok: false,
+      error: `${label} exceeds the ${formatBytes(maxBytes)} safety limit.`,
+    };
+  }
+  let forbiddenFound: string | null = null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text, (key, value) => {
+      if (FORBIDDEN_JSON_KEYS.has(key)) {
+        forbiddenFound = key;
+        return undefined;
+      }
+      return value;
+    });
+  } catch {
+    return { ok: false, error: `${label} is not valid JSON.` };
+  }
+  if (forbiddenFound !== null) {
+    return { ok: false, error: `${label} contains a disallowed property ("${forbiddenFound}").` };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, error: `${label} must be a JSON object.` };
+  }
+  return { ok: true, value: parsed as Record<string, any> };
+}
+
+export interface SafeRepitchParseResult {
+  ok: boolean;
+  bundle?: Record<string, any>;
+  error?: string;
+}
+
+export function parseRepitchJsonSafe(text: string): SafeRepitchParseResult {
+  const res = parseSafeJsonObject(text, MAX_REPITCH_JSON_BYTES, "Snapshot file");
+  if (!res.ok || !res.value) {
+    return { ok: false, error: res.error };
+  }
+  const obj = res.value;
+  if (typeof obj.source_server_sig_pub !== "string" || !obj.source_server_sig_pub.trim()) {
+    return { ok: false, error: 'Snapshot is missing "source_server_sig_pub".' };
+  }
+  if (!Array.isArray(obj.entries)) {
+    return { ok: false, error: 'Snapshot must include an "entries" list.' };
+  }
+  return { ok: true, bundle: obj };
+}
+
+export function normalizeEmojiShortcode(raw: string): string {
+  return raw.trim().replace(/^:+|:+$/g, "").toLowerCase();
+}
+
+export function isValidEmojiShortcode(raw: string): boolean {
+  return EMOJI_SHORTCODE_RE.test(normalizeEmojiShortcode(raw));
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MiB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+export function formatUptime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0s";
+  const s = Math.floor(seconds);
+  const days = Math.floor(s / 86400);
+  const hours = Math.floor((s % 86400) / 3600);
+  const minutes = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (days > 0) return `${days}d ${hours}h ${minutes}m`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${secs}s`;
+  return `${secs}s`;
+}
+
+export function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function formatAdminError(err: unknown): string {
+  if (err && typeof err === "object") {
+    const anyErr = err as { detail?: unknown; message?: unknown; status?: unknown };
+    if (typeof anyErr.detail === "string" && anyErr.detail.trim()) {
+      return anyErr.detail.trim();
+    }
+    if (typeof anyErr.message === "string" && anyErr.message.trim()) {
+      return anyErr.message.trim();
+    }
+  }
+  if (typeof err === "string" && err.trim()) return err.trim();
+  return "Something went wrong. Please try again.";
+}

@@ -286,10 +286,10 @@ export class AccountManager {
     return state;
   }
 
-  async removeAccount(accountKey: string): Promise<void> {
+  async removeAccount(accountKey: string, options: { skipLogout?: boolean } = {}): Promise<void> {
     const acc = this.accounts.get(accountKey);
     this.stopAccountTimersAndWs(accountKey);
-    if (acc) {
+    if (acc && !options.skipLogout) {
       try {
         await acc.client.logout(false);
       } catch {

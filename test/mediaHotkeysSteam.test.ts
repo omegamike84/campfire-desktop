@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { HotkeyService, normalizeHotkeyStatus } from "../src/services/hotkeyService.ts";
 import {
+  AUDIO_PROCESSING_STORAGE_KEY,
   LiveKitJsMediaTransport,
   clampVolume,
+  loadAudioProcessingPrefs,
   shouldUseWssProxy,
   validateSframeMek,
   type LiveKitLikeModule,
@@ -166,6 +168,92 @@ function makeFakeTrack(id: string, kind: "video" | "audio"): {
     stopped: () => isStopped,
   };
 }
+
+test("loadAudioProcessingPrefs reads saved DSP settings and passes them to microphone capture", async () => {
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    },
+  });
+  try {
+    assert.deepEqual(loadAudioProcessingPrefs(), {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    });
+    store.set(
+      AUDIO_PROCESSING_STORAGE_KEY,
+      JSON.stringify({ echoCancellation: false, noiseSuppression: true, autoGainControl: false }),
+    );
+    assert.deepEqual(loadAudioProcessingPrefs(), {
+      echoCancellation: false,
+      noiseSuppression: true,
+      autoGainControl: false,
+    });
+
+    const capturedRoomOpts: Record<string, unknown>[] = [];
+    const capturedMicOpts: unknown[] = [];
+    const base = makeFakeRoom();
+    const origSetMic = base.room.localParticipant.setMicrophoneEnabled.bind(base.room.localParticipant);
+    base.room.localParticipant.setMicrophoneEnabled = async (enabled, opts) => {
+      capturedMicOpts.push({ enabled, opts });
+      return origSetMic(enabled, opts);
+    };
+    const lk: LiveKitLikeModule = {
+      ...makeFakeLk({ e2eeSupported: true, room: base.room }),
+      Room: class {
+        constructor(opts: Record<string, unknown>) {
+          capturedRoomOpts.push(opts);
+          return base.room as any;
+        }
+      } as any,
+    };
+
+    const t = new LiveKitJsMediaTransport({
+      lkLoader: async () => lk,
+      createWorker: () => makeFakeWorker(),
+      createAudioContext: () => null,
+      createAudioElement: () => null,
+    });
+    await t.connect({
+      mode: "channel",
+      accountKey: "acc1",
+      channelId: "ch1",
+      title: "Lounge",
+      serverUrl: "https://example.test",
+      livekitUrl: "wss://lk.example.test",
+      token: "tok",
+      mek: new Uint8Array(32).fill(7),
+      inputMode: "voice_activity",
+    });
+
+    assert.deepEqual(capturedRoomOpts[0]?.audioCaptureDefaults, {
+      echoCancellation: false,
+      noiseSuppression: true,
+      autoGainControl: false,
+    });
+    assert.deepEqual(capturedMicOpts[0], {
+      enabled: true,
+      opts: { echoCancellation: false, noiseSuppression: true, autoGainControl: false },
+    });
+    await t.disconnect();
+  } finally {
+    if (prevStorage) {
+      Object.defineProperty(globalThis, "localStorage", prevStorage);
+    } else {
+      delete (globalThis as Record<string, unknown>).localStorage;
+    }
+  }
+});
 
 test("media helpers clamp volume, validate 32-byte MEK, and gate WSS proxy", () => {
   assert.equal(clampVolume(-0.5), 0);

@@ -75,6 +75,7 @@ import { ArchiveImportModal } from "./components/ArchiveImportModal";
 import { ChannelSidebar } from "./components/ChannelSidebar";
 import { ChatView, type P2pOfferState } from "./components/ChatView";
 import { FingerprintModal, formatSafetyCode } from "./components/FingerprintModal";
+import { friendlySettingsError } from "./components/settings/settingsHelpers";
 import { GroupDmModal } from "./components/GroupDmModal";
 import { ImageLightbox } from "./components/ImageLightbox";
 import { IncomingCallModal } from "./components/IncomingCallModal";
@@ -233,11 +234,14 @@ export function App() {
   const [showArchiveModal, setShowArchiveModal] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; meta: AttachmentMeta } | null>(null);
   const [fpModal, setFpModal] = useState<{
+    kind?: "peer" | "server";
+    serverUrl?: string;
     peerName: string;
     fingerprint: string;
     rawFingerprint?: string;
     oldFingerprint?: string;
     isKeyChange?: boolean;
+    alreadyVerified?: boolean;
     accountKey?: string;
     userId?: string;
     deviceId?: string;
@@ -1087,6 +1091,112 @@ export function App() {
       }
     },
     [clearPeerVerified, showToast],
+  );
+
+  const openServerFingerprint = useCallback(
+    async (accountKey: string) => {
+      const manager = managerRef.current;
+      const acc = manager?.getAccount(accountKey);
+      if (!manager || !acc) {
+        showToast("Account is not connected.");
+        return;
+      }
+      const serverUrl = acc.payload.server_url;
+      const serverPinKey = `server:${serverUrl.trim().replace(/\/+$/, "").toLowerCase()}`;
+      const serverLabel = acc.payload.server_name || serverUrl;
+      const pinnedFp = (await manager.tofuStore.get(serverPinKey).catch(() => undefined))?.toLowerCase();
+      try {
+        const info = await acc.client.getInfo(true);
+        const rawFp = info.server_sig_fingerprint_sha384.trim().toLowerCase();
+        const changed = Boolean(pinnedFp && pinnedFp !== rawFp);
+        setFpModal({
+          kind: "server",
+          serverUrl,
+          peerName: serverLabel,
+          fingerprint: formatSafetyCode(rawFp),
+          rawFingerprint: rawFp,
+          oldFingerprint: changed && pinnedFp ? formatSafetyCode(pinnedFp) : undefined,
+          isKeyChange: changed,
+          alreadyVerified: Boolean(pinnedFp && pinnedFp === rawFp),
+          accountKey,
+        });
+      } catch (err) {
+        if (err instanceof PortableTofuMismatchError) {
+          const fpMatch = /expected\s+([0-9a-f]+).*?got\s+([0-9a-f]+)/i.exec(err.message);
+          const oldHex = fpMatch?.[1]?.toLowerCase() || pinnedFp || "";
+          const newHex = fpMatch?.[2]?.toLowerCase() || "";
+          setFpModal({
+            kind: "server",
+            serverUrl,
+            peerName: serverLabel,
+            fingerprint: formatSafetyCode(newHex),
+            rawFingerprint: newHex,
+            oldFingerprint: oldHex ? formatSafetyCode(oldHex) : undefined,
+            isKeyChange: true,
+            accountKey,
+          });
+          return;
+        }
+        const fallbackFp = acc.payload.server_sig_fingerprint?.trim().toLowerCase() || pinnedFp || "";
+        if (!fallbackFp) {
+          showToast(friendlySettingsError(err, "Could not fetch server fingerprint."));
+          return;
+        }
+        setFpModal({
+          kind: "server",
+          serverUrl,
+          peerName: serverLabel,
+          fingerprint: formatSafetyCode(fallbackFp),
+          rawFingerprint: fallbackFp,
+          isKeyChange: false,
+          alreadyVerified: Boolean(pinnedFp && pinnedFp === fallbackFp),
+          accountKey,
+        });
+      }
+    },
+    [showToast],
+  );
+
+  const handleAccountDeleted = useCallback(
+    async (deletedKey: string) => {
+      const manager = managerRef.current;
+      if (mediaStateRef.current.accountKey === deletedKey) {
+        void mediaRef.current?.disconnect().catch(() => {});
+        setShowMediaStage(false);
+      }
+      const oldIcon = serverIconsRef.current.get(deletedKey);
+      if (oldIcon) {
+        URL.revokeObjectURL(oldIcon);
+        serverIconsRef.current.delete(deletedKey);
+      }
+      setServerIcons((prev) => {
+        if (!prev.has(deletedKey)) return prev;
+        const next = new Map(prev);
+        next.delete(deletedKey);
+        return next;
+      });
+      setMessagesByConv((prev) => {
+        const next = new Map(prev);
+        const prefix = `${deletedKey}::`;
+        for (const k of [...next.keys()]) {
+          if (k.startsWith(prefix)) next.delete(k);
+        }
+        return next;
+      });
+      setActiveConv((cur) => (cur?.accountKey === deletedKey ? null : cur));
+      if (manager) {
+        await manager.removeAccount(deletedKey, { skipLogout: true });
+        const remaining = manager.getAccounts();
+        setAccounts(remaining);
+        setActiveView((cur) =>
+          cur === deletedKey ? (remaining[0]?.accountKey ?? "home") : cur,
+        );
+      } else {
+        setAccounts((prev) => prev.filter((a) => a.accountKey !== deletedKey));
+        setActiveView((cur) => (cur === deletedKey ? "home" : cur));
+      }
+    },
+    [],
   );
 
   const handleRequestPreview = useCallback(
@@ -1945,11 +2055,8 @@ export function App() {
         <SettingsModal
           prefs={prefs}
           customThemes={customThemes}
-          accounts={accounts.map((a) => ({
-            accountKey: a.accountKey,
-            serverName: a.payload.server_name,
-            serverUrl: a.payload.server_url,
-          }))}
+          accounts={accounts}
+          activeAccount={activeAccount}
           devices={mediaDevices}
           hotkeyStatus={hotkeyStatus}
           currentSteamActivity={steamRef.current?.getLastActivity() ?? null}
@@ -1958,6 +2065,26 @@ export function App() {
           onSaveCustomTheme={(entry) =>
             setCustomThemes((prev) => ({ ...prev, [entry.id]: entry }))
           }
+          onDeleteCustomTheme={(id) =>
+            setCustomThemes((prev) => {
+              const next = { ...prev };
+              delete next[id];
+              return next;
+            })
+          }
+          onAccountRefresh={async (accountKey) => {
+            const targetKey = accountKey ?? activeAccount?.accountKey;
+            if (!targetKey || !managerRef.current) return;
+            await managerRef.current.refreshDirectoryState(targetKey);
+          }}
+          onAccountDeleted={handleAccountDeleted}
+          onOpenFingerprint={(accountKey) => {
+            const target = accounts.find((a) => a.accountKey === accountKey) ?? activeAccount;
+            if (!target) return;
+            setShowSettings(false);
+            void openServerFingerprint(target.accountKey);
+          }}
+          onShowToast={(msg) => showToast(msg)}
           onLockKeystore={() => {
             setShowSettings(false);
             lockedCleanlyRef.current = true;
@@ -1997,6 +2124,30 @@ export function App() {
         <AdminModal
           serverName={sidebarAccount.payload.server_name}
           role={userRole || "member"}
+          client={sidebarAccount.client}
+          channels={sidebarAccount.channels}
+          currentUserId={sidebarAccount.payload.user_id}
+          onOpenArchiveImport={(channelId) => {
+            if (channelId) {
+              const ch = sidebarAccount.channels.find((c) => c.id === channelId);
+              if (ch) {
+                setActiveConv({
+                  accountKey: sidebarAccount.accountKey,
+                  channelId: ch.id,
+                  kind: "channel",
+                  title: ch.name,
+                  serverName: sidebarAccount.payload.server_name,
+                  isArchived: Boolean(ch.is_archived),
+                });
+              }
+            }
+            setShowAdmin(false);
+            setShowArchiveModal(true);
+          }}
+          onChannelsChanged={() => {
+            void managerRef.current?.refreshDirectoryState(sidebarAccount.accountKey);
+          }}
+          onShowToast={(msg) => showToast(msg)}
           onClose={() => setShowAdmin(false)}
         />
       )}
@@ -2110,30 +2261,62 @@ export function App() {
           fingerprint={fpModal.fingerprint}
           oldFingerprint={fpModal.oldFingerprint}
           isKeyChange={fpModal.isKeyChange}
-          alreadyVerified={Boolean(
-            fpModal.accountKey &&
-              fpModal.userId &&
-              prefs.verified_peers?.[peerKey(fpModal.accountKey, fpModal.userId)],
-          )}
+          alreadyVerified={
+            fpModal.kind === "server"
+              ? Boolean(fpModal.alreadyVerified)
+              : Boolean(
+                  fpModal.accountKey &&
+                    fpModal.userId &&
+                    prefs.verified_peers?.[peerKey(fpModal.accountKey, fpModal.userId)],
+                )
+          }
           onMarkVerified={
-            fpModal.accountKey && fpModal.userId && fpModal.rawFingerprint
+            fpModal.kind === "server" && fpModal.accountKey && fpModal.serverUrl && fpModal.rawFingerprint
               ? async () => {
-                  const pk = peerKey(fpModal.accountKey!, fpModal.userId!);
-                  updatePrefs({
-                    verified_peers: {
-                      ...(prefsRef.current.verified_peers ?? {}),
-                      [pk]: fpModal.rawFingerprint!,
-                    },
-                  });
-                  showToast(`Verified ${fpModal.peerName}`);
+                  const manager = managerRef.current;
+                  if (!manager) throw new Error("Account manager unavailable.");
+                  const serverPinKey = `server:${fpModal.serverUrl!.trim().replace(/\/+$/, "").toLowerCase()}`;
+                  await manager.tofuStore.repinKey(serverPinKey, fpModal.rawFingerprint!.toLowerCase());
+                  const acc = manager.getAccount(fpModal.accountKey!);
+                  if (acc) {
+                    acc.payload.server_sig_fingerprint = fpModal.rawFingerprint!.toLowerCase();
+                    await manager.persistAccount(fpModal.accountKey!);
+                  }
+                  showToast(`Pinned server key for ${fpModal.peerName}`);
                 }
-              : undefined
+              : fpModal.accountKey && fpModal.userId && fpModal.rawFingerprint
+                ? async () => {
+                    const pk = peerKey(fpModal.accountKey!, fpModal.userId!);
+                    updatePrefs({
+                      verified_peers: {
+                        ...(prefsRef.current.verified_peers ?? {}),
+                        [pk]: fpModal.rawFingerprint!,
+                      },
+                    });
+                    showToast(`Verified ${fpModal.peerName}`);
+                  }
+                : undefined
           }
           onRepin={
             fpModal.isKeyChange && fpModal.accountKey && fpModal.rawFingerprint
               ? async () => {
                   const manager = managerRef.current;
                   if (!manager) throw new Error("Account manager unavailable.");
+                  if (fpModal.kind === "server") {
+                    if (!fpModal.serverUrl) {
+                      throw new Error("Server URL unavailable for re-pinning.");
+                    }
+                    const serverPinKey = `server:${fpModal.serverUrl.trim().replace(/\/+$/, "").toLowerCase()}`;
+                    const normalizedFp = fpModal.rawFingerprint!.toLowerCase();
+                    await manager.tofuStore.repinKey(serverPinKey, normalizedFp);
+                    const acc = manager.getAccount(fpModal.accountKey!);
+                    if (acc) {
+                      acc.payload.server_sig_fingerprint = normalizedFp;
+                      await manager.persistAccount(fpModal.accountKey!);
+                    }
+                    showToast(`Re-pinned server key for ${fpModal.peerName}.`);
+                    return;
+                  }
                   if (!fpModal.deviceId) {
                     throw new Error("Device ID unavailable for re-pinning.");
                   }

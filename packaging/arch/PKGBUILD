@@ -1,0 +1,33 @@
+# Maintainer: Campfire Contributors
+pkgname=campfire-desktop
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Full 3-pane multi-account post-quantum E2EE desktop client for Campfire"
+arch=('x86_64' 'aarch64')
+url="https://github.com/omegamike84/campfire-desktop"
+license=('Apache-2.0')
+depends=('webkit2gtk-4.1' 'libayatana-appindicator' 'librsvg' 'libsecret' 'openssl' 'alsa-lib' 'gtk3')
+makedepends=('cargo' 'nodejs' 'npm' 'cmake' 'pkgconf')
+# Disable makepkg's GCC -flto=auto injection: cc-compiled C archives (aws-lc-sys,
+# libsqlite3-sys) with GCC GIMPLE IR cannot be linked by Rust's lld linker.
+# Cargo's own [profile.release] lto = "thin" handles LLVM LTO for Rust code.
+options=('!lto')
+source=()
+sha256sums=()
+
+build() {
+  cd "${startdir}/../.."
+  npm ci
+  npm run build
+  cd src-tauri
+  cargo build --release --locked --features tauri/custom-protocol
+}
+
+package() {
+  cd "${startdir}/../.."
+  install -Dm755 "src-tauri/target/release/campfire-desktop" "${pkgdir}/usr/bin/campfire-desktop"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "THIRD_PARTY_NOTICES.md" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
+  install -Dm644 "src-tauri/icons/icon.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/campfire-desktop.png"
+  install -Dm644 "${startdir}/campfire-desktop.desktop" "${pkgdir}/usr/share/applications/campfire-desktop.desktop"
+}
