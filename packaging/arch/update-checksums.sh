@@ -80,15 +80,15 @@ PY
 fi
 
 PKGVER="${TAG#v}"
-if [[ ! "${PKGVER}" =~ ^[0-9A-Za-z._-]+$ ]]; then
-  echo "error: invalid version/tag '${TAG}'" >&2
+if [[ "${PKGVER}" == *".."* || ! "${PKGVER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]]; then
+  echo "error: invalid semver version/tag '${TAG}'" >&2
   exit 1
 fi
 
 TARBALL_URL="${REPO_URL}/archive/refs/tags/${TAG}.tar.gz"
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "${TMPDIR}"' EXIT
-TARBALL_FILE="${TMPDIR}/campfire-desktop-${PKGVER}.tar.gz"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "${WORK_DIR}"' EXIT
+TARBALL_FILE="${WORK_DIR}/campfire-desktop-${PKGVER}.tar.gz"
 
 echo "Fetching ${TARBALL_URL} ..."
 curl -fsSL -o "${TARBALL_FILE}" "${TARBALL_URL}"

@@ -1588,17 +1588,20 @@ export function App() {
     media.setDeafened(!media.getState().deafened);
   }, []);
 
-  const handleToggleMediaScreenShare = useCallback(() => {
-    const media = mediaRef.current;
-    if (!media) return;
-    if (media.getState().screenSharing) {
-      void media.stopScreenShare().catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-    } else {
-      void media
-        .startScreenShare({ preset: "720p30", includeAudio: true })
-        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-    }
-  }, [showToast]);
+  const handleToggleMediaScreenShare = useCallback(
+    (appAudioTargetId?: string) => {
+      const media = mediaRef.current;
+      if (!media) return;
+      if (media.getState().screenSharing) {
+        void media.stopScreenShare().catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      } else {
+        void media
+          .startScreenShare({ preset: "720p30", includeAudio: true, appAudioTargetId })
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      }
+    },
+    [showToast],
+  );
 
   const handleDisconnectMedia = useCallback(() => {
     void mediaRef.current?.disconnect().catch(() => {});

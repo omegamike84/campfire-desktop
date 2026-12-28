@@ -586,7 +586,7 @@ export function encodeQrMatrix(text: string): QrMatrix {
 }
 
 export function qrToSvgPath(text: string, quietZone = 4): QrSvgPath {
-  const qz = Math.max(0, Math.floor(quietZone));
+  const qz = Number.isFinite(quietZone) ? Math.max(0, Math.floor(quietZone)) : 4;
   const { size, version, modules } = encodeQrMatrix(text);
   const parts: string[] = [];
 

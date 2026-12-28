@@ -272,12 +272,13 @@ export class AppAudioLoopbackTrack {
 
   private handlePcmPayload(payload: AppAudioPcmPayload | undefined): void {
     if (this.stopped || !this.ctx || !this.destination || !payload) return;
-    if (this.targetId && payload.target_id && payload.target_id !== this.targetId) return;
+    if (this.targetId && payload.target_id !== this.targetId) return;
 
     const sampleRate = Number(payload.sample_rate);
     const rawChannels = Number(payload.channels);
-    if (!Number.isFinite(sampleRate) || sampleRate <= 0) return;
+    if (!Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) return;
     if (!Number.isFinite(rawChannels) || rawChannels < 1) return;
+    if (typeof payload.pcm_s16le_b64 !== "string" || payload.pcm_s16le_b64.length > 65536) return;
     const channels = Math.min(8, Math.floor(rawChannels));
 
     let interleaved: Float32Array;
@@ -303,7 +304,12 @@ export class AppAudioLoopbackTrack {
       return;
     }
 
-    const buffer = ctx.createBuffer(channels, frameCount, sampleRate);
+    let buffer: LoopbackAudioBuffer;
+    try {
+      buffer = ctx.createBuffer(channels, frameCount, sampleRate);
+    } catch {
+      return;
+    }
     for (let ch = 0; ch < channels; ch++) {
       if (typeof buffer.copyToChannel === "function") {
         const channelData = new Float32Array(frameCount);
