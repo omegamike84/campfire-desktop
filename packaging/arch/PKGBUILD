@@ -12,8 +12,14 @@ makedepends=('cargo' 'nodejs' 'npm' 'cmake' 'pkgconf')
 # libsqlite3-sys) with GCC GIMPLE IR cannot be linked by Rust's lld linker.
 # Cargo's own [profile.release] lto = "thin" handles LLVM LTO for Rust code.
 options=('!lto')
-source=()
-sha256sums=()
+# Local checkout builds verify campfire-desktop.desktop strictly via SHA-256.
+# For AUR / tagged release publishing, run:
+#   ./update-checksums.sh --release "v${pkgver}"
+# which switches source= to include the tagged GitHub tarball URL:
+#   "${pkgname}-${pkgver}.tar.gz::https://github.com/omegamike84/campfire-desktop/archive/refs/tags/v${pkgver}.tar.gz"
+# and pins both SHA-256 checksums in sha256sums=().
+source=("campfire-desktop.desktop")
+sha256sums=('60275c60f1af1cf6a4bdd5a076c65e2d66a680f78e442b158c0908690824cc5b')
 
 build() {
   cd "${startdir}/../.."

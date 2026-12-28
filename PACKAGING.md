@@ -30,6 +30,19 @@ cd src-tauri && cargo build --release --locked --features tauri/custom-protocol
 cd packaging/arch && makepkg -si
 ```
 
+### Checksum Pinning (`update-checksums.sh`)
+`packaging/arch/PKGBUILD` pins the SHA-256 checksum of `campfire-desktop.desktop` in `sha256sums=()` so local `makepkg` builds strictly verify the packaged desktop entry.
+
+```bash
+# Refresh the local campfire-desktop.desktop SHA-256 in PKGBUILD
+cd packaging/arch && ./update-checksums.sh
+
+# When publishing a tagged release (e.g., to AUR), fetch the GitHub release
+# tarball, switch source=() to include it, and pin both SHA-256 checksums:
+cd packaging/arch && ./update-checksums.sh --tag v0.1.0
+```
+*(`--release` is accepted as an alias for `--tag`.)*
+
 The Arch package installs:
 - `/usr/bin/campfire-desktop`
 - `/usr/share/applications/campfire-desktop.desktop`

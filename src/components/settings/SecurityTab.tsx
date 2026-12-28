@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   ARGON2_MEMORY_KIB,
   ARGON2_PARALLELISM,
@@ -22,6 +22,7 @@ import {
 import type { AccountRuntimeState } from "../../services/accountManager";
 import type { KeystoreStatus } from "../../types";
 import { formatSafetyCode } from "../FingerprintModal";
+import { qrToSvgPath } from "../../utils/qrSvg";
 import {
   REACHABILITY_OPTIONS,
   copyTextToClipboard,
@@ -91,6 +92,18 @@ export function SecurityTab({
   const [disableCode, setDisableCode] = useState("");
   const [disableArmed, setDisableArmed] = useState(false);
   const [mfaBusy, setMfaBusy] = useState(false);
+
+  const enrollQr = useMemo(() => {
+    if (!enrollData?.otpauth_uri) return null;
+    try {
+      return { ok: true as const, svg: qrToSvgPath(enrollData.otpauth_uri, 4) };
+    } catch (err) {
+      return {
+        ok: false as const,
+        error: err instanceof Error ? err.message : "Could not generate QR code for this setup URI.",
+      };
+    }
+  }, [enrollData?.otpauth_uri]);
 
   // Devices state
   const [devices, setDevices] = useState<DeviceRow[]>([]);
@@ -729,8 +742,24 @@ export function SecurityTab({
             {enrollData && (
               <form className="stack" style={{ gap: "8px" }} onSubmit={(e) => void handleConfirmMfa(e)}>
                 <div className="muted" style={{ fontSize: "0.78em" }}>
-                  Add this key or link to your authenticator app, then enter the 6-digit code it displays.
+                  Scan this QR code or add the key/link to your authenticator app, then enter the 6-digit code it displays.
                 </div>
+                {enrollQr?.ok ? (
+                  <div className="qr-code-frame">
+                    <svg
+                      className="qr-code-svg"
+                      role="img"
+                      aria-label="Authenticator QR code"
+                      viewBox={`0 0 ${enrollQr.svg.viewBoxSize} ${enrollQr.svg.viewBoxSize}`}
+                    >
+                      <path d={enrollQr.svg.pathData} />
+                    </svg>
+                  </div>
+                ) : enrollQr ? (
+                  <div className="muted" style={{ fontSize: "0.78em" }}>
+                    QR code unavailable ({enrollQr.error}). Use the manual setup secret below instead.
+                  </div>
+                ) : null}
                 <div className="field">
                   <span className="field-label">Manual Setup Secret</span>
                   <div className="row-start" style={{ gap: "6px" }}>

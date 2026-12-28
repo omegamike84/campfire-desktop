@@ -2402,6 +2402,25 @@ select option {
   color: var(--cf-text-primary);
 }
 
+.qr-code-frame {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: flex-start;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  background: white;
+  border: 1px solid var(--cf-border);
+}
+
+.qr-code-svg {
+  display: block;
+  width: 176px;
+  height: 176px;
+  fill: black;
+  shape-rendering: crispEdges;
+}
+
 .device-row {
   padding: 8px 10px;
   border-radius: var(--radius-sm);
