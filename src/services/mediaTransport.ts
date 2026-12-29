@@ -70,6 +70,8 @@ export interface MediaConnectParams {
   startMicEnabled?: boolean;
   inputMode?: InputMode;
   isFederated?: boolean;
+  relayOnly?: boolean;
+  relayIceServers?: RTCIceServer[];
   preferredDevices?: PreferredMediaDevices;
   roomApi?: MediaRoomApi;
 }
@@ -144,7 +146,7 @@ export interface LiveKitLikeRoom {
   localParticipant: LiveKitLikeLocalParticipant;
   remoteParticipants: Map<string, LiveKitLikeParticipant>;
   on(event: string, listener: (...args: any[]) => void): unknown;
-  connect(url: string, token: string): Promise<void>;
+  connect(url: string, token: string, opts?: Record<string, unknown>): Promise<void>;
   disconnect(): Promise<void>;
   setE2EEEnabled(enabled: boolean): Promise<void>;
   switchActiveDevice(kind: "audioinput" | "audiooutput" | "videoinput", deviceId: string): Promise<unknown>;
@@ -236,6 +238,26 @@ export function clampVolume(value: number): number {
 
 export function validateSframeMek(mek: unknown): mek is Uint8Array {
   return mek instanceof Uint8Array && mek.byteLength === 32;
+}
+
+export function filterTurnOnlyIceServers(
+  servers: ReadonlyArray<{ urls?: string | string[]; username?: string | null; credential?: string | null }> | null | undefined,
+): RTCIceServer[] {
+  if (!Array.isArray(servers)) return [];
+  const out: RTCIceServer[] = [];
+  for (const entry of servers) {
+    if (!entry || !entry.urls) continue;
+    const rawUrls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+    const turnUrls = rawUrls
+      .map((u: unknown) => String(u ?? "").trim())
+      .filter((u: string) => /^turns?:/i.test(u));
+    if (turnUrls.length === 0) continue;
+    const item: RTCIceServer = { urls: turnUrls };
+    if (entry.username) item.username = String(entry.username);
+    if (entry.credential) item.credential = String(entry.credential);
+    out.push(item);
+  }
+  return out;
 }
 
 export function shouldUseWssProxy(caPem?: string | null, livekitUrl?: string): boolean {
@@ -767,9 +789,10 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       mekCopy.set(validMek);
 
       let connectUrl = params.livekitUrl;
-      const effectiveCaPem = params.isFederated
-        ? (params.federatedCaPem ?? null)
-        : params.caPem;
+      const effectiveCaPem =
+        params.isFederated && !params.relayOnly
+          ? (params.federatedCaPem ?? null)
+          : params.caPem;
       if (shouldUseWssProxy(effectiveCaPem, params.livekitUrl)) {
         const proxied = await this.proxyOps.startWss(params.livekitUrl, params.serverUrl);
         localProxyId = proxied.proxy_id;
@@ -811,6 +834,20 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       }
 
       const audioProcessing = loadAudioProcessingPrefs();
+      let relayRtcConfig: RTCConfiguration | undefined;
+      if (params.relayOnly) {
+        const turnOnly = filterTurnOnlyIceServers(params.relayIceServers);
+        if (turnOnly.length === 0) {
+          await cleanupLocal();
+          failClosed(
+            "Relayed federated call requires a TURN/TURNS relay server to protect your IP. Refusing direct connection.",
+          );
+        }
+        relayRtcConfig = {
+          iceTransportPolicy: "relay",
+          iceServers: turnOnly,
+        };
+      }
       const roomOpts: Record<string, unknown> = {
         adaptiveStream: true,
         dynacast: true,
@@ -822,6 +859,9 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           autoGainControl: audioProcessing.autoGainControl,
         },
       };
+      if (relayRtcConfig) {
+        roomOpts.rtcConfig = relayRtcConfig;
+      }
       const room = new lk.Room(roomOpts);
       localRoom = room;
       this.room = room;
@@ -886,7 +926,11 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         void this.teardownRemoteAndLocal(false);
       });
 
-      await room.connect(connectUrl, params.token);
+      if (relayRtcConfig) {
+        await room.connect(connectUrl, params.token, { rtcConfig: relayRtcConfig });
+      } else {
+        await room.connect(connectUrl, params.token);
+      }
       if (this.connectGen !== myGen) {
         await cleanupLocal();
         return;
@@ -1032,6 +1076,14 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       startWithVideo: isVideo,
       inputMode: options.inputMode ?? "voice_activity",
       isFederated: Boolean(joined.is_federated),
+      relayOnly: Boolean(joined.relay_only),
+      relayIceServers: Array.isArray(joined.relay_ice_servers)
+        ? joined.relay_ice_servers.map((entry) => ({
+            urls: entry.urls,
+            ...(entry.username ? { username: entry.username } : {}),
+            ...(entry.credential ? { credential: entry.credential } : {}),
+          }))
+        : undefined,
       preferredDevices: options.preferredDevices,
       roomApi: {
         endDmCall: (id, cid) => acc.client.endDmCall(id, cid),
