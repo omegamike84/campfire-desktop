@@ -29,6 +29,7 @@ import {
   makeAccountKey,
   storeDeleteAccount,
   storeListAccounts,
+  storePruneChannels,
   storeUpsertAccount,
   storeUpsertMessages,
   TauriPinStorage,
@@ -268,6 +269,9 @@ export class AccountManager {
     if (payload.cek_keyring && Object.keys(payload.cek_keyring).length > 0) {
       client.importKeyring(payload.cek_keyring);
     }
+    if (payload.treekem_states && Object.keys(payload.treekem_states).length > 0) {
+      client.importTreekemStates(payload.treekem_states);
+    }
     const dmRatchets = this.restoreDmRatchets(client, payload.dm_ratchet_states);
     return { client, dmRatchets };
   }
@@ -369,6 +373,7 @@ export class AccountManager {
     acc.payload.refresh_token = acc.client.getRefreshToken();
     acc.payload.cek_keyring = acc.client.exportKeyring();
     acc.payload.dm_ratchet_states = this.exportDmRatchetStates(acc);
+    acc.payload.treekem_states = acc.client.exportTreekemStates();
     await storeUpsertAccount(
       accountKey,
       acc.payload.server_url,
@@ -464,6 +469,7 @@ export class AccountManager {
       this.openWebSocket(accountKey);
       this.scheduleProactiveRefresh(accountKey);
       void this.backgroundUnwrapAndHydrate(accountKey);
+      void this.replenishPrekeysIfLow(accountKey);
     } catch (err) {
       const msg = String(err);
       if (msg.includes("401") || msg.toLowerCase().includes("unauthorized")) {
@@ -687,16 +693,101 @@ export class AccountManager {
     }
   }
 
+  async replenishPrekeysIfLow(accountKey: string): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc || !acc.enabled || this.disposed) return;
+    try {
+      const countResp = await acc.client.getPrekeyCount();
+      const opkCount = Number(
+        countResp.one_time_prekey_count ?? countResp.opk_count ?? countResp.count ?? 0,
+      );
+      const hasSpk = Boolean(countResp.has_signed_prekey ?? countResp.signed_prekey_id);
+      if (hasSpk && opkCount >= 20) return;
+      const existing = acc.payload.prekey_state as
+        | { signed_prekey_id?: number; next_opk_id?: number }
+        | undefined;
+      const signedPrekeyId = hasSpk && existing?.signed_prekey_id
+        ? existing.signed_prekey_id
+        : (Number(existing?.signed_prekey_id ?? 0) + 1) || 1;
+      const startOpkId = Number(existing?.next_opk_id ?? 1);
+      const { uploadPayload, localState } = await acc.client.generatePrekeyBundlePayload(
+        this.mlkem,
+        { signedPrekeyId, opkCount: 32, startOpkId },
+      );
+      await acc.client.uploadPrekeys(uploadPayload);
+      acc.payload.prekey_state = {
+        ...localState,
+        next_opk_id: startOpkId + 32,
+      };
+      await this.persistAccount(accountKey);
+    } catch {
+      // Fail-soft when server does not support prekeys or is temporarily unavailable.
+    }
+  }
+
+  async ensureDmRatchetSession(
+    accountKey: string,
+    channelId: string,
+    peerUserId?: string,
+  ): Promise<boolean> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc || !acc.enabled) return false;
+    const normCid = channelId.trim().toLowerCase();
+    if (acc.dmRatchets.has(normCid)) return true;
+    const dm = acc.dms.find((d) => d.channel_id.toLowerCase() === normCid);
+    if (!dm || dm.is_group) return false;
+    const targetPeer =
+      peerUserId ||
+      (dm as { peer_user_id?: string }).peer_user_id ||
+      dm.participants?.find((p) => p.id !== acc.payload.user_id)?.id;
+    if (!targetPeer) return false;
+    try {
+      const bundle = await acc.client.claimUserPrekeys(targetPeer);
+      if (!bundle || !bundle.spk_x25519_pub_b64 || !bundle.spk_mlkem_pub_b64) return false;
+      const { ratchet } = await acc.client.initiateDmRatchetFromPrekeyBundle(
+        normCid,
+        targetPeer,
+        bundle,
+        this.mlkem,
+      );
+      acc.dmRatchets.set(normCid, ratchet);
+      await this.persistAccount(accountKey);
+      return true;
+    } catch {
+      // Fail-soft: fall back to standard E2EE channel CEK if peer has no prekey bundle.
+      return false;
+    }
+  }
+
+  async cacheDeviceLabel(accountKey: string, deviceId: string, label: string): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    const cleaned = sanitizeSingleLineText(label);
+    if (!acc || !deviceId || !cleaned) return;
+    acc.payload.device_labels_cache = {
+      ...(acc.payload.device_labels_cache ?? {}),
+      [deviceId.toLowerCase()]: cleaned,
+    };
+    await this.persistAccount(accountKey);
+  }
+
   async refreshDirectoryState(
     accountKey: string,
     options: { deferCekUnwrap?: boolean } = {},
   ): Promise<void> {
     const acc = this.accounts.get(accountKey);
     if (!acc) return;
+    let dmsOk = false;
+    let channelsOk = false;
     const [friends, dms, channels, readStates, me] = await Promise.all([
       acc.client.listFriends().catch(() => acc.friends),
-      acc.client.listDms().catch(() => acc.dms),
-      acc.client.listChannels().catch(() => acc.channels),
+      acc.client.listDms().then((res) => {
+        dmsOk = true;
+        return res;
+      }).catch(() => acc.dms),
+      acc.client.listChannels().then((res) => {
+        channelsOk = true;
+        return res;
+      }).catch(() => acc.channels),
       acc.client.listReadStates().catch(() => [...acc.readStates.values()]),
       acc.client.getMe().catch(() => null),
     ]);
@@ -708,6 +799,16 @@ export class AccountManager {
       acc.role = me.role.trim().toLowerCase();
     } else if (!acc.role) {
       acc.role = "member";
+    }
+
+    if (dmsOk && channelsOk) {
+      const activeIds = [
+        ...channels.map((c) => c.id),
+        ...dms.map((d) => d.channel_id),
+      ].filter(Boolean);
+      if (activeIds.length > 0) {
+        void storePruneChannels(accountKey, activeIds).catch(() => {});
+      }
     }
 
     await this.decryptGroupDmNames(acc);
@@ -1369,6 +1470,8 @@ export class AccountManager {
         acc.payload.refresh_token = undefined;
         acc.payload.cek_keyring = {};
         acc.payload.dm_ratchet_states = {};
+        acc.payload.treekem_states = {};
+        acc.payload.prekey_state = undefined;
       }
     }
     this.accounts.clear();

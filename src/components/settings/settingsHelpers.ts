@@ -311,14 +311,29 @@ export function formatShortTimestamp(iso: string | null | undefined): string {
   return d.toLocaleString();
 }
 
-export function readAudioProcessingPrefs(): {
+export const AUDIO_PROCESSING_LEGACY_KEY = "campfire_desktop_audio_processing_v1";
+
+export function readAudioProcessingPrefs(
+  encryptedPrefs?: Partial<{
+    echoCancellation: boolean;
+    noiseSuppression: boolean;
+    autoGainControl: boolean;
+  }> | null,
+): {
   echoCancellation: boolean;
   noiseSuppression: boolean;
   autoGainControl: boolean;
 } {
   const fallback = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  if (encryptedPrefs && typeof encryptedPrefs === "object") {
+    return {
+      echoCancellation: encryptedPrefs.echoCancellation ?? true,
+      noiseSuppression: encryptedPrefs.noiseSuppression ?? true,
+      autoGainControl: encryptedPrefs.autoGainControl ?? true,
+    };
+  }
   try {
-    const raw = globalThis.localStorage?.getItem("campfire_desktop_audio_processing_v1");
+    const raw = globalThis.localStorage?.getItem(AUDIO_PROCESSING_LEGACY_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<typeof fallback>;
     return {
@@ -331,16 +346,21 @@ export function readAudioProcessingPrefs(): {
   }
 }
 
+export function clearLegacyAudioProcessingLocalStorage(): void {
+  try {
+    globalThis.localStorage?.removeItem(AUDIO_PROCESSING_LEGACY_KEY);
+  } catch {
+    // Ignore storage failures
+  }
+}
+
 export function saveAudioProcessingPrefs(next: {
   echoCancellation: boolean;
   noiseSuppression: boolean;
   autoGainControl: boolean;
 }): void {
-  try {
-    globalThis.localStorage?.setItem("campfire_desktop_audio_processing_v1", JSON.stringify(next));
-  } catch {
-    // Ignore storage failures
-  }
+  // No longer persisted in plaintext localStorage; caller persists via encrypted DesktopPreferences.
+  void next;
 }
 
 /**

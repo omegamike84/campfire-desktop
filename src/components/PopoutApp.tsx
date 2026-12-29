@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { applyThemeToDocument, loadThemeState, watchSystemTheme } from "../themes";
+import { applyThemeToDocument, loadThemeState, THEME_SYNC_CHANNEL, watchSystemTheme, type CustomThemeEntry } from "../themes";
 import type { CachedMessage } from "../types";
 import { parseChatMessage, sanitizeSingleLineText, sanitizeUntrustedText } from "../utils/chatFormat";
 import { getMessageTrustBadges } from "../utils/trustBadges";
@@ -56,14 +56,38 @@ export function PopoutApp() {
   const lastBitmapRef = useRef<ImageBitmap | null>(null);
 
   useEffect(() => {
-    const theme = loadThemeState();
-    applyThemeToDocument(theme.preset, { customThemes: theme.customThemes, uiScale: theme.uiScale });
-    const stop = watchSystemTheme((prefersLight) => {
-      if (theme.preset === "system") {
-        applyThemeToDocument("system", { customThemes: theme.customThemes, uiScale: theme.uiScale, prefersLight });
+    let activePreset = loadThemeState().preset;
+    let activeScale = loadThemeState().uiScale;
+    let activeCustom: Record<string, CustomThemeEntry> = loadThemeState().customThemes;
+    applyThemeToDocument(activePreset, { customThemes: activeCustom, uiScale: activeScale });
+    const stopSys = watchSystemTheme((prefersLight) => {
+      if (activePreset === "system") {
+        applyThemeToDocument("system", { customThemes: activeCustom, uiScale: activeScale, prefersLight });
       }
     });
-    return stop;
+    let themeBc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== "undefined") {
+      themeBc = new BroadcastChannel(THEME_SYNC_CHANNEL);
+      themeBc.onmessage = (ev: MessageEvent<{
+        type?: string;
+        preset?: string;
+        uiScale?: number;
+        customThemes?: Record<string, CustomThemeEntry>;
+      }>) => {
+        const msg = ev.data;
+        if (!msg || msg.type !== "theme_update" || typeof msg.preset !== "string") return;
+        activePreset = msg.preset;
+        activeScale = typeof msg.uiScale === "number" ? msg.uiScale : activeScale;
+        activeCustom = msg.customThemes && typeof msg.customThemes === "object" ? msg.customThemes : activeCustom;
+        applyThemeToDocument(activePreset, { customThemes: activeCustom, uiScale: activeScale });
+      };
+      // Request decrypted theme state immediately from main window (avoids plaintext localStorage).
+      themeBc.postMessage({ type: "theme_request" });
+    }
+    return () => {
+      stopSys();
+      themeBc?.close();
+    };
   }, []);
 
   useEffect(() => {

@@ -24,7 +24,15 @@ import {
 import { EmojiCache } from "./services/emojiCache";
 import { AttachmentCache, isAllowedImageMagic, isSafeImageHeader } from "./services/fileTransfer";
 import { HotkeyService, type HotkeyStatus } from "./services/hotkeyService";
-import { LiveKitJsMediaTransport, type MediaDeviceListDto } from "./services/mediaTransport";
+import {
+  LiveKitJsMediaTransport,
+  setActiveAudioProcessingPrefs,
+  type MediaDeviceListDto,
+} from "./services/mediaTransport";
+import {
+  clearLegacyAudioProcessingLocalStorage,
+  readAudioProcessingPrefs,
+} from "./components/settings/settingsHelpers";
 import { maybeNotify } from "./services/notifications";
 import { P2pTransferManager } from "./services/p2pTransfer";
 import { playCue } from "./services/sounds";
@@ -44,9 +52,12 @@ import {
   storeUpsertMessages,
 } from "./sdk/storeClient";
 import {
+  THEME_SYNC_CHANNEL,
   applyThemeToDocument,
+  clearLegacyThemeLocalStorage,
   loadThemeState,
   saveThemeState,
+  validateCustomTheme,
   watchSystemTheme,
   type CustomThemeEntry,
 } from "./themes";
@@ -416,7 +427,7 @@ export function App() {
     applyThemeToDocument(saved.preset, { customThemes: saved.customThemes, uiScale: saved.uiScale });
   }, []);
 
-  // Apply theme & live system auto-follow on changes.
+  // Apply theme, broadcast to pop-outs, respond to theme_request, & live system auto-follow.
   useEffect(() => {
     applyThemeToDocument(prefs.theme_preset, {
       customThemes,
@@ -427,15 +438,36 @@ export function App() {
       uiScale: prefs.ui_scale,
       customThemes,
     });
-    if (prefs.theme_preset !== "system") return;
-    return watchSystemTheme((prefersLight) => {
-      applyThemeToDocument("system", {
-        customThemes,
-        uiScale: prefs.ui_scale,
-        prefersLight,
-      });
-    });
-  }, [prefs.theme_preset, prefs.ui_scale, customThemes]);
+    setActiveAudioProcessingPrefs(prefs.audio_processing);
+    let themeBc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== "undefined") {
+      themeBc = new BroadcastChannel(THEME_SYNC_CHANNEL);
+      themeBc.onmessage = (ev: MessageEvent<{ type?: string }>) => {
+        if (ev.data?.type === "theme_request") {
+          themeBc?.postMessage({
+            type: "theme_update",
+            preset: prefs.theme_preset,
+            uiScale: prefs.ui_scale,
+            customThemes,
+          });
+        }
+      };
+    }
+    const stopSys =
+      prefs.theme_preset === "system"
+        ? watchSystemTheme((prefersLight) => {
+            applyThemeToDocument("system", {
+              customThemes,
+              uiScale: prefs.ui_scale,
+              prefersLight,
+            });
+          })
+        : undefined;
+    return () => {
+      stopSys?.();
+      themeBc?.close();
+    };
+  }, [prefs.theme_preset, prefs.ui_scale, prefs.audio_processing, customThemes]);
 
   // Check keystore status on boot (fail-closed on error).
   useEffect(() => {
@@ -960,8 +992,57 @@ export function App() {
     });
 
     void (async () => {
-      const loadedPrefs = await storeLoadPreferences().catch(() => ({ ...DEFAULT_PREFERENCES }));
+      const rawPrefs = await storeLoadPreferences().catch(() => ({ ...DEFAULT_PREFERENCES }));
       if (cancelled) return;
+      // One-time migration of legacy plaintext localStorage themes/audio prefs into encrypted SQLite.
+      const legacyTheme = loadThemeState();
+      const legacyCustomKeys = Object.keys(legacyTheme.customThemes);
+      const nextCustomThemes: Record<string, CustomThemeEntry> = {};
+      if (rawPrefs.custom_themes && typeof rawPrefs.custom_themes === "object") {
+        for (const [id, entry] of Object.entries(rawPrefs.custom_themes)) {
+          const check = validateCustomTheme(entry);
+          if (check.ok) {
+            nextCustomThemes[id] = { id, slug: check.slug, name: check.name, tokens: check.tokens };
+          }
+        }
+      }
+      let migrated = false;
+      for (const [id, entry] of Object.entries(legacyTheme.customThemes)) {
+        if (!nextCustomThemes[id]) {
+          nextCustomThemes[id] = entry;
+          migrated = true;
+        }
+      }
+      const serializableCustom: Record<string, { name: string; tokens: Record<string, string> }> = {};
+      for (const [id, entry] of Object.entries(nextCustomThemes)) {
+        serializableCustom[id] = { name: entry.name, tokens: entry.tokens };
+      }
+      const nextAudio = rawPrefs.audio_processing ?? readAudioProcessingPrefs();
+      const hadLegacyStorage =
+        legacyCustomKeys.length > 0 ||
+        Boolean(globalThis.localStorage?.getItem("campfire_desktop_theme_preset")) ||
+        Boolean(globalThis.localStorage?.getItem("campfire_desktop_ui_scale")) ||
+        Boolean(globalThis.localStorage?.getItem("campfire_desktop_audio_processing_v1"));
+      const loadedPrefs: DesktopPreferences = {
+        ...rawPrefs,
+        theme_preset:
+          hadLegacyStorage && rawPrefs.theme_preset === DEFAULT_PREFERENCES.theme_preset
+            ? legacyTheme.preset
+            : rawPrefs.theme_preset,
+        ui_scale:
+          hadLegacyStorage && rawPrefs.ui_scale === DEFAULT_PREFERENCES.ui_scale
+            ? legacyTheme.uiScale
+            : rawPrefs.ui_scale,
+        custom_themes: serializableCustom,
+        audio_processing: nextAudio,
+      };
+      if (migrated || hadLegacyStorage) {
+        await storeSavePreferences(loadedPrefs).catch(() => {});
+        clearLegacyThemeLocalStorage();
+        clearLegacyAudioProcessingLocalStorage();
+      }
+      setCustomThemes(nextCustomThemes);
+      setActiveAudioProcessingPrefs(loadedPrefs.audio_processing);
       setPrefs(loadedPrefs);
       prefsRef.current = loadedPrefs;
       setInspectorOpen(loadedPrefs.show_inspector);
@@ -2382,16 +2463,29 @@ export function App() {
           currentSteamActivity={steamRef.current?.getLastActivity() ?? null}
           onRefreshDevices={refreshMediaDevices}
           onUpdatePrefs={updatePrefs}
-          onSaveCustomTheme={(entry) =>
-            setCustomThemes((prev) => ({ ...prev, [entry.id]: entry }))
-          }
-          onDeleteCustomTheme={(id) =>
+          onSaveCustomTheme={(entry) => {
+            setCustomThemes((prev) => {
+              const next = { ...prev, [entry.id]: entry };
+              const serializable: Record<string, { name: string; tokens: Record<string, string> }> = {};
+              for (const [id, item] of Object.entries(next)) {
+                serializable[id] = { name: item.name, tokens: item.tokens };
+              }
+              updatePrefs({ custom_themes: serializable });
+              return next;
+            });
+          }}
+          onDeleteCustomTheme={(id) => {
             setCustomThemes((prev) => {
               const next = { ...prev };
               delete next[id];
+              const serializable: Record<string, { name: string; tokens: Record<string, string> }> = {};
+              for (const [k, item] of Object.entries(next)) {
+                serializable[k] = { name: item.name, tokens: item.tokens };
+              }
+              updatePrefs({ custom_themes: serializable });
               return next;
-            })
-          }
+            });
+          }}
           onAccountRefresh={async (accountKey) => {
             const targetKey = accountKey ?? activeAccount?.accountKey;
             if (!targetKey || !managerRef.current) return;

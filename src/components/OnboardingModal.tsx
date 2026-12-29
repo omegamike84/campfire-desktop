@@ -222,19 +222,24 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
           return;
         }
         let saltB64 = recoverSaltInput.trim();
-        let loginChallengeKdf: Record<string, unknown> = {};
+        let recKdf: Record<string, unknown> = {};
         if (!saltB64) {
-          const lc = (await client.loginChallenge(normUser)) as {
-            recovery_salt?: string;
-            kdf_params_json?: Record<string, unknown>;
-          };
-          if (lc.recovery_salt) {
-            saltB64 = lc.recovery_salt.trim();
+          try {
+            const rp = await client.recoveryParams(normUser);
+            if (rp.recovery_salt) saltB64 = rp.recovery_salt.trim();
+            recKdf = rp.kdf_params_json ?? {};
+          } catch {
+            // Legacy server fallback: try login-challenge if recovery/params returns 404.
+            const lc = (await client.loginChallenge(normUser)) as {
+              recovery_salt?: string;
+              kdf_params_json?: Record<string, unknown>;
+            };
+            if (lc.recovery_salt) saltB64 = lc.recovery_salt.trim();
+            recKdf = lc.kdf_params_json ?? {};
           }
-          loginChallengeKdf = lc.kdf_params_json ?? {};
         }
         if (!saltB64) {
-          setError("Recovery salt is unavailable from the server; enter the Recovery Salt from your backup kit.");
+          setError("This legacy server does not provide recovery parameters. Expand Advanced below to enter the Recovery Salt from your backup kit.");
           return;
         }
         const saltBytes = b64Decode(saltB64);
@@ -242,9 +247,9 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
           utf8Encode(wordCheck.normalized),
           saltBytes,
           {
-            memoryKib: Number(loginChallengeKdf.memory_kib ?? ARGON2_MEMORY_KIB),
-            timeCost: Number(loginChallengeKdf.time_cost ?? ARGON2_TIME_COST),
-            parallelism: Number(loginChallengeKdf.parallelism ?? ARGON2_PARALLELISM),
+            memoryKib: Number(recKdf.memory_kib ?? ARGON2_MEMORY_KIB),
+            timeCost: Number(recKdf.time_cost ?? ARGON2_TIME_COST),
+            parallelism: Number(recKdf.parallelism ?? ARGON2_PARALLELISM),
           },
         );
         const ch = await client.recoveryChallenge({
@@ -461,6 +466,9 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
         ca_pem: caPem.trim() || null,
         max_upload_bytes: Number((serverInfo as any).max_upload_bytes ?? 25 * 1024 * 1024),
         cek_keyring: client.exportKeyring(),
+        device_labels_cache: {
+          [client.deviceId.toLowerCase()]: deviceLabel.trim() || "Campfire Desktop",
+        },
         server_sig_fingerprint: serverInfo.server_sig_fingerprint_sha384,
       };
       await manager.addAndConnectAccount(payload, client, {
@@ -532,6 +540,9 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
         ca_pem: caPem.trim() || null,
         max_upload_bytes: Number((serverInfo as any).max_upload_bytes ?? 25 * 1024 * 1024),
         cek_keyring: client.exportKeyring(),
+        device_labels_cache: {
+          [client.deviceId.toLowerCase()]: deviceLabel.trim() || "Campfire Desktop",
+        },
         server_sig_fingerprint: serverInfo.server_sig_fingerprint_sha384,
       };
       await manager.addAndConnectAccount(payload, client);
@@ -825,15 +836,17 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
                         required
                       />
                     </label>
-                    <label class="field">
-                      <span>Recovery Salt (optional — auto-fetched if blank)</span>
+                    <details class="field">
+                      <summary class="muted" style={{ cursor: "pointer", fontSize: "0.82em" }}>
+                        Advanced: manual recovery salt (legacy servers)
+                      </summary>
                       <input
                         type="text"
                         value={recoverSaltInput}
                         onInput={(e) => setRecoverSaltInput((e.target as HTMLInputElement).value)}
-                        placeholder="Leave blank to fetch from server"
+                        placeholder="Only needed for older servers without /recovery/params"
                       />
-                    </label>
+                    </details>
                   </>
                 ) : (
                   <label class="field">

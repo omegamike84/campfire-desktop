@@ -204,7 +204,24 @@ export interface AudioProcessingPrefs {
   autoGainControl: boolean;
 }
 
+let activeAudioProcessingPrefs: AudioProcessingPrefs | null = null;
+
+export function setActiveAudioProcessingPrefs(prefs?: Partial<AudioProcessingPrefs> | null): void {
+  if (!prefs || typeof prefs !== "object") {
+    activeAudioProcessingPrefs = null;
+    return;
+  }
+  activeAudioProcessingPrefs = {
+    echoCancellation: prefs.echoCancellation ?? true,
+    noiseSuppression: prefs.noiseSuppression ?? true,
+    autoGainControl: prefs.autoGainControl ?? true,
+  };
+}
+
 export function loadAudioProcessingPrefs(): AudioProcessingPrefs {
+  if (activeAudioProcessingPrefs) {
+    return { ...activeAudioProcessingPrefs };
+  }
   const fallback: AudioProcessingPrefs = {
     echoCancellation: true,
     noiseSuppression: true,

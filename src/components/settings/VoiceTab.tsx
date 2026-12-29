@@ -6,7 +6,7 @@ import {
   type NativeMediaCapabilitiesDto,
 } from "../../services/nativeMediaBridge";
 import type { DesktopPreferences, InputMode } from "../../types";
-import { readAudioProcessingPrefs, saveAudioProcessingPrefs } from "./settingsHelpers";
+import { readAudioProcessingPrefs } from "./settingsHelpers";
 
 interface VoiceTabProps {
   prefs: DesktopPreferences;
@@ -46,7 +46,7 @@ export function VoiceTab({
 
   const [pttDraft, setPttDraft] = useState(prefs.ptt_binding);
   const [muteDraft, setMuteDraft] = useState(prefs.mute_binding);
-  const [processing, setProcessing] = useState(() => readAudioProcessingPrefs());
+  const processing = readAudioProcessingPrefs(prefs.audio_processing);
   const [nativeCaps, setNativeCaps] = useState<NativeMediaCapabilitiesDto | null>(null);
 
   const pttTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -114,8 +114,7 @@ export function VoiceTab({
 
   const updateProcessing = (patch: Partial<typeof processing>) => {
     const next = { ...processing, ...patch };
-    setProcessing(next);
-    saveAudioProcessingPrefs(next);
+    onUpdatePrefs({ audio_processing: next });
   };
 
   return (

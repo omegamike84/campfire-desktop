@@ -124,8 +124,11 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
       });
       return b64Decode(pt);
     },
+    async randomCek() {
+      return b64Decode(await invoke<string>("pqc_random_cek_handle"));
+    },
     async sigKeygen() {
-      const kp = await invoke<KeypairDto>("pqc_sig_keygen");
+      const kp = await invoke<KeypairDto>("pqc_sig_keygen_handle");
       return {
         publicKey: b64Decode(kp.public_key_b64),
         privateKey: b64Decode(kp.private_key_b64),
@@ -137,7 +140,7 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
       );
     },
     async kemKeygen() {
-      const kp = await invoke<KeypairDto>("pqc_kem_keygen");
+      const kp = await invoke<KeypairDto>("pqc_kem_keygen_handle");
       return {
         publicKey: b64Decode(kp.public_key_b64),
         privateKey: b64Decode(kp.private_key_b64),
@@ -246,7 +249,7 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
     },
     async unwrapCekEnvelope(params) {
       return b64Decode(
-        await invoke<string>("pqc_unwrap_cek_envelope", {
+        await invoke<string>("pqc_unwrap_cek_envelope_handle", {
           channelId: params.channelId,
           epoch: params.epoch,
           senderDeviceId: params.senderDeviceId,
@@ -413,7 +416,7 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
     },
     async unwrapVault(key, blob, aad) {
       return b64Decode(
-        await invoke<string>("pqc_unwrap_vault", {
+        await invoke<string>("pqc_unwrap_vault_sealed", {
           keyB64: b64Encode(key),
           blobB64: b64Encode(blob),
           aadB64: b64Encode(aad),

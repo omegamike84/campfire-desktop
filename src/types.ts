@@ -14,6 +14,17 @@ export type InspectorTab = "members" | "traces" | "search";
 export type InputMode = "voice_activity" | "push_to_talk";
 export type SteamActivityVisibility = "friends_only" | "server";
 
+export interface AudioProcessingPrefs {
+  echoCancellation: boolean;
+  noiseSuppression: boolean;
+  autoGainControl: boolean;
+}
+
+export interface CustomThemePrefEntry {
+  name: string;
+  tokens: Record<string, string>;
+}
+
 export interface DesktopPreferences {
   theme_preset: string;
   ui_scale: number;
@@ -54,6 +65,9 @@ export interface DesktopPreferences {
   sync_global_presence: boolean;
   global_presence: PresenceStatus;
   verified_peers?: Record<string, string>;
+  custom_themes?: Record<string, CustomThemePrefEntry>;
+  audio_processing?: AudioProcessingPrefs;
+  auto_check_updates?: boolean;
 }
 
 export const DEFAULT_PREFERENCES: DesktopPreferences = {
@@ -96,6 +110,13 @@ export const DEFAULT_PREFERENCES: DesktopPreferences = {
   sync_global_presence: true,
   global_presence: "online",
   verified_peers: {},
+  custom_themes: {},
+  audio_processing: {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+  },
+  auto_check_updates: false,
 };
 
 export interface KeystoreStatus {
@@ -125,6 +146,9 @@ export interface PersistedAccountPayload {
   max_upload_bytes?: number;
   cek_keyring: Record<string, string>;
   dm_ratchet_states?: Record<string, Record<string, any>>;
+  treekem_states?: Record<string, Record<string, any>>;
+  prekey_state?: Record<string, any>;
+  device_labels_cache?: Record<string, string>;
   presence_override?: PresenceStatus | null;
   server_sig_fingerprint?: string;
   pinned_community_root?: Record<string, any> | null;

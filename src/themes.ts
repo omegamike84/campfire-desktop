@@ -508,10 +508,48 @@ export function loadThemeState(storage: Pick<Storage, "getItem"> | undefined = g
   return { preset, uiScale, customThemes };
 }
 
+export const THEME_SYNC_CHANNEL = "campfire-desktop-theme-sync-v1";
+
+export function broadcastThemeSync(state: {
+  preset: string;
+  uiScale: number;
+  customThemes: Record<string, CustomThemeEntry>;
+}): void {
+  if (typeof BroadcastChannel === "undefined") return;
+  try {
+    const bc = new BroadcastChannel(THEME_SYNC_CHANNEL);
+    bc.postMessage({
+      type: "theme_update",
+      preset: state.preset,
+      uiScale: clampUiScale(state.uiScale),
+      customThemes: state.customThemes,
+    });
+    bc.close();
+  } catch {
+    // Ignore BroadcastChannel unavailability.
+  }
+}
+
+export function clearLegacyThemeLocalStorage(
+  storage: Pick<Storage, "removeItem"> | undefined = globalThis.localStorage,
+): void {
+  if (!storage) return;
+  try {
+    storage.removeItem(STORAGE_KEY_PRESET);
+    storage.removeItem(STORAGE_KEY_SCALE);
+    storage.removeItem(STORAGE_KEY_CUSTOM);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
 export function saveThemeState(
   state: StoredThemeState,
-  storage: Pick<Storage, "setItem"> | undefined = globalThis.localStorage,
+  storage?: Pick<Storage, "setItem">,
 ): void {
+  // Themes persist strictly in encrypted DesktopPreferences (never default to plaintext localStorage).
+  // Broadcast live theme tokens to any open pop-out windows.
+  broadcastThemeSync(state);
   if (!storage) return;
   try {
     storage.setItem(STORAGE_KEY_PRESET, state.preset);
@@ -524,6 +562,6 @@ export function saveThemeState(
     }
     storage.setItem(STORAGE_KEY_CUSTOM, JSON.stringify(serializable));
   } catch {
-    // Ignore quota/storage errors.
+    // Ignore storage errors.
   }
 }

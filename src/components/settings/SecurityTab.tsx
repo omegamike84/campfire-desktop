@@ -429,19 +429,23 @@ export function SecurityTab({
     setRecBusy(true);
     try {
       let saltB64 = recSalt.trim();
-      let loginKdf: Record<string, unknown> = {};
+      let recKdf: Record<string, unknown> = {};
       if (!saltB64) {
-        const lc = (await account.client.loginChallenge(account.payload.username)) as {
-          recovery_salt?: string;
-          kdf_params_json?: Record<string, unknown>;
-        };
-        if (lc.recovery_salt) {
-          saltB64 = lc.recovery_salt.trim();
+        try {
+          const rp = await account.client.recoveryParams(account.payload.username);
+          if (rp.recovery_salt) saltB64 = rp.recovery_salt.trim();
+          recKdf = rp.kdf_params_json ?? {};
+        } catch {
+          const lc = (await account.client.loginChallenge(account.payload.username)) as {
+            recovery_salt?: string;
+            kdf_params_json?: Record<string, unknown>;
+          };
+          if (lc.recovery_salt) saltB64 = lc.recovery_salt.trim();
+          recKdf = lc.kdf_params_json ?? {};
         }
-        loginKdf = lc.kdf_params_json ?? {};
       }
       if (!saltB64) {
-        report("Recovery Salt was not returned by the server. Enter it from your saved recovery kit.", "danger");
+        report("This legacy server does not provide recovery parameters. Expand Advanced below to paste the Recovery Salt from your saved recovery kit.", "danger");
         return;
       }
       const saltBytes = b64Decode(saltB64);
@@ -449,9 +453,9 @@ export function SecurityTab({
         utf8Encode(wordCheck.normalized),
         saltBytes,
         {
-          memoryKib: Number(loginKdf.memory_kib ?? ARGON2_MEMORY_KIB),
-          timeCost: Number(loginKdf.time_cost ?? ARGON2_TIME_COST),
-          parallelism: Number(loginKdf.parallelism ?? ARGON2_PARALLELISM),
+          memoryKib: Number(recKdf.memory_kib ?? ARGON2_MEMORY_KIB),
+          timeCost: Number(recKdf.time_cost ?? ARGON2_TIME_COST),
+          parallelism: Number(recKdf.parallelism ?? ARGON2_PARALLELISM),
         },
       );
       const code = recCode.trim();
@@ -990,9 +994,12 @@ export function SecurityTab({
               <div className="stack" style={{ gap: "6px" }}>
                 {devices.map((dev, idx) => {
                   const shortId = dev.device_id.slice(0, 8);
-                  const deviceTitle = dev.is_current
-                    ? "This Computer (Campfire Desktop)"
-                    : `Linked Device ${idx + 1}`;
+                  const cachedLabel = account.payload.device_labels_cache?.[dev.device_id.toLowerCase()];
+                  const deviceTitle = cachedLabel
+                    ? cachedLabel
+                    : dev.is_current
+                      ? "This Computer (Campfire Desktop)"
+                      : `Linked Device ${idx + 1}`;
                   const isConfirming = deviceConfirm?.id === dev.device_id;
                   return (
                     <div key={dev.device_id} className="row-between device-row">
@@ -1096,7 +1103,7 @@ export function SecurityTab({
             {recOpen && (
               <form className="stack" style={{ gap: "8px" }} onSubmit={(e) => void handleRecoveryReset(e)}>
                 <div className="muted" style={{ fontSize: "0.78em" }}>
-                  Updates your encrypted key backup on the server with a new password using the 24-word phrase and Recovery Salt from your saved recovery kit.
+                  Updates your encrypted key backup on the server with a new password using only your 24-word recovery phrase.
                 </div>
                 <label className="field">
                   <span className="field-label">24-Word Recovery Phrase</span>
@@ -1109,19 +1116,6 @@ export function SecurityTab({
                   />
                 </label>
                 <div className="settings-grid">
-                  <label className="field">
-                    <span className="field-label">Recovery Salt (optional — auto-fetched if blank)</span>
-                    <input
-                      type="text"
-                      className="input"
-                      placeholder="Leave blank to fetch from server"
-                      value={recSalt}
-                      onInput={(e) => setRecSalt((e.target as HTMLInputElement).value)}
-                    />
-                    <span className="muted" style={{ fontSize: "0.72em" }}>
-                      Automatically fetched from the server if blank, or paste the value saved with your recovery kit.
-                    </span>
-                  </label>
                   <label className="field">
                     <span className="field-label">Two-Step or Backup Code (if enabled)</span>
                     <input
@@ -1151,6 +1145,18 @@ export function SecurityTab({
                     />
                   </label>
                 </div>
+                <details className="field">
+                  <summary className="muted" style={{ cursor: "pointer", fontSize: "0.78em" }}>
+                    Advanced: manual recovery salt (legacy servers)
+                  </summary>
+                  <input
+                    type="text"
+                    className="input"
+                    placeholder="Only needed for older servers without /recovery/params"
+                    value={recSalt}
+                    onInput={(e) => setRecSalt((e.target as HTMLInputElement).value)}
+                  />
+                </details>
                 <div className="pill-row">
                   <button type="submit" className="btn sm primary" disabled={recBusy}>
                     {recBusy ? "Updating…" : "Reset Password & Update Key Backup"}
