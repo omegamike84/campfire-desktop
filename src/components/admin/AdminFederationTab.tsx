@@ -459,14 +459,19 @@ export function AdminFederationTab({ client, channels, onConfirm, onToast }: Adm
                 <option value="open">Open to any verified server</option>
               </select>
             </div>
-            <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.86em" }}>
-              <input
-                type="checkbox"
-                checked={allowContactCardDms}
-                onChange={(e) => setAllowContactCardDms((e.target as HTMLInputElement).checked)}
-              />
-              Allow zero-supernode PQ Contact Card DMs
-            </label>
+            <div style={{ display: "grid", gap: "2px" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.86em" }}>
+                <input
+                  type="checkbox"
+                  checked={allowContactCardDms}
+                  onChange={(e) => setAllowContactCardDms((e.target as HTMLInputElement).checked)}
+                />
+                Allow zero-supernode PQ Contact Card DMs
+              </label>
+              <span className="muted" style={{ fontSize: "0.78em" }}>
+                Lets redeemed PQ Contact Card intro tokens create pair-scoped DM leases without any Constellation supernode.
+              </span>
+            </div>
             <button type="submit" className="btn primary sm" disabled={busy}>
               Save policy
             </button>

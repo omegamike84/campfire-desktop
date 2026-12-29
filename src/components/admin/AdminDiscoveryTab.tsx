@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import type { CampfirePortableClient, ConstellationHub } from "@campfire/sdk/browser";
 import { formatAdminError } from "./adminHelpers";
-import { AdminBanner, AdminSection, actionGroupStyle, inlineListStyle } from "./adminShared";
+import { AdminBanner, AdminSection, actionGroupStyle, inlineListStyle, type PendingConfirm } from "./adminShared";
 
 interface AdminDiscoveryTabProps {
   client: CampfirePortableClient;
+  onConfirm?: (cfg: PendingConfirm) => void;
   onToast?: (msg: string) => void;
 }
 
-export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
+export function AdminDiscoveryTab({ client, onConfirm, onToast }: AdminDiscoveryTabProps) {
   const [nexusUrl, setNexusUrl] = useState("");
   const [listPublicly, setListPublicly] = useState(false);
   const [gossipEnabled, setGossipEnabled] = useState(false);
@@ -19,6 +20,8 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
   const [cachedCards, setCachedCards] = useState(0);
   const [listedChannels, setListedChannels] = useState(0);
   const [hubs, setHubs] = useState<ConstellationHub[]>([]);
+  const [hubsLoadError, setHubsLoadError] = useState<string | null>(null);
+  const [copiedHubId, setCopiedHubId] = useState<string | null>(null);
   const [newHubUrl, setNewHubUrl] = useState("");
 
   const [cardPreview, setCardPreview] = useState<string | null>(null);
@@ -30,23 +33,37 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setHubsLoadError(null);
     try {
-      const [s, hubRows] = await Promise.all([
+      const [settingsRes, hubsRes] = await Promise.allSettled([
         client.getAdminDiscoverySettings(),
-        client.listConstellationHubs().catch(() => []),
+        client.listConstellationHubs(),
       ]);
-      setNexusUrl(typeof s.nexus_url === "string" ? s.nexus_url : "");
-      setListPublicly(Boolean(s.nexus_list_publicly));
-      setGossipEnabled(Boolean(s.discovery_gossip_enabled));
-      setTelemetryOptIn(Boolean(s.telemetry_opt_in));
-      setDescription(typeof s.discovery_description === "string" ? s.discovery_description : "");
-      setTagsText(Array.isArray(s.discovery_tags) ? s.discovery_tags.join(", ") : "");
-      setPublicLink(typeof s.discovery_public_link === "string" ? s.discovery_public_link : "");
-      setCachedCards(Number(s.cached_card_count ?? 0));
-      setListedChannels(Number(s.listed_channel_count ?? 0));
-      setHubs(Array.isArray(hubRows) ? (hubRows as ConstellationHub[]) : []);
-    } catch (err) {
-      setError(formatAdminError(err));
+      const errors: string[] = [];
+      if (settingsRes.status === "fulfilled") {
+        const s = settingsRes.value;
+        setNexusUrl(typeof s.nexus_url === "string" ? s.nexus_url : "");
+        setListPublicly(Boolean(s.nexus_list_publicly));
+        setGossipEnabled(Boolean(s.discovery_gossip_enabled));
+        setTelemetryOptIn(Boolean(s.telemetry_opt_in));
+        setDescription(typeof s.discovery_description === "string" ? s.discovery_description : "");
+        setTagsText(Array.isArray(s.discovery_tags) ? s.discovery_tags.join(", ") : "");
+        setPublicLink(typeof s.discovery_public_link === "string" ? s.discovery_public_link : "");
+        setCachedCards(Number(s.cached_card_count ?? 0));
+        setListedChannels(Number(s.listed_channel_count ?? 0));
+      } else {
+        errors.push(`Discovery settings: ${formatAdminError(settingsRes.reason)}`);
+      }
+      if (hubsRes.status === "fulfilled") {
+        setHubs(Array.isArray(hubsRes.value) ? (hubsRes.value as ConstellationHub[]) : []);
+      } else {
+        const msg = `Constellation hubs: ${formatAdminError(hubsRes.reason)}`;
+        setHubsLoadError(msg);
+        errors.push(msg);
+      }
+      if (errors.length > 0) {
+        setError(errors.join(" · "));
+      }
     } finally {
       setLoading(false);
     }
@@ -141,7 +158,9 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
     try {
       await client.addConstellationHub({ nexus_url: newHubUrl.trim() });
       setNewHubUrl("");
-      setNotice("Constellation hub added (all 3 toggles default OFF).");
+      const msg = "Constellation hub added (all 3 toggles default OFF).";
+      setNotice(msg);
+      onToast?.(msg);
       await loadAll();
     } catch (err) {
       setError(formatAdminError(err));
@@ -166,18 +185,48 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
     }
   };
 
-  const handleDeleteHub = async (hubId: string) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await client.deleteConstellationHub(hubId);
-      setNotice("Constellation hub removed.");
-      await loadAll();
-    } catch (err) {
-      setError(formatAdminError(err));
-    } finally {
-      setBusy(false);
+  const handleDeleteHub = (hub: ConstellationHub) => {
+    const runDelete = async () => {
+      setBusy(true);
+      setError(null);
+      try {
+        await client.deleteConstellationHub(hub.id);
+        const msg = "Constellation hub removed.";
+        setNotice(msg);
+        onToast?.(msg);
+        await loadAll();
+      } catch (err) {
+        setError(formatAdminError(err));
+      } finally {
+        setBusy(false);
+      }
+    };
+    if (onConfirm) {
+      onConfirm({
+        title: `Remove Constellation hub ${hub.nexus_url}?`,
+        body: "Cached vouchers and endorsed mesh peers from this hub will be removed.",
+        confirmLabel: "Remove hub",
+        danger: true,
+        onConfirm: runDelete,
+      });
+    } else {
+      void runDelete();
     }
+  };
+
+  const handleCopyHubId = (hub: ConstellationHub) => {
+    if (!hub.nexus_id || !navigator.clipboard?.writeText) return;
+    navigator.clipboard
+      .writeText(hub.nexus_id)
+      .then(() => {
+        setCopiedHubId(hub.id);
+        window.setTimeout(() => {
+          setCopiedHubId((prev) => (prev === hub.id ? null : prev));
+        }, 2000);
+      })
+      .catch(() => {
+        setError("Failed to copy Nexus ID to clipboard.");
+      });
   };
 
   const handleSyncHubs = async () => {
@@ -186,9 +235,9 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
     setNotice(null);
     try {
       const res = await client.syncConstellationHubs();
-      setNotice(
-        `Constellation sync: ${res.synced ?? 0} synced, ${res.failed_over ?? 0} failed over, ${res.failed_back ?? 0} failed back.`,
-      );
+      const msg = `Constellation sync: ${res.synced ?? 0} synced, ${res.failed_over ?? 0} failed over, ${res.failed_back ?? 0} failed back.`;
+      setNotice(msg);
+      onToast?.(msg);
       await loadAll();
     } catch (err) {
       setError(formatAdminError(err));
@@ -332,7 +381,19 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
             Add hub
           </button>
         </form>
-        {hubs.length === 0 ? (
+        {hubs.length >= 5 && (
+          <div className="muted" style={{ fontSize: "0.82em" }}>
+            Maximum of 5 Constellation hubs reached. Remove a hub to add another.
+          </div>
+        )}
+        <div className="muted" style={{ fontSize: "0.8em" }}>
+          <strong>Telemetry</strong> shares anonymous counts only. <strong>Public Directory</strong> lists this community publicly. <strong>Constellation DMs</strong> issues signed vouchers for cross-server DMs (works even when unlisted) — requires <em>Federation &rarr; Direct message policy</em> set to &ldquo;Constellation mesh &amp; approved peers&rdquo;.
+        </div>
+        {hubsLoadError ? (
+          <div style={{ fontSize: "0.86em", color: "var(--cf-danger)" }}>
+            Could not load Constellation hubs. Click Refresh to retry.
+          </div>
+        ) : hubs.length === 0 ? (
           <div className="muted" style={{ fontSize: "0.86em" }}>
             No Constellation hubs configured. Add up to 5 Nexus supernodes for cross-server DMs and auto-failover.
           </div>
@@ -356,7 +417,23 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
                   <div style={{ display: "flex", justifyContent: "space-between", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
                     <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
                       <strong>{hub.nexus_url}</strong>
-                      <span className="muted" style={{ fontSize: "0.8em" }}>{fpShort}</span>
+                      <span
+                        className="muted"
+                        style={{ fontSize: "0.8em" }}
+                        title={hub.nexus_id || "Unpinned"}
+                      >
+                        {fpShort}
+                      </span>
+                      {hub.nexus_id && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          aria-label={`Copy Nexus ID for ${hub.nexus_url}`}
+                          onClick={() => handleCopyHubId(hub)}
+                        >
+                          {copiedHubId === hub.id ? "Copied" : "Copy ID"}
+                        </button>
+                      )}
                       <span
                         className="muted"
                         style={{
@@ -374,9 +451,10 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
                     </div>
                     <button
                       type="button"
-                      className="btn sm"
+                      className="btn danger sm"
                       disabled={busy}
-                      onClick={() => void handleDeleteHub(hub.id)}
+                      aria-label={`Remove Constellation hub ${hub.nexus_url}`}
+                      onClick={() => handleDeleteHub(hub)}
                     >
                       Remove
                     </button>
@@ -387,6 +465,7 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
                         type="checkbox"
                         checked={hub.send_telemetry}
                         disabled={busy}
+                        aria-label={`Send anonymous telemetry to ${hub.nexus_url}`}
                         onChange={(e) =>
                           void handleToggleHub(hub.id, {
                             send_telemetry: (e.target as HTMLInputElement).checked,
@@ -400,6 +479,7 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
                         type="checkbox"
                         checked={hub.list_publicly}
                         disabled={busy}
+                        aria-label={`List publicly on ${hub.nexus_url}`}
                         onChange={(e) =>
                           void handleToggleHub(hub.id, {
                             list_publicly: (e.target as HTMLInputElement).checked,
@@ -413,6 +493,7 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
                         type="checkbox"
                         checked={hub.enable_constellation_dms}
                         disabled={busy}
+                        aria-label={`Enable Constellation DMs on ${hub.nexus_url}`}
                         onChange={(e) =>
                           void handleToggleHub(hub.id, {
                             enable_constellation_dms: (e.target as HTMLInputElement).checked,
@@ -423,10 +504,13 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
                     </label>
                   </div>
                   {(hub.voucher_expires_at || hub.last_error) && (
-                    <div className="muted" style={{ fontSize: "0.78em" }}>
-                      {hub.voucher_expires_at ? `Voucher expires: ${hub.voucher_expires_at}` : ""}
-                      {hub.voucher_expires_at && hub.last_error ? " · " : ""}
-                      {hub.last_error ? `Status: ${hub.last_error}` : ""}
+                    <div style={{ fontSize: "0.78em", display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                      {hub.voucher_expires_at && (
+                        <span className="muted">Voucher expires: {hub.voucher_expires_at}</span>
+                      )}
+                      {hub.last_error && (
+                        <span style={{ color: "var(--cf-danger)" }}>Status: {hub.last_error}</span>
+                      )}
                     </div>
                   )}
                 </div>

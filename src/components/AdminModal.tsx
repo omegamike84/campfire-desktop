@@ -273,7 +273,11 @@ export function AdminModal({
                       />
                     )}
                     {currentTabMeta.id === "discovery" && (
-                      <AdminDiscoveryTab client={client} onToast={onShowToast} />
+                      <AdminDiscoveryTab
+                        client={client}
+                        onConfirm={setConfirmState}
+                        onToast={onShowToast}
+                      />
                     )}
                     {currentTabMeta.id === "quorum" && (
                       <AdminQuorumTab
