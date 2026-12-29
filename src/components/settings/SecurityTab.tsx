@@ -134,6 +134,8 @@ export function SecurityTab({
   const [freshCardUri, setFreshCardUri] = useState<string | null>(null);
 
   // AI Memory Controls
+  const [aiBots, setAiBots] = useState<Array<{ id: string; display_name: string; username: string }>>([]);
+  const [aiBotCustomMode, setAiBotCustomMode] = useState(false);
   const [aiBotId, setAiBotId] = useState("");
   const [aiMemoryResult, setAiMemoryResult] = useState<Record<string, any> | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
@@ -173,16 +175,28 @@ export function SecurityTab({
     const expectedKey = acc.accountKey;
     setDevicesLoading(true);
     try {
-      const [mfaRes, devRes, cardsRes, meRes] = await Promise.allSettled([
+      const [mfaRes, devRes, cardsRes, meRes, usersRes] = await Promise.allSettled([
         acc.client.getMfaStatus(),
         acc.client.listMyDevices(),
         acc.client.listContactCards(),
         acc.client.getMe(),
+        acc.client.listUsers({ paginated: false }),
       ]);
       if (loadGenRef.current !== gen || activeKeyRef.current !== expectedKey) return;
       if (mfaRes.status === "fulfilled") setMfa(mfaRes.value);
       if (devRes.status === "fulfilled") setDevices(devRes.value);
       if (cardsRes.status === "fulfilled") setCards(cardsRes.value);
+      if (usersRes.status === "fulfilled" && Array.isArray(usersRes.value)) {
+        const bots = usersRes.value
+          .filter((u: any) => u && Boolean(u.is_bot))
+          .map((u: any) => ({
+            id: String(u.id),
+            display_name: String(u.display_name ?? u.username ?? "Bot"),
+            username: String(u.username ?? ""),
+          }));
+        setAiBots(bots);
+        if (bots.length === 0) setAiBotCustomMode(true);
+      }
       if (meRes.status === "fulfilled") {
         const tier = meRes.value.inbound_reachability;
         if (
@@ -1322,16 +1336,47 @@ export function SecurityTab({
             <div className="muted" style={{ fontSize: "0.78em" }}>
               Request to view or delete any notes an AI bot on this server has saved about you.
             </div>
-            <div className="row-start" style={{ gap: "8px" }}>
-              <input
-                type="text"
-                className="input"
-                aria-label="AI agent ID"
-                placeholder="AI agent user ID (UUID)"
-                style={{ flex: 1 }}
-                value={aiBotId}
-                onInput={(e) => setAiBotId((e.target as HTMLInputElement).value)}
-              />
+            <div className="row-start" style={{ gap: "8px", flexWrap: "wrap" }}>
+              {aiBots.length > 0 && !aiBotCustomMode ? (
+                <select
+                  className="select"
+                  style={{ flex: 1 }}
+                  aria-label="Select AI bot"
+                  value={aiBotId}
+                  onChange={(e) => {
+                    const val = (e.target as HTMLSelectElement).value;
+                    if (val === "__custom__") {
+                      setAiBotCustomMode(true);
+                      setAiBotId("");
+                    } else {
+                      setAiBotId(val);
+                    }
+                  }}
+                >
+                  <option value="">Choose an AI bot…</option>
+                  {aiBots.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.display_name} (@{b.username})
+                    </option>
+                  ))}
+                  <option value="__custom__">Custom bot ID…</option>
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  className="input"
+                  aria-label="AI agent ID"
+                  placeholder="AI agent user ID (UUID)"
+                  style={{ flex: 1 }}
+                  value={aiBotId}
+                  onInput={(e) => setAiBotId((e.target as HTMLInputElement).value)}
+                />
+              )}
+              {aiBots.length > 0 && aiBotCustomMode && (
+                <button type="button" className="btn sm" onClick={() => setAiBotCustomMode(false)}>
+                  Pick from list
+                </button>
+              )}
               <button
                 type="button"
                 className="btn sm"

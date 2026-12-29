@@ -14,7 +14,8 @@ export type FormatNode =
   | { type: "code"; text: string }
   | { type: "code_block"; lang: string; text: string }
   | { type: "link"; href: string; label: string }
-  | { type: "emoji"; shortcode: string };
+  | { type: "emoji"; shortcode: string }
+  | { type: "mention"; username: string };
 
 const UNSAFE_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
 const SINGLE_LINE_UNSAFE_RE = /[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
@@ -124,6 +125,17 @@ export function parseInline(input: string, depth = 0): FormatNode[] {
       }
     }
 
+    // @mention token: @username (preceded by start-of-string or whitespace/punctuation)
+    if (ch === "@" && (i === 0 || /[\s([{"']/.test(input[i - 1]))) {
+      const match = /^@([a-zA-Z0-9][a-zA-Z0-9._-]{0,31})/.exec(input.slice(i));
+      if (match) {
+        flush();
+        out.push({ type: "mention", username: match[1] });
+        i += match[0].length;
+        continue;
+      }
+    }
+
     // Auto-link http:// or https:// URLs only (rejects javascript:, data:, vbscript:, file:)
     if (ch === "h" && (input.startsWith("https://", i) || input.startsWith("http://", i))) {
       const match = /^https?:\/\/[^\s<>"'`)\]]+/.exec(input.slice(i));
@@ -192,4 +204,71 @@ export function wrapSelection(
     nextStart: start + marker.length,
     nextEnd: end + marker.length,
   };
+}
+
+export interface VirtualWindowRange {
+  start: number;
+  end: number;
+  topSpacerPx: number;
+  bottomSpacerPx: number;
+}
+
+/**
+ * Pure scroll-anchored virtualization window math for 10k+ row chat feeds.
+ * Always keeps `end - start <= maxVisibleRows` (capped at 60 mounted DOM rows).
+ */
+export function computeVirtualWindow(params: {
+  totalCount: number;
+  scrollTop: number;
+  viewportHeight: number;
+  estimatedRowHeight?: number;
+  maxVisibleRows?: number;
+  overscan?: number;
+}): VirtualWindowRange {
+  const total = Math.max(0, Math.floor(params.totalCount));
+  const rowH = Math.max(24, params.estimatedRowHeight ?? 64);
+  const maxRows = Math.max(1, Math.min(60, Math.floor(params.maxVisibleRows ?? 60)));
+  const overscan = Math.max(0, Math.floor(params.overscan ?? 8));
+  if (total === 0) {
+    return { start: 0, end: 0, topSpacerPx: 0, bottomSpacerPx: 0 };
+  }
+  if (total <= maxRows) {
+    return { start: 0, end: total, topSpacerPx: 0, bottomSpacerPx: 0 };
+  }
+  const firstVisible = Math.max(0, Math.floor(Math.max(0, params.scrollTop) / rowH));
+  const visibleCount = Math.max(1, Math.ceil(Math.max(rowH, params.viewportHeight) / rowH));
+  let start = Math.max(0, firstVisible - overscan);
+  let end = Math.min(total, firstVisible + visibleCount + overscan);
+  if (end - start > maxRows) {
+    end = start + maxRows;
+  }
+  if (end === total) {
+    start = Math.max(0, total - maxRows);
+  }
+  return {
+    start,
+    end,
+    topSpacerPx: start * rowH,
+    bottomSpacerPx: Math.max(0, (total - end) * rowH),
+  };
+}
+
+export function formatKeybindFromEvent(e: {
+  key: string;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+}): string | null {
+  const k = e.key;
+  if (!k || k === "Control" || k === "Shift" || k === "Alt" || k === "Meta") return null;
+  if (k === "Escape") return null;
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.metaKey) parts.push("Meta");
+  const normalizedKey = k === " " ? "Space" : k.length === 1 ? k.toUpperCase() : k;
+  parts.push(normalizedKey);
+  return parts.join("+");
 }

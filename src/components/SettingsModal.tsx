@@ -255,7 +255,9 @@ export function SettingsModal({
                 onUpdatePrefs={onUpdatePrefs}
               />
             )}
-            {activeTab === "about" && <AboutTab />}
+            {activeTab === "about" && (
+              <AboutTab prefs={prefs} onUpdatePrefs={onUpdatePrefs} />
+            )}
           </div>
         </div>
 

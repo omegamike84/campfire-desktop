@@ -393,3 +393,90 @@ export function formatAdminError(err: unknown): string {
   if (typeof err === "string" && err.trim()) return err.trim();
   return "Something went wrong. Please try again.";
 }
+
+export const ROOM_PACK_SIG_DOMAIN = "campfire-room-pack-v1|";
+export const JUKEBOX_SIG_DOMAIN = "campfire-jukebox-v1|";
+export const SCENE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,62}[a-z0-9]$/;
+
+export function slugifySceneId(displayName: string): string {
+  const base = displayName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "_")
+    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "")
+    .slice(0, 64);
+  return base.length >= 3 ? base : "";
+}
+
+export function canonicalJsonCompact(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") return JSON.stringify(value);
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalJsonCompact(v)).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonCompact(rec[k])}`).join(",")}}`;
+  }
+  throw new TypeError(`Unsupported value in canonical JSON: ${typeof value}`);
+}
+
+/**
+ * Matches `campfire-server/src/campfire_server/pqc.py:build_room_pack_sig_payload`:
+ * `scene_id|source|renderer|scene_sha384|workshop_id|manifest_sha384|wrapped_fek_sha384|nonce_sha384`
+ */
+export function buildRoomPackSigPayload(params: {
+  sceneId: string;
+  source: "server_e2ee" | "workshop";
+  renderer: "3d" | "2d";
+  sceneSha384Hex: string;
+  workshopId?: string | null;
+  manifestSha384Hex: string;
+  wrappedFekSha384Hex?: string | null;
+  nonceSha384Hex?: string | null;
+}): string {
+  const wid = params.workshopId ?? "";
+  const fek = params.wrappedFekSha384Hex ?? "";
+  const nonce = params.nonceSha384Hex ?? "";
+  return [
+    params.sceneId,
+    params.source,
+    params.renderer,
+    params.sceneSha384Hex.trim().toLowerCase(),
+    wid,
+    params.manifestSha384Hex.trim().toLowerCase(),
+    fek.trim().toLowerCase(),
+    nonce.trim().toLowerCase(),
+  ].join("|");
+}
+
+/**
+ * Matches `campfire-server/src/campfire_server/pqc.py:build_jukebox_sig_payload`:
+ * `track_id|channel_id|epoch|duration_ms|blob_sha384|title_ct_sha384|title_nonce_sha384|wrapped_fek_sha384|nonce_sha384`
+ */
+export function buildJukeboxSigPayload(params: {
+  trackId: string;
+  channelId?: string | null;
+  epoch: number;
+  durationMs: number;
+  blobSha384Hex: string;
+  titleCtSha384Hex: string;
+  titleNonceSha384Hex: string;
+  wrappedFekSha384Hex: string;
+  nonceSha384Hex: string;
+}): string {
+  return [
+    params.trackId,
+    params.channelId ?? "",
+    String(params.epoch),
+    String(params.durationMs),
+    params.blobSha384Hex.trim().toLowerCase(),
+    params.titleCtSha384Hex.trim().toLowerCase(),
+    params.titleNonceSha384Hex.trim().toLowerCase(),
+    params.wrappedFekSha384Hex.trim().toLowerCase(),
+    params.nonceSha384Hex.trim().toLowerCase(),
+  ].join("|");
+}

@@ -43,6 +43,7 @@ interface MediaStageProps {
   onToggleDeafen: () => void;
   onToggleCam: () => void;
   onToggleScreenShare: (appAudioTargetId?: string) => void;
+  onChangeScreenPreset?: (preset: "720p30" | "1080p60") => void;
   onDisconnect: () => void;
   onSetVolume: (identity: string, volume: number) => void;
   onSetLocalMute: (identity: string, muted: boolean) => void;
@@ -131,6 +132,7 @@ export function MediaStage({
   onToggleDeafen,
   onToggleCam,
   onToggleScreenShare,
+  onChangeScreenPreset,
   onDisconnect,
   onSetVolume,
   onSetLocalMute,
@@ -642,16 +644,32 @@ export function MediaStage({
             </select>
           )}
 
-          <button
-            type="button"
-            className={`media-ctrl-btn${state.screenSharing ? " active" : ""}`}
-            aria-label={state.screenSharing ? "Stop screen share" : `Share screen (${presetLabel})`}
-            title={state.screenSharing ? `Stop sharing (${presetLabel})` : `Share screen (${presetLabel})`}
-            aria-pressed={state.screenSharing}
-            onClick={() => onToggleScreenShare(selectedAppAudio || undefined)}
-          >
-            <IconScreenShare size={18} />
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+            <button
+              type="button"
+              className={`media-ctrl-btn${state.screenSharing ? " active" : ""}`}
+              aria-label={state.screenSharing ? "Stop screen share" : `Share screen (${presetLabel})`}
+              title={state.screenSharing ? `Stop sharing (${presetLabel})` : `Share screen (${presetLabel})`}
+              aria-pressed={state.screenSharing}
+              onClick={() => onToggleScreenShare(selectedAppAudio || undefined)}
+            >
+              <IconScreenShare size={18} />
+            </button>
+            <select
+              className="select"
+              aria-label="Screen share quality preset"
+              title="Screen share resolution and frame rate"
+              style={{ fontSize: "0.75em", padding: "4px 6px", maxWidth: "90px" }}
+              value={state.screenPreset ?? "720p30"}
+              onChange={(e) => {
+                const next = (e.target as HTMLSelectElement).value as "720p30" | "1080p60";
+                onChangeScreenPreset?.(next);
+              }}
+            >
+              <option value="720p30">720p30</option>
+              <option value="1080p60">1080p60</option>
+            </select>
+          </div>
 
           <div className="media-devices-wrap">
             <button

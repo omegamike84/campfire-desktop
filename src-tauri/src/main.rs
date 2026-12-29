@@ -6,7 +6,7 @@ mod windows;
 pub(crate) use campfire_tauri_core::require_main_window;
 use campfire_tauri_core::{
     audio, autostart, fs_stream, hotkeys, install_pq_tls_provider, media, net, pqc, proxy, steam,
-    store,
+    store, updater,
 };
 use autostart::{AutostartConfig, AutostartState};
 use fs_stream::{ApprovedFilePathsState, P2pStreamState};
@@ -94,20 +94,7 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if window.label() != "main" {
-                if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
-                let approved = window.app_handle().state::<ApprovedFilePathsState>();
-                let mut picked = Vec::new();
-                for path in paths {
-                    if let Ok(dto) = approved.register_read_path(path.clone(), Some(256 * 1024 * 1024)) {
-                        picked.push(dto);
-                    }
-                }
-                if !picked.is_empty() {
-                    let _ = window.app_handle().emit_to("main", "desktop-files-dropped", picked);
-                }
-                return;
-            }
-            if matches!(event, WindowEvent::Destroyed) {
+                if matches!(event, WindowEvent::Destroyed) {
                     let scope_state = window
                         .app_handle()
                         .state::<campfire_tauri_core::store::PopoutScopeState>();
@@ -293,6 +280,8 @@ fn main() {
             hotkeys::hotkeys_stop,
             // Opt-In Local Steam Game Activity Detection
             steam::steam_detect_activity,
+            // PQ-Signed Desktop Auto-Updater
+            updater::updater_check_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Campfire Desktop");

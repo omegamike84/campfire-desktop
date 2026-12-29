@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
-import type { CampfirePortableClient } from "@campfire/sdk/browser";
+import { b64Encode, hexEncode, type CampfirePortableClient } from "@campfire/sdk/browser";
 import {
   formatAdminError,
   isOwnerRole,
@@ -46,6 +46,8 @@ export function AdminQuorumTab({ client, role, onConfirm, onToast }: AdminQuorum
   const [stewards, setStewards] = useState<QuorumStewardDraft[]>([
     { label: "", steward_sig_fp: "", steward_sig_pub: "" },
   ]);
+  const [staffUsers, setStaffUsers] = useState<Array<{ id: string; username: string; display_name: string; role: string }>>([]);
+  const [selectedStaffId, setSelectedStaffId] = useState("");
 
   // Domain migration certificate JSON
   const [certJson, setCertJson] = useState("");
@@ -79,7 +81,82 @@ export function AdminQuorumTab({ client, role, onConfirm, onToast }: AdminQuorum
 
   useEffect(() => {
     void loadRoot();
-  }, [loadRoot]);
+    void client
+      .listUsers({ paginated: false })
+      .then((list) => {
+        if (!Array.isArray(list)) return;
+        const staff = list
+          .filter((u: any) => u && (u.role === "owner" || u.role === "admin"))
+          .map((u: any) => ({
+            id: String(u.id),
+            username: String(u.username ?? ""),
+            display_name: String(u.display_name ?? u.username ?? ""),
+            role: String(u.role ?? "admin"),
+          }));
+        setStaffUsers(staff);
+      })
+      .catch(() => {});
+  }, [client, loadRoot]);
+
+  const appendUniqueSteward = (draft: QuorumStewardDraft) => {
+    const fp = draft.steward_sig_fp.trim().toLowerCase();
+    setStewards((prev) => {
+      if (prev.some((s) => s.steward_sig_fp.trim().toLowerCase() === fp)) {
+        setNotice("That device is already in the steward list.");
+        return prev;
+      }
+      const cleaned = prev.filter((s) => s.steward_sig_fp.trim() || s.steward_sig_pub.trim());
+      if (cleaned.length >= 16) {
+        setError("A community can have at most 16 stewards.");
+        return prev;
+      }
+      return [...cleaned, draft];
+    });
+  };
+
+  const handleAddCurrentDevice = async () => {
+    if (!client.sigKeypair) {
+      setError("Current device signing key is unavailable.");
+      return;
+    }
+    setError(null);
+    const fp = hexEncode(await client.crypto.sigFingerprintSha384(client.sigKeypair.publicKey));
+    appendUniqueSteward({
+      label: `This device (${client.deviceId.slice(0, 8)})`,
+      steward_sig_fp: fp,
+      steward_sig_pub: b64Encode(client.sigKeypair.publicKey),
+    });
+  };
+
+  const handleAddStaffMember = async () => {
+    if (!selectedStaffId) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const keys = await client.getUserKeys(selectedStaffId);
+      const active = Array.isArray(keys) ? keys.find((k: any) => !k.revoked_at && k.ik_sig_pub) : null;
+      if (!active || typeof active.ik_sig_pub !== "string") {
+        setError("Selected admin has no active signing key registered.");
+        return;
+      }
+      const staff = staffUsers.find((u) => u.id === selectedStaffId);
+      const fp = String(active.fingerprint_sha384 ?? "").trim().toLowerCase();
+      if (!fp) {
+        setError("Selected device is missing a SHA-384 fingerprint.");
+        return;
+      }
+      appendUniqueSteward({
+        label: staff ? `${staff.display_name} (@${staff.username})` : `Admin ${selectedStaffId.slice(0, 8)}`,
+        steward_sig_fp: fp,
+        steward_sig_pub: active.ik_sig_pub,
+      });
+      setSelectedStaffId("");
+    } catch (err) {
+      setError(formatAdminError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const updateSteward = (index: number, patch: Partial<QuorumStewardDraft>) => {
     setStewards((prev) => prev.map((item, i) => (i === index ? { ...item, ...patch } : item)));
@@ -340,7 +417,7 @@ export function AdminQuorumTab({ client, role, onConfirm, onToast }: AdminQuorum
             </div>
           ))}
 
-          <div style={actionGroupStyle}>
+          <div style={{ ...actionGroupStyle, flexWrap: "wrap" }}>
             <button
               type="button"
               className="btn sm"
@@ -354,6 +431,39 @@ export function AdminQuorumTab({ client, role, onConfirm, onToast }: AdminQuorum
             >
               Add steward
             </button>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={busy}
+              onClick={() => void handleAddCurrentDevice()}
+            >
+              Add Current Device
+            </button>
+            {staffUsers.length > 0 && (
+              <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                <select
+                  className="select"
+                  aria-label="Select server admin or owner to add as steward"
+                  value={selectedStaffId}
+                  onChange={(e) => setSelectedStaffId((e.target as HTMLSelectElement).value)}
+                >
+                  <option value="">Add Server Admin / Owner…</option>
+                  {staffUsers.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.display_name} ({u.role})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={busy || !selectedStaffId}
+                  onClick={() => void handleAddStaffMember()}
+                >
+                  Add
+                </button>
+              </div>
+            )}
             <button type="submit" className="btn primary sm" disabled={busy}>
               Save quorum
             </button>

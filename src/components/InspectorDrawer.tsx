@@ -10,6 +10,7 @@ interface MemberRow {
   name: string;
   role: string;
   presence: string;
+  isBot?: boolean;
 }
 
 const TRACE_KIND_LABELS: Record<string, string> = {
@@ -219,7 +220,14 @@ export function InspectorDrawer({
                     <span className={`presence-dot ${m.presence || "offline"}`} />
                   </span>
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <div className="nav-row-label" style={{ color: "var(--cf-text-primary)" }}>{m.name}</div>
+                    <div className="nav-row-label" style={{ color: "var(--cf-text-primary)", display: "flex", alignItems: "center", gap: "6px" }}>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.name}</span>
+                      {m.isBot && (
+                        <span className="trust-pill archived" style={{ fontSize: "0.68em", padding: "1px 5px" }}>
+                          Bot
+                        </span>
+                      )}
+                    </div>
                     {actTitle ? (
                       <div className="nav-activity">
                         <IconGamepad size={11} /> Playing {actTitle}

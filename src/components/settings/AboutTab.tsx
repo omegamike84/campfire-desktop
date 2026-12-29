@@ -1,9 +1,30 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "preact/hooks";
+import type { DesktopPreferences } from "../../types";
 
-export function AboutTab() {
+interface UpdateCheckResult {
+  status: "up_to_date" | "update_available" | "unconfigured";
+  current_version: string;
+  latest_version: string | null;
+  download_url: string | null;
+  sha384: string | null;
+  size_bytes: number | null;
+  release_notes: string | null;
+  published_at: string | null;
+  verified_signature: boolean;
+}
+
+interface AboutTabProps {
+  prefs: DesktopPreferences;
+  onUpdatePrefs: (patch: Partial<DesktopPreferences>) => void;
+}
+
+export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
   const [rssKb, setRssKb] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateErr, setUpdateErr] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
 
   const refreshRss = async () => {
     setBusy(true);
@@ -14,6 +35,22 @@ export function AboutTab() {
       setRssKb(null);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const checkForUpdates = async () => {
+    setUpdateBusy(true);
+    setUpdateErr(null);
+    try {
+      const res = await invoke<UpdateCheckResult>("updater_check_update", {
+        manifestUrl: null,
+        currentVersion: "0.1.0",
+      });
+      setUpdateInfo(res);
+    } catch (err) {
+      setUpdateErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdateBusy(false);
     }
   };
 
@@ -56,6 +93,71 @@ export function AboutTab() {
             <div>Argon2id (pure-Rust) + HKDF-SHA-384</div>
           </div>
         </div>
+      </div>
+
+      <div className="settings-section">
+        <div className="row-between">
+          <span className="settings-section-title">Software Updates</span>
+          <button
+            type="button"
+            className="btn sm"
+            disabled={updateBusy}
+            onClick={() => void checkForUpdates()}
+          >
+            {updateBusy ? "Checking…" : "Check for Updates"}
+          </button>
+        </div>
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={Boolean(prefs.auto_check_updates)}
+            onChange={(e) =>
+              onUpdatePrefs({ auto_check_updates: (e.target as HTMLInputElement).checked })
+            }
+          />
+          Check for updates on startup (off by default — zero unsolicited network requests)
+        </label>
+        <div className="muted" style={{ fontSize: "0.78em" }}>
+          Update manifests are verified offline against a hybrid <code>Ed25519 + ML-DSA-65</code> release signature with HTTPS-only transport and anti-downgrade semver checks.
+        </div>
+        {updateErr && (
+          <div className="banner danger" role="alert">
+            {updateErr}
+          </div>
+        )}
+        {updateInfo && updateInfo.status === "unconfigured" && (
+          <div className="muted" style={{ fontSize: "0.8em" }}>
+            Signed update channel is not configured in this build (you are running v{updateInfo.current_version}).
+          </div>
+        )}
+        {updateInfo && updateInfo.status === "up_to_date" && (
+          <div className="banner" role="status">
+            Verified: you are up to date on v{updateInfo.current_version}.
+          </div>
+        )}
+        {updateInfo && updateInfo.status === "update_available" && (
+          <div className="stack" style={{ gap: "4px", fontSize: "0.82em" }}>
+            <div>
+              <strong>Update available: v{updateInfo.latest_version}</strong>{" "}
+              <span className="trust-pill verified">PQ Signature Verified</span>
+            </div>
+            {updateInfo.release_notes && <div className="muted">{updateInfo.release_notes}</div>}
+            {updateInfo.download_url && (
+              <div className="row-start" style={{ gap: "6px", flexWrap: "wrap" }}>
+                <code style={{ fontSize: "0.75em", wordBreak: "break-all" }}>
+                  {updateInfo.download_url}
+                </code>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => void navigator.clipboard?.writeText(updateInfo.download_url ?? "")}
+                >
+                  Copy URL
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="settings-section">

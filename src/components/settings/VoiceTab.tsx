@@ -6,6 +6,7 @@ import {
   type NativeMediaCapabilitiesDto,
 } from "../../services/nativeMediaBridge";
 import type { DesktopPreferences, InputMode } from "../../types";
+import { formatKeybindFromEvent } from "../../utils/chatFormat";
 import { readAudioProcessingPrefs } from "./settingsHelpers";
 
 interface VoiceTabProps {
@@ -47,7 +48,130 @@ export function VoiceTab({
   const [pttDraft, setPttDraft] = useState(prefs.ptt_binding);
   const [muteDraft, setMuteDraft] = useState(prefs.mute_binding);
   const processing = readAudioProcessingPrefs(prefs.audio_processing);
+  const [recordingBind, setRecordingBind] = useState<"ptt" | "mute" | null>(null);
+  const [micTesting, setMicTesting] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [micTestError, setMicTestError] = useState<string | null>(null);
   const [nativeCaps, setNativeCaps] = useState<NativeMediaCapabilitiesDto | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micCtxRef = useRef<AudioContext | null>(null);
+  const micRafRef = useRef<number | null>(null);
+
+  const stopMicTest = () => {
+    if (micRafRef.current !== null) {
+      cancelAnimationFrame(micRafRef.current);
+      micRafRef.current = null;
+    }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+    }
+    if (micCtxRef.current) {
+      void micCtxRef.current.close().catch(() => {});
+      micCtxRef.current = null;
+    }
+    setMicTesting(false);
+    setMicLevel(0);
+  };
+
+  const startMicTest = async () => {
+    stopMicTest();
+    setMicTestError(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMicTestError("Microphone preview is unavailable in this environment.");
+      return;
+    }
+    try {
+      const audioConstraint: MediaTrackConstraints | boolean =
+        selectedInput && selectedInput !== "Default"
+          ? { deviceId: { exact: selectedInput } }
+          : true;
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+      micStreamRef.current = stream;
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      micCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      setMicTesting(true);
+      const tick = () => {
+        if (!micStreamRef.current) return;
+        analyser.getByteFrequencyData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 1) sum += data[i];
+        const avg = data.length > 0 ? sum / data.length : 0;
+        setMicLevel(Math.min(100, Math.round((avg / 128) * 100)));
+        micRafRef.current = requestAnimationFrame(tick);
+      };
+      micRafRef.current = requestAnimationFrame(tick);
+    } catch (err) {
+      stopMicTest();
+      setMicTestError(err instanceof Error ? err.message : "Could not open selected microphone.");
+    }
+  };
+
+  useEffect(() => {
+    if (!recordingBind) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingBind(null);
+        return;
+      }
+      const combo = formatKeybindFromEvent(e);
+      if (!combo) return;
+      if (recordingBind === "ptt") {
+        setPttDraft(combo);
+        pttLatestRef.current = combo;
+        pttDirtyRef.current = false;
+        onUpdatePrefsRef.current({ ptt_binding: combo });
+      } else {
+        setMuteDraft(combo);
+        muteLatestRef.current = combo;
+        muteDirtyRef.current = false;
+        onUpdatePrefsRef.current({ mute_binding: combo });
+      }
+      setRecordingBind(null);
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 3 || e.button === 4) {
+        e.preventDefault();
+        const combo = `Mouse${e.button + 1}`;
+        if (recordingBind === "ptt") {
+          setPttDraft(combo);
+          pttLatestRef.current = combo;
+          pttDirtyRef.current = false;
+          onUpdatePrefsRef.current({ ptt_binding: combo });
+        } else {
+          setMuteDraft(combo);
+          muteLatestRef.current = combo;
+          muteDirtyRef.current = false;
+          onUpdatePrefsRef.current({ mute_binding: combo });
+        }
+        setRecordingBind(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("mousedown", onMouseDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("mousedown", onMouseDown, true);
+    };
+  }, [recordingBind]);
+
+  useEffect(() => {
+    return () => {
+      stopMicTest();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (micTesting) stopMicTest();
+  }, [selectedInput]);
 
   const pttTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const muteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -207,49 +331,128 @@ export function VoiceTab({
 
           <label className="field">
             <span className="field-label">PTT Binding (e.g. Ctrl+Space, Mouse4)</span>
-            <input
-              type="text"
-              className="input"
-              aria-label="Push-to-talk hotkey binding"
-              placeholder="Unbound"
-              value={pttDraft}
-              onInput={(e) => {
-                const val = (e.target as HTMLInputElement).value;
-                setPttDraft(val);
-                pttLatestRef.current = val;
-                pttDirtyRef.current = true;
-                if (pttTimerRef.current) clearTimeout(pttTimerRef.current);
-                pttTimerRef.current = setTimeout(() => {
-                  pttTimerRef.current = null;
+            <div className="row-start" style={{ gap: "6px" }}>
+              <input
+                type="text"
+                className="input"
+                style={{ flex: 1 }}
+                aria-label="Push-to-talk hotkey binding"
+                placeholder={recordingBind === "ptt" ? "Press key combo (Esc cancels)…" : "Unbound"}
+                value={pttDraft}
+                onInput={(e) => {
+                  const val = (e.target as HTMLInputElement).value;
+                  setPttDraft(val);
+                  pttLatestRef.current = val;
+                  pttDirtyRef.current = true;
+                  if (pttTimerRef.current) clearTimeout(pttTimerRef.current);
+                  pttTimerRef.current = setTimeout(() => {
+                    pttTimerRef.current = null;
+                    pttDirtyRef.current = false;
+                    onUpdatePrefsRef.current({ ptt_binding: val });
+                  }, 250);
+                }}
+              />
+              <button
+                type="button"
+                className={`btn sm${recordingBind === "ptt" ? " primary" : ""}`}
+                onClick={() => setRecordingBind(recordingBind === "ptt" ? null : "ptt")}
+              >
+                {recordingBind === "ptt" ? "Cancel" : "Record"}
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={!pttDraft}
+                onClick={() => {
+                  setPttDraft("");
+                  pttLatestRef.current = "";
                   pttDirtyRef.current = false;
-                  onUpdatePrefsRef.current({ ptt_binding: val });
-                }, 250);
-              }}
-            />
+                  onUpdatePrefsRef.current({ ptt_binding: "" });
+                }}
+              >
+                Clear
+              </button>
+            </div>
           </label>
 
           <label className="field">
             <span className="field-label">Mute Toggle Binding</span>
-            <input
-              type="text"
-              className="input"
-              aria-label="Mute toggle hotkey binding"
-              placeholder="Unbound"
-              value={muteDraft}
-              onInput={(e) => {
-                const val = (e.target as HTMLInputElement).value;
-                setMuteDraft(val);
-                muteLatestRef.current = val;
-                muteDirtyRef.current = true;
-                if (muteTimerRef.current) clearTimeout(muteTimerRef.current);
-                muteTimerRef.current = setTimeout(() => {
-                  muteTimerRef.current = null;
+            <div className="row-start" style={{ gap: "6px" }}>
+              <input
+                type="text"
+                className="input"
+                style={{ flex: 1 }}
+                aria-label="Mute toggle hotkey binding"
+                placeholder={recordingBind === "mute" ? "Press key combo (Esc cancels)…" : "Unbound"}
+                value={muteDraft}
+                onInput={(e) => {
+                  const val = (e.target as HTMLInputElement).value;
+                  setMuteDraft(val);
+                  muteLatestRef.current = val;
+                  muteDirtyRef.current = true;
+                  if (muteTimerRef.current) clearTimeout(muteTimerRef.current);
+                  muteTimerRef.current = setTimeout(() => {
+                    muteTimerRef.current = null;
+                    muteDirtyRef.current = false;
+                    onUpdatePrefsRef.current({ mute_binding: val });
+                  }, 250);
+                }}
+              />
+              <button
+                type="button"
+                className={`btn sm${recordingBind === "mute" ? " primary" : ""}`}
+                onClick={() => setRecordingBind(recordingBind === "mute" ? null : "mute")}
+              >
+                {recordingBind === "mute" ? "Cancel" : "Record"}
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={!muteDraft}
+                onClick={() => {
+                  setMuteDraft("");
+                  muteLatestRef.current = "";
                   muteDirtyRef.current = false;
-                  onUpdatePrefsRef.current({ mute_binding: val });
-                }, 250);
-              }}
-            />
+                  onUpdatePrefsRef.current({ mute_binding: "" });
+                }}
+              >
+                Clear
+              </button>
+            </div>
           </label>
+        </div>
+
+        <div className="stack" style={{ gap: "6px" }}>
+          <div className="row-start" style={{ gap: "8px", alignItems: "center" }}>
+            <button
+              type="button"
+              className={`btn sm${micTesting ? " danger" : ""}`}
+              onClick={() => (micTesting ? stopMicTest() : void startMicTest())}
+            >
+              {micTesting ? "Stop Test" : "Test Mic"}
+            </button>
+            <div
+              aria-label="Microphone level meter"
+              style={{
+                flex: 1,
+                height: "8px",
+                borderRadius: "999px",
+                background: "var(--cf-bg-surface)",
+                border: "1px solid var(--cf-border)",
+                overflow: "hidden",
+              }}
+            >
+              <div
+                style={{
+                  width: `${micLevel}%`,
+                  height: "100%",
+                  background: micLevel > 75 ? "var(--cf-warning)" : "var(--cf-success)",
+                  transition: "width 60ms linear",
+                }}
+              />
+            </div>
+          </div>
+          {micTestError && <div className="muted" style={{ fontSize: "0.78em" }}>{micTestError}</div>}
         </div>
 
         <label className="field">

@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
-import { parseChatMessage, sanitizeUntrustedText, wrapSelection, type FormatNode } from "../utils/chatFormat";
+import {
+  computeVirtualWindow,
+  parseChatMessage,
+  sanitizeUntrustedText,
+  wrapSelection,
+  type FormatNode,
+} from "../utils/chatFormat";
 import { formatByteSize } from "../utils/filename";
 import {
   BRIDGE_ACTIVE_LABEL,
@@ -76,6 +82,12 @@ interface ChatViewProps {
   onDelete: (messageId: string) => Promise<void>;
   onLoadOlder: () => Promise<void>;
   onAttachFile: (file: File) => Promise<void>;
+  onAttachDroppedToken?: (dto: { token: string; filename: string; size_bytes: number; mime_guess?: string; header_b64?: string }) => Promise<void>;
+  mentionMembers?: Array<{ username: string; displayName: string; isBot?: boolean }>;
+  hasBots?: boolean;
+  botNames?: string[];
+  missingHistoricalKeysNotice?: boolean;
+  currentUsername?: string;
   onDownloadAttachment: (meta: AttachmentMeta) => Promise<void>;
   onRequestPreview: (meta: AttachmentMeta) => void;
   onOpenLightbox: (src: string, meta: AttachmentMeta) => void;
@@ -124,6 +136,7 @@ export function renderFormatNodes(
   nodes: FormatNode[],
   customEmojis: Map<string, string>,
   keyPrefix = "n",
+  currentUsername?: string,
 ): ComponentChildren[] {
   return nodes.map((node, idx) => {
     const k = `${keyPrefix}-${idx}`;
@@ -131,11 +144,31 @@ export function renderFormatNodes(
       case "text":
         return <span key={k}>{node.text}</span>;
       case "bold":
-        return <strong key={k}>{renderFormatNodes(node.children, customEmojis, k)}</strong>;
+        return <strong key={k}>{renderFormatNodes(node.children, customEmojis, k, currentUsername)}</strong>;
       case "italic":
-        return <em key={k}>{renderFormatNodes(node.children, customEmojis, k)}</em>;
+        return <em key={k}>{renderFormatNodes(node.children, customEmojis, k, currentUsername)}</em>;
       case "underline":
-        return <u key={k}>{renderFormatNodes(node.children, customEmojis, k)}</u>;
+        return <u key={k}>{renderFormatNodes(node.children, customEmojis, k, currentUsername)}</u>;
+      case "mention": {
+        const isSelf =
+          Boolean(currentUsername) &&
+          node.username.toLowerCase() === currentUsername!.trim().toLowerCase();
+        return (
+          <span
+            key={k}
+            className={`msg-mention${isSelf ? " self" : ""}`}
+            style={{
+              background: "var(--cf-mention-bg)",
+              color: isSelf ? "var(--cf-accent)" : "var(--cf-text-primary)",
+              borderRadius: "4px",
+              padding: "0 4px",
+              fontWeight: isSelf ? 600 : 500,
+            }}
+          >
+            @{node.username}
+          </span>
+        );
+      }
       case "code":
         return (
           <code key={k} className="msg-inline-code">
@@ -199,6 +232,12 @@ export function ChatView({
   onDelete,
   onLoadOlder,
   onAttachFile,
+  onAttachDroppedToken,
+  mentionMembers = [],
+  hasBots = false,
+  botNames = [],
+  missingHistoricalKeysNotice = false,
+  currentUsername,
   onDownloadAttachment,
   onRequestPreview,
   onOpenLightbox,
@@ -221,6 +260,12 @@ export function ChatView({
   const [showEmoji, setShowEmoji] = useState(false);
   const [reactTargetId, setReactTargetId] = useState<string | null>(null);
   const [windowStart, setWindowStart] = useState<number>(Math.max(0, messages.length - MAX_VISIBLE_DOM_ROWS));
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(520);
+  const [isScrolledUp, setIsScrolledUp] = useState(false);
+  const [unreadWhileUp, setUnreadWhileUp] = useState(0);
+  const [dragActive, setDragActive] = useState(false);
+  const [mentionIdx, setMentionIdx] = useState(0);
   const [slashIdx, setSlashIdx] = useState(0);
   const [sending, setSending] = useState(false);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
@@ -229,6 +274,7 @@ export function ChatView({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
+  const prevMsgCountRef = useRef(messages.length);
 
   const jumpToMessage = (targetId: string) => {
     const idx = messages.findIndex((m) => m.message_id === targetId);
@@ -269,19 +315,79 @@ export function ChatView({
   }, [conversation.accountKey, conversation.channelId]);
 
   useEffect(() => {
+    const delta = messages.length - prevMsgCountRef.current;
+    prevMsgCountRef.current = messages.length;
     const el = feedRef.current;
-    const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+    const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     if (nearBottom) {
+      setIsScrolledUp(false);
+      setUnreadWhileUp(0);
       setWindowStart(Math.max(0, messages.length - MAX_VISIBLE_DOM_ROWS));
       requestAnimationFrame(() => {
-        if (feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight;
+        if (feedRef.current) {
+          feedRef.current.scrollTop = feedRef.current.scrollHeight;
+          setScrollTop(feedRef.current.scrollTop);
+          setViewportHeight(feedRef.current.clientHeight || 520);
+        }
       });
+    } else if (delta > 0) {
+      setUnreadWhileUp((n) => n + delta);
     }
   }, [messages.length]);
 
+  // Listen for Tauri native DragDropEvent (`desktop-files-dropped`) for zero-RAM path upload.
+  useEffect(() => {
+    if (!onAttachDroppedToken || typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<Array<{ token: string; filename: string; size_bytes: number; mime_guess?: string; header_b64?: string }>>(
+          "desktop-files-dropped",
+          (ev) => {
+            if (!Array.isArray(ev.payload)) return;
+            for (const item of ev.payload) {
+              if (item?.token) void onAttachDroppedToken(item);
+            }
+          },
+        ),
+      )
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [onAttachDroppedToken]);
+
+  const virtualWin = useMemo(() => {
+    if (messages.length > MAX_VISIBLE_DOM_ROWS && isScrolledUp) {
+      return computeVirtualWindow({
+        totalCount: messages.length,
+        scrollTop,
+        viewportHeight,
+        estimatedRowHeight: 64,
+        maxVisibleRows: MAX_VISIBLE_DOM_ROWS,
+      });
+    }
+    const start = Math.max(0, Math.min(windowStart, Math.max(0, messages.length - MAX_VISIBLE_DOM_ROWS)));
+    const end = Math.min(messages.length, start + MAX_VISIBLE_DOM_ROWS);
+    return {
+      start,
+      end,
+      topSpacerPx: start * 64,
+      bottomSpacerPx: Math.max(0, (messages.length - end) * 64),
+    };
+  }, [messages.length, isScrolledUp, scrollTop, viewportHeight, windowStart]);
+
   const visibleMessages = useMemo(
-    () => messages.slice(windowStart, windowStart + MAX_VISIBLE_DOM_ROWS),
-    [messages, windowStart],
+    () => messages.slice(virtualWin.start, virtualWin.end),
+    [messages, virtualWin.start, virtualWin.end],
   );
 
   // Request missing image previews outside render to avoid request storms.
@@ -301,6 +407,27 @@ export function ChatView({
     () => filterSlashCommands(draft, slashCommands, 8),
     [draft, slashCommands],
   );
+
+  const mentionMatch = useMemo(() => {
+    const m = /(?:^|[\s([{"'])@([a-zA-Z0-9._-]{0,32})$/.exec(draft);
+    return m ? m[1].toLowerCase() : null;
+  }, [draft]);
+
+  const mentionSuggestions = useMemo(() => {
+    if (mentionMatch === null || mentionMembers.length === 0) return [];
+    return mentionMembers
+      .filter(
+        (m) =>
+          m.username.toLowerCase().includes(mentionMatch) ||
+          m.displayName.toLowerCase().includes(mentionMatch),
+      )
+      .slice(0, 6);
+  }, [mentionMatch, mentionMembers]);
+
+  const insertMention = (username: string) => {
+    setDraft((prev) => prev.replace(/@([a-zA-Z0-9._-]{0,32})$/, `@${username} `));
+    textareaRef.current?.focus();
+  };
 
   const byId = useMemo(() => new Map(messages.map((m) => [m.message_id, m])), [messages]);
   const hasVerifyFailure = useMemo(() => messages.some((m) => !m.verified), [messages]);
@@ -367,6 +494,29 @@ export function ChatView({
       applyWrap("__");
       return;
     }
+    if (mentionSuggestions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setMentionIdx((i) => (i + 1) % mentionSuggestions.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setMentionIdx((i) => (i - 1 + mentionSuggestions.length) % mentionSuggestions.length);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        const picked = mentionSuggestions[mentionIdx % mentionSuggestions.length];
+        if (picked) insertMention(picked.username);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setDraft((d) => `${d} `);
+        return;
+      }
+    }
     if (slashSuggestions.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -385,6 +535,26 @@ export function ChatView({
         return;
       }
     }
+    // ArrowUp quick-edit when composer is empty and not currently editing.
+    if (e.key === "ArrowUp" && !draft.trim() && !editingMsg) {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const candidate = messages[i];
+        if (candidate.author_id === currentUserId && candidate.message_type === "default") {
+          const parsed = parseMessageBody(candidate.body_json);
+          if (parsed.body) {
+            e.preventDefault();
+            setEditingMsg(candidate);
+            setReplyTo(null);
+            setDraft(parsed.body);
+            requestAnimationFrame(() => {
+              textareaRef.current?.focus();
+              resizeComposer();
+            });
+            return;
+          }
+        }
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void handleSubmit();
@@ -392,7 +562,46 @@ export function ChatView({
   };
 
   return (
-    <section className="chat-pane" aria-label={conversation.title}>
+    <section
+      className="chat-pane"
+      aria-label={conversation.title}
+      style={{ position: "relative" }}
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes("Files")) {
+          e.preventDefault();
+          setDragActive(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragActive(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragActive(false);
+        const file = e.dataTransfer?.files?.[0];
+        if (file) void onAttachFile(file);
+      }}
+    >
+      {dragActive && (
+        <div
+          style={{
+            position: "absolute",
+            inset: "8px",
+            zIndex: 20,
+            borderRadius: "var(--radius-md)",
+            border: "2px dashed var(--cf-accent)",
+            background: "var(--cf-bg-elevated)",
+            opacity: 0.92,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            fontWeight: 600,
+            pointerEvents: "none",
+          }}
+        >
+          Drop file to encrypt and send
+        </div>
+      )}
       <header className="chat-header">
         <div className="chat-header-left">
           {onToggleSidebar && (
@@ -418,6 +627,18 @@ export function ChatView({
           {headerBadge && (
             <span className={`trust-pill ${headerBadge.kind}`} title={headerBadge.title}>
               {headerBadge.label}
+            </span>
+          )}
+          {(hasBots || botNames.length > 0) && (
+            <span
+              className="trust-pill warning"
+              title={
+                botNames.length > 0
+                  ? `Bots / AI agents present: ${botNames.join(", ")}`
+                  : "One or more bots or AI agents have access to this channel"
+              }
+            >
+              AI Bot Present
             </span>
           )}
         </div>
@@ -485,8 +706,34 @@ export function ChatView({
           <span>One or more messages in this view failed signature verification.</span>
         </div>
       )}
+      {(missingHistoricalKeysNotice || (historyMeta?.missingEpochs?.length ?? 0) > 0) && (
+        <div className="trust-banner" role="status">
+          <span>
+            Some older messages were encrypted before this device joined (missing epoch key
+            {(historyMeta?.missingEpochs?.length ?? 0) > 1 ? "s" : ""}). Approve or sync keys from an existing device, or restore via your recovery backup.
+          </span>
+        </div>
+      )}
 
-      <div ref={feedRef} className="message-feed" role="log" aria-live="polite">
+      <div
+        ref={feedRef}
+        className="message-feed"
+        role="log"
+        aria-live="polite"
+        onScroll={(e) => {
+          const el = e.currentTarget as HTMLDivElement;
+          setScrollTop(el.scrollTop);
+          setViewportHeight(el.clientHeight || 520);
+          const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          setIsScrolledUp(!nearBottom);
+          if (nearBottom) {
+            setUnreadWhileUp(0);
+          }
+        }}
+      >
+        {virtualWin.topSpacerPx > 0 && (
+          <div style={{ height: `${virtualWin.topSpacerPx}px`, flexShrink: 0 }} aria-hidden="true" />
+        )}
         {(historyMeta?.hasMore || windowStart > 0) && (
           <div className="load-older-bar">
             {windowStart > 0 ? (
@@ -589,7 +836,7 @@ export function ChatView({
 
                 {parsed.body && (
                   <div className="msg-body">
-                    {renderFormatNodes(parseChatMessage(parsed.body), customEmojis, msg.message_id)}
+                    {renderFormatNodes(parseChatMessage(parsed.body), customEmojis, msg.message_id, currentUsername)}
                   </div>
                 )}
 
@@ -789,20 +1036,54 @@ export function ChatView({
           );
         })}
 
-        {messages.length > windowStart + MAX_VISIBLE_DOM_ROWS && (
-          <div className="load-older-bar">
+        {virtualWin.bottomSpacerPx > 0 && (
+          <div style={{ height: `${virtualWin.bottomSpacerPx}px`, flexShrink: 0 }} aria-hidden="true" />
+        )}
+
+        {(isScrolledUp || messages.length > virtualWin.end) && (
+          <div className="load-older-bar" style={{ position: "sticky", bottom: "8px", zIndex: 5 }}>
             <button
               type="button"
-              className="btn sm"
-              onClick={() => setWindowStart(Math.max(0, messages.length - MAX_VISIBLE_DOM_ROWS))}
+              className="btn sm primary"
+              onClick={() => {
+                setIsScrolledUp(false);
+                setUnreadWhileUp(0);
+                setWindowStart(Math.max(0, messages.length - MAX_VISIBLE_DOM_ROWS));
+                requestAnimationFrame(() => {
+                  if (feedRef.current) {
+                    feedRef.current.scrollTop = feedRef.current.scrollHeight;
+                    setScrollTop(feedRef.current.scrollTop);
+                  }
+                });
+              }}
             >
-              Jump to latest
+              {unreadWhileUp > 0 ? `Jump to latest (${unreadWhileUp} new)` : "Jump to latest"}
             </button>
           </div>
         )}
       </div>
 
       <div className="composer-wrap">
+        {mentionSuggestions.length > 0 && (
+          <div className="slash-popup" role="listbox" aria-label="Mention suggestions">
+            {mentionSuggestions.map((m, idx) => (
+              <button
+                key={m.username}
+                type="button"
+                role="option"
+                aria-selected={idx === mentionIdx % mentionSuggestions.length}
+                className={`slash-item ${idx === mentionIdx % mentionSuggestions.length ? "active" : ""}`}
+                onClick={() => insertMention(m.username)}
+              >
+                <span>
+                  <strong>@{m.username}</strong>
+                  <span className="muted"> · {m.displayName}</span>
+                </span>
+                {m.isBot && <span className="trust-pill archived">Bot</span>}
+              </button>
+            ))}
+          </div>
+        )}
         {slashSuggestions.length > 0 && (
           <div className="slash-popup" role="listbox" aria-label="Slash commands">
             {slashSuggestions.map((cmd, idx) => (
@@ -942,6 +1223,13 @@ export function ChatView({
               onInput={(e) => {
                 setDraft((e.target as HTMLTextAreaElement).value);
                 resizeComposer();
+              }}
+              onPaste={(e) => {
+                const file = e.clipboardData?.files?.[0];
+                if (file) {
+                  e.preventDefault();
+                  void onAttachFile(file);
+                }
               }}
               onKeyDown={onComposerKeyDown}
             />
