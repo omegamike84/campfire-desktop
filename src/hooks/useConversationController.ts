@@ -115,6 +115,10 @@ export function useConversationController(params: {
       const manager = managerRef.current;
       const acc = manager?.getAccount(accountKey);
       if (!manager || !acc) throw new Error("Account is not connected.");
+      const dm = acc.dms.find((d) => d.channel_id === channelId);
+      if (dm && !dm.is_group && !manager.hasActiveDmRatchet(accountKey, channelId)) {
+        await manager.ensureDmRatchetSession(accountKey, channelId, dm.peer_id ?? undefined).catch(() => {});
+      }
       const { epoch } = await manager.ensureChannelCek(accountKey, channelId);
       const deniable = manager.shouldSendDeniableDm(accountKey, channelId);
       const sent = await acc.client.sendMessage(channelId, text, {

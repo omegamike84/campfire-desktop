@@ -469,7 +469,7 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
 export function createTauriMlkemProvider(): PortableMlkemProvider {
   return {
     async mlkemKeygen() {
-      const kp = await invoke<KeypairDto>("pqc_mlkem_keygen");
+      const kp = await invoke<KeypairDto>("pqc_mlkem_keygen_handle");
       return {
         publicKey: b64Decode(kp.public_key_b64),
         privateKey: b64Decode(kp.private_key_b64),
@@ -491,6 +491,113 @@ export function createTauriMlkemProvider(): PortableMlkemProvider {
           ctB64: b64Encode(ciphertext),
         }),
       );
+    },
+    async x25519Keygen() {
+      const kp = await invoke<KeypairDto>("pqc_x25519_keygen_handle");
+      return {
+        publicKey: b64Decode(kp.public_key_b64),
+        privateKey: b64Decode(kp.private_key_b64),
+      };
+    },
+    async x25519Dh(privateKey, peerPub) {
+      return b64Decode(
+        await invoke<string>("pqc_x25519_dh", {
+          privB64: b64Encode(privateKey),
+          peerPubB64: b64Encode(peerPub),
+        }),
+      );
+    },
+    async spqrDhRatchet(rootKey, localDhPriv, remoteDhPub) {
+      const res = await invoke<{ next_root_key_b64: string; new_chain_key_b64: string }>(
+        "pqc_spqr_dh_ratchet",
+        {
+          rootKeyB64: b64Encode(rootKey),
+          localDhPrivB64: b64Encode(localDhPriv),
+          remoteDhPubB64: b64Encode(remoteDhPub),
+        },
+      );
+      return {
+        nextRootKey: b64Decode(res.next_root_key_b64),
+        newChainKey: b64Decode(res.new_chain_key_b64),
+      };
+    },
+    async spqrPqEncapStep(rootKey, remotePqPub) {
+      const res = await invoke<{
+        kem_ct_b64: string;
+        next_root_key_b64: string;
+        new_chain_key_b64: string;
+      }>("pqc_spqr_pq_encap_step", {
+        rootKeyB64: b64Encode(rootKey),
+        remotePqPubB64: b64Encode(remotePqPub),
+      });
+      return {
+        kemCt: b64Decode(res.kem_ct_b64),
+        nextRootKey: b64Decode(res.next_root_key_b64),
+        newChainKey: b64Decode(res.new_chain_key_b64),
+      };
+    },
+    async spqrPqDecapStep(rootKey, localPqPriv, kemCt) {
+      const res = await invoke<{ next_root_key_b64: string; new_chain_key_b64: string }>(
+        "pqc_spqr_pq_decap_step",
+        {
+          rootKeyB64: b64Encode(rootKey),
+          localPqPrivB64: b64Encode(localPqPriv),
+          kemCtB64: b64Encode(kemCt),
+        },
+      );
+      return {
+        nextRootKey: b64Decode(res.next_root_key_b64),
+        newChainKey: b64Decode(res.new_chain_key_b64),
+      };
+    },
+    async spqrChainStep(chainKey) {
+      const res = await invoke<{ next_chain_key_b64: string; message_key_b64: string }>(
+        "pqc_spqr_chain_step",
+        {
+          chainKeyB64: b64Encode(chainKey),
+        },
+      );
+      return {
+        nextChainKey: b64Decode(res.next_chain_key_b64),
+        messageKey: b64Decode(res.message_key_b64),
+      };
+    },
+    async pqxdhDeriveSkHandle(params) {
+      const h = await invoke<string>("pqc_pqxdh_derive_sk_handle", {
+        dmId: params.dmId,
+        initDeviceId: params.initDeviceId,
+        respDeviceId: params.respDeviceId,
+        spkX25519PrivB64: b64Encode(params.spkX25519Priv),
+        spkMlkemPrivB64: b64Encode(params.spkMlkemPriv),
+        ekX25519PubB64: b64Encode(params.ekX25519Pub),
+        ikX25519PubB64: b64Encode(params.ikX25519Pub),
+        spkKemCtB64: b64Encode(params.spkKemCt),
+        opkX25519PrivB64: params.opkX25519Priv ? b64Encode(params.opkX25519Priv) : null,
+        opkMlkemPrivB64: params.opkMlkemPriv ? b64Encode(params.opkMlkemPriv) : null,
+        opkKemCtB64: params.opkKemCt ? b64Encode(params.opkKemCt) : null,
+      });
+      return b64Decode(h);
+    },
+    async aeadEncrypt(key, nonce, plaintext, aad) {
+      const ct = await invoke<string>("pqc_aead_encrypt", {
+        keyB64: b64Encode(key),
+        nonceB64: b64Encode(nonce),
+        plaintextB64: b64Encode(plaintext),
+        aadB64: b64Encode(aad),
+      });
+      return b64Decode(ct);
+    },
+    async aeadDecrypt(key, nonce, ciphertext, aad) {
+      const pt = await invoke<string>("pqc_aead_decrypt", {
+        keyB64: b64Encode(key),
+        nonceB64: b64Encode(nonce),
+        ciphertextB64: b64Encode(ciphertext),
+        aadB64: b64Encode(aad),
+      });
+      return b64Decode(pt);
+    },
+    async releaseKeyHandle(handle) {
+      await invoke("pqc_key_handle_release", { handleB64: b64Encode(handle) }).catch(() => {});
     },
   };
 }

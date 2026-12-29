@@ -3,6 +3,9 @@ import {
   b64Encode,
   CampfirePortableClient,
   PortableSpqrDoubleRatchet,
+  respondPortablePqxdh,
+  type PortablePrekeyLocalState,
+  type PqxdhInitMetadata,
   PortableTofuMismatchError,
   PortableTofuPinStore,
   utf8Decode,
@@ -273,6 +276,30 @@ export class AccountManager {
       client.importTreekemStates(payload.treekem_states);
     }
     const dmRatchets = this.restoreDmRatchets(client, payload.dm_ratchet_states);
+    client.setPqxdhResponder(async (channelId, pqxdhInit) => {
+      const accKey = makeAccountKey(payload.server_url, payload.username);
+      const liveAcc = this.accounts.get(accKey);
+      const pkState = (liveAcc?.payload.prekey_state ?? payload.prekey_state) as
+        | PortablePrekeyLocalState
+        | undefined;
+      if (!pkState || !pkState.spk_x25519_priv_b64 || !pkState.spk_mlkem_priv_b64) {
+        return null;
+      }
+      const { ratchet, consumedOpkId } = await respondPortablePqxdh({
+        dmId: channelId,
+        localPrekeyState: pkState,
+        pqxdhInit: pqxdhInit as PqxdhInitMetadata,
+        mlkem: this.mlkem,
+      });
+      const normCid = channelId.trim().toLowerCase();
+      (liveAcc?.dmRatchets ?? dmRatchets).set(normCid, ratchet);
+      // Persist deleted OPK & new responder ratchet immediately so replays cannot succeed.
+      void this.persistAccount(accKey).catch(() => {});
+      if (consumedOpkId !== null) {
+        void this.replenishPrekeysIfLow(accKey).catch(() => {});
+      }
+      return ratchet;
+    });
     return { client, dmRatchets };
   }
 
@@ -804,13 +831,37 @@ export class AccountManager {
   async ensureDmRatchetSession(
     accountKey: string,
     channelId: string,
-    _peerUserId?: string,
+    peerUserId?: string,
   ): Promise<boolean> {
     const acc = this.accounts.get(accountKey);
     if (!acc || !acc.enabled) return false;
     const normCid = channelId.trim().toLowerCase();
-    // Phase 20 R1 wires the two-sided pqxdh_init handshake; never burn peer OPKs prematurely.
-    return acc.dmRatchets.has(normCid);
+    if (acc.dmRatchets.has(normCid)) return true;
+    const dm = acc.dms.find((d) => d.channel_id.trim().toLowerCase() === normCid);
+    if (!dm || dm.is_group) return false;
+    const targetUserId = (peerUserId || dm.peer_id || "").trim();
+    if (!targetUserId) return false;
+    try {
+      const claimed = await acc.client.claimUserPrekeys(targetUserId);
+      const bundle = Array.isArray(claimed)
+        ? claimed[0]
+        : (claimed as { device_id?: string; bundles?: Record<string, any>[] } | null)?.bundles?.[0] ??
+          claimed;
+      if (!bundle || typeof bundle !== "object" || !bundle.device_id) {
+        return false;
+      }
+      const { ratchet } = await acc.client.initiateDmRatchetFromPrekeyBundle(
+        channelId,
+        targetUserId,
+        bundle as Record<string, any>,
+        this.mlkem,
+      );
+      acc.dmRatchets.set(normCid, ratchet);
+      await this.persistAccount(accountKey);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async cacheDeviceLabel(accountKey: string, deviceId: string, label: string): Promise<void> {
