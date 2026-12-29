@@ -62,6 +62,11 @@ export const REACHABILITY_OPTIONS: readonly ReachabilityOption[] = Object.freeze
     description: "Members of servers your home server trusts can message you.",
   },
   {
+    value: "constellation_servers",
+    label: "Constellation & trusted servers",
+    description: "Members of peered servers and shared Constellation mesh communities can reach you.",
+  },
+  {
     value: "message_requests",
     label: "Anyone (as message requests)",
     description: "New senders land in requests so you can accept or ignore them.",

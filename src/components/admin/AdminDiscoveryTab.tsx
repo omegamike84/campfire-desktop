@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
-import type { CampfirePortableClient } from "@campfire/sdk/browser";
+import type { CampfirePortableClient, ConstellationHub } from "@campfire/sdk/browser";
 import { formatAdminError } from "./adminHelpers";
 import { AdminBanner, AdminSection, actionGroupStyle, inlineListStyle } from "./adminShared";
 
@@ -18,6 +18,8 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
   const [publicLink, setPublicLink] = useState("");
   const [cachedCards, setCachedCards] = useState(0);
   const [listedChannels, setListedChannels] = useState(0);
+  const [hubs, setHubs] = useState<ConstellationHub[]>([]);
+  const [newHubUrl, setNewHubUrl] = useState("");
 
   const [cardPreview, setCardPreview] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -29,7 +31,10 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
     setLoading(true);
     setError(null);
     try {
-      const s = await client.getAdminDiscoverySettings();
+      const [s, hubRows] = await Promise.all([
+        client.getAdminDiscoverySettings(),
+        client.listConstellationHubs().catch(() => []),
+      ]);
       setNexusUrl(typeof s.nexus_url === "string" ? s.nexus_url : "");
       setListPublicly(Boolean(s.nexus_list_publicly));
       setGossipEnabled(Boolean(s.discovery_gossip_enabled));
@@ -39,6 +44,7 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
       setPublicLink(typeof s.discovery_public_link === "string" ? s.discovery_public_link : "");
       setCachedCards(Number(s.cached_card_count ?? 0));
       setListedChannels(Number(s.listed_channel_count ?? 0));
+      setHubs(Array.isArray(hubRows) ? (hubRows as ConstellationHub[]) : []);
     } catch (err) {
       setError(formatAdminError(err));
     } finally {
@@ -119,6 +125,71 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
     try {
       const card = await client.getServerCard();
       setCardPreview(JSON.stringify(card, null, 2));
+    } catch (err) {
+      setError(formatAdminError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddHub = async (e: Event) => {
+    e.preventDefault();
+    if (!newHubUrl.trim()) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await client.addConstellationHub({ nexus_url: newHubUrl.trim() });
+      setNewHubUrl("");
+      setNotice("Constellation hub added (all 3 toggles default OFF).");
+      await loadAll();
+    } catch (err) {
+      setError(formatAdminError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleHub = async (
+    hubId: string,
+    patch: { send_telemetry?: boolean; list_publicly?: boolean; enable_constellation_dms?: boolean },
+  ) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await client.updateConstellationHub(hubId, patch);
+      await loadAll();
+    } catch (err) {
+      setError(formatAdminError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteHub = async (hubId: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await client.deleteConstellationHub(hubId);
+      setNotice("Constellation hub removed.");
+      await loadAll();
+    } catch (err) {
+      setError(formatAdminError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncHubs = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await client.syncConstellationHubs();
+      setNotice(
+        `Constellation sync: ${res.synced ?? 0} synced, ${res.failed_over ?? 0} failed over, ${res.failed_back ?? 0} failed back.`,
+      );
+      await loadAll();
     } catch (err) {
       setError(formatAdminError(err));
     } finally {
@@ -231,6 +302,138 @@ export function AdminDiscoveryTab({ client, onToast }: AdminDiscoveryTabProps) {
             </button>
           </div>
         </form>
+      </AdminSection>
+
+      <AdminSection
+        title="Constellation Supernode Hubs"
+        subtitle={`${hubs.length}/5 configured hubs · independent opt-in per Nexus`}
+        action={
+          <button
+            type="button"
+            className="btn sm"
+            disabled={busy || hubs.length === 0}
+            onClick={() => void handleSyncHubs()}
+          >
+            Sync hubs
+          </button>
+        }
+      >
+        <form onSubmit={handleAddHub} style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+          <input
+            type="text"
+            value={newHubUrl}
+            onInput={(e) => setNewHubUrl((e.target as HTMLInputElement).value)}
+            placeholder="https://nexus-2.example.org"
+            aria-label="Constellation hub URL"
+            style={{ flex: "1 1 260px" }}
+            disabled={busy || hubs.length >= 5}
+          />
+          <button type="submit" className="btn primary sm" disabled={busy || hubs.length >= 5}>
+            Add hub
+          </button>
+        </form>
+        {hubs.length === 0 ? (
+          <div className="muted" style={{ fontSize: "0.86em" }}>
+            No Constellation hubs configured. Add up to 5 Nexus supernodes for cross-server DMs and auto-failover.
+          </div>
+        ) : (
+          <div style={{ display: "grid", gap: "10px" }}>
+            {hubs.map((hub) => {
+              const fpShort = hub.nexus_id ? `${hub.nexus_id.slice(0, 12)}…` : "Unpinned";
+              const onFailover = Boolean(hub.active_failover_url);
+              return (
+                <div
+                  key={hub.id}
+                  style={{
+                    padding: "10px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px solid var(--cf-border)",
+                    background: "var(--cf-surface-raised)",
+                    display: "grid",
+                    gap: "6px",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+                      <strong>{hub.nexus_url}</strong>
+                      <span className="muted" style={{ fontSize: "0.8em" }}>{fpShort}</span>
+                      <span
+                        className="muted"
+                        style={{
+                          fontSize: "0.78em",
+                          padding: "2px 6px",
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--cf-border)",
+                        }}
+                      >
+                        {onFailover ? `Failover: ${hub.active_failover_url}` : "Primary active"}
+                      </span>
+                      <span className="muted" style={{ fontSize: "0.78em" }}>
+                        {hub.endorsed_mesh_peers_count} endorsed peers
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={busy}
+                      onClick={() => void handleDeleteHub(hub.id)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                  <div style={{ display: "flex", gap: "14px", flexWrap: "wrap", fontSize: "0.84em" }}>
+                    <label style={{ display: "flex", alignItems: "center", gap: "5px" }}>
+                      <input
+                        type="checkbox"
+                        checked={hub.send_telemetry}
+                        disabled={busy}
+                        onChange={(e) =>
+                          void handleToggleHub(hub.id, {
+                            send_telemetry: (e.target as HTMLInputElement).checked,
+                          })
+                        }
+                      />
+                      Telemetry
+                    </label>
+                    <label style={{ display: "flex", alignItems: "center", gap: "5px" }}>
+                      <input
+                        type="checkbox"
+                        checked={hub.list_publicly}
+                        disabled={busy}
+                        onChange={(e) =>
+                          void handleToggleHub(hub.id, {
+                            list_publicly: (e.target as HTMLInputElement).checked,
+                          })
+                        }
+                      />
+                      Public Directory
+                    </label>
+                    <label style={{ display: "flex", alignItems: "center", gap: "5px" }}>
+                      <input
+                        type="checkbox"
+                        checked={hub.enable_constellation_dms}
+                        disabled={busy}
+                        onChange={(e) =>
+                          void handleToggleHub(hub.id, {
+                            enable_constellation_dms: (e.target as HTMLInputElement).checked,
+                          })
+                        }
+                      />
+                      Constellation DMs
+                    </label>
+                  </div>
+                  {(hub.voucher_expires_at || hub.last_error) && (
+                    <div className="muted" style={{ fontSize: "0.78em" }}>
+                      {hub.voucher_expires_at ? `Voucher expires: ${hub.voucher_expires_at}` : ""}
+                      {hub.voucher_expires_at && hub.last_error ? " · " : ""}
+                      {hub.last_error ? `Status: ${hub.last_error}` : ""}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </AdminSection>
 
       <AdminSection

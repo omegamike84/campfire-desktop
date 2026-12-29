@@ -94,6 +94,7 @@ function formatOutboxStatus(status: string): string {
 export function AdminFederationTab({ client, channels, onConfirm, onToast }: AdminFederationTabProps) {
   const [fedEnabled, setFedEnabled] = useState(true);
   const [dmPolicy, setDmPolicy] = useState("peered_only");
+  const [allowContactCardDms, setAllowContactCardDms] = useState(false);
   const [peers, setPeers] = useState<PeerRow[]>([]);
   const [rules, setRules] = useState<DomainRuleRow[]>([]);
   const [outbox, setOutbox] = useState<OutboxRow[]>([]);
@@ -140,6 +141,7 @@ export function AdminFederationTab({ client, channels, onConfirm, onToast }: Adm
       ]);
       setFedEnabled(Boolean(settingsRes.federation_enabled));
       setDmPolicy(String(settingsRes.dm_federation_policy ?? "peered_only"));
+      setAllowContactCardDms(Boolean(settingsRes.allow_contact_card_dms));
       setPeers(Array.isArray(peersRes) ? (peersRes as PeerRow[]) : []);
       setRules(Array.isArray(rulesRes) ? (rulesRes as DomainRuleRow[]) : []);
       setOutbox(Array.isArray(outboxRes) ? (outboxRes as OutboxRow[]) : []);
@@ -187,6 +189,7 @@ export function AdminFederationTab({ client, channels, onConfirm, onToast }: Adm
       await client.updateAdminFederationSettings({
         federation_enabled: fedEnabled,
         dm_federation_policy: dmPolicy,
+        allow_contact_card_dms: allowContactCardDms,
       });
       const msg = "Federation policy saved.";
       setNotice(msg);
@@ -452,9 +455,18 @@ export function AdminFederationTab({ client, channels, onConfirm, onToast }: Adm
               >
                 <option value="local_only">Disabled (local members only)</option>
                 <option value="peered_only">Approved peers only</option>
+                <option value="constellation">Constellation mesh &amp; approved peers</option>
                 <option value="open">Open to any verified server</option>
               </select>
             </div>
+            <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.86em" }}>
+              <input
+                type="checkbox"
+                checked={allowContactCardDms}
+                onChange={(e) => setAllowContactCardDms((e.target as HTMLInputElement).checked)}
+              />
+              Allow zero-supernode PQ Contact Card DMs
+            </label>
             <button type="submit" className="btn primary sm" disabled={busy}>
               Save policy
             </button>

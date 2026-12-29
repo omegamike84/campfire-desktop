@@ -1,4 +1,11 @@
-import { b64Decode, b64Encode, hexEncode, randomUuid, utf8Decode } from "@campfire/sdk/browser";
+import {
+  b64Decode,
+  b64Encode,
+  hexEncode,
+  randomUuid,
+  selectSafeIceConfig,
+  utf8Decode,
+} from "@campfire/sdk/browser";
 import {
   p2pRecvAbort,
   p2pRecvFinalizeToSave,
@@ -311,7 +318,14 @@ export class P2pTransferManager {
     const sha384 = await hashFileSha384Sliced(acc, file);
 
     const iceServers = await acc.client.getIceServers().catch(() => []);
-    const pc = new RTCPeerConnection({ iceServers: iceServers as RTCIceServer[] });
+    const dmMeta = acc.dms.find((d) => d.dm_id === dmId || d.channel_id === dmId);
+    const iceSel = selectSafeIceConfig(iceServers as any[], dmMeta);
+    if (iceSel.mode === "blocked_no_turn" || !iceSel.rtcConfig) {
+      throw new Error(
+        "Direct P2P file transfer is disabled on non-peered DMs without a TURN relay to protect your IP. Send as an encrypted attachment instead.",
+      );
+    }
+    const pc = new RTCPeerConnection(iceSel.rtcConfig as RTCConfiguration);
     let tx: ActiveTransfer | undefined;
     try {
       const dc = pc.createDataChannel("campfire-p2p-file-v1", { ordered: true });
@@ -462,7 +476,15 @@ export class P2pTransferManager {
       throw new Error("Invalid P2P file key length (expected 32 bytes)");
     }
     const iceServers = await acc.client.getIceServers().catch(() => []);
-    const pc = new RTCPeerConnection({ iceServers: iceServers as RTCIceServer[] });
+    const dmMeta = acc.dms.find((d) => d.dm_id === offer.dmId || d.channel_id === offer.dmId);
+    const iceSel = selectSafeIceConfig(iceServers as any[], dmMeta);
+    if (iceSel.mode === "blocked_no_turn" || !iceSel.rtcConfig) {
+      fileKey.fill(0);
+      throw new Error(
+        "Direct P2P file receive is disabled on non-peered DMs without a TURN relay to protect your IP. Ask the sender to use an encrypted attachment instead.",
+      );
+    }
+    const pc = new RTCPeerConnection(iceSel.rtcConfig as RTCConfiguration);
     const diskStreaming = isTauriRuntime();
     let tx: ActiveTransfer;
     try {

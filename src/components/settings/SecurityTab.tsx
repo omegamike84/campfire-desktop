@@ -210,6 +210,7 @@ export function SecurityTab({
         if (
           tier === "friends_only" ||
           tier === "peered_servers" ||
+          tier === "constellation_servers" ||
           tier === "message_requests" ||
           tier === "contact_card_only"
         ) {
