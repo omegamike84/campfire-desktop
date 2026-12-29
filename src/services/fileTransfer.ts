@@ -3,7 +3,10 @@ import { sanitizeUntrustedText } from "../utils/chatFormat.ts";
 import { sanitizeDownloadFilename } from "../utils/filename.ts";
 import {
   streamDownloadAndDecryptAttachment,
+  streamDownloadAndDecryptAttachmentToPath,
   streamEncryptAndUploadAttachment,
+  streamEncryptAndUploadAttachmentFromPath,
+  type PickedFileEntry,
 } from "../sdk/tauriAdapters.ts";
 import type { AccountRuntimeState } from "./accountManager";
 import type { AttachmentMeta } from "../types";
@@ -348,11 +351,85 @@ export class AttachmentCache {
     }
   }
 
+  /**
+   * Zero-RAM capability-gated upload: Rust reads, pads, encrypts, and streams the
+   * file directly from disk over PQ-TLS 1.3 without loading bytes into WebView RAM.
+   */
+  async uploadEncryptedAttachmentFromToken(
+    acc: AccountRuntimeState,
+    channelId: string,
+    picked: PickedFileEntry,
+  ): Promise<{ suggestP2p: boolean; meta?: AttachmentMeta }> {
+    const cap = acc.payload.max_upload_bytes ?? 25 * 1024 * 1024;
+    if (picked.size_bytes > cap) {
+      return { suggestP2p: true };
+    }
+    const attachmentId = randomUuid();
+    const baseUrl = acc.client.baseUrl.replace(/\/+$/, "");
+    const up = await streamEncryptAndUploadAttachmentFromPath({
+      fileToken: picked.token,
+      url: `${baseUrl}/api/v1/channels/${encodeURIComponent(channelId)}/attachments`,
+      authHeader: authHeaderFor(acc),
+      channelId,
+      attachmentId,
+      isPreview: false,
+      pad: true,
+    });
+    if (up.status < 200 || up.status >= 300) {
+      up.fileKey.fill(0);
+      throw new Error(`Attachment upload failed (HTTP ${up.status})`);
+    }
+    let resolvedAttachmentId = attachmentId;
+    try {
+      const parsed = JSON.parse(up.serverBody) as {
+        attachment_id?: string | number;
+        id?: string | number;
+      };
+      const candidate = parsed.attachment_id ?? parsed.id;
+      if (candidate !== undefined && candidate !== null && String(candidate).trim() !== "") {
+        resolvedAttachmentId = String(candidate);
+      }
+    } catch {
+      resolvedAttachmentId = up.attachmentId || attachmentId;
+    }
+    try {
+      const meta: AttachmentMeta = {
+        attachment_id: resolvedAttachmentId,
+        filename: sanitizeUntrustedText(picked.filename).trim().slice(0, 128) || "attachment.bin",
+        mime_type: picked.mime_guess || "application/octet-stream",
+        size_bytes: picked.size_bytes,
+        file_key_b64: b64Encode(up.fileKey),
+        nonce_b64: b64Encode(up.nonce),
+        sha384_hex: up.sha384Hex,
+        pad_v: up.padV || 1,
+      };
+      return { suggestP2p: false, meta };
+    } finally {
+      up.fileKey.fill(0);
+    }
+  }
+
   async downloadAndSave(
     acc: AccountRuntimeState,
     channelId: string,
     meta: AttachmentMeta,
   ): Promise<void> {
+    if (isTauriRuntime() && acc.client.baseUrl) {
+      const baseUrl = acc.client.baseUrl.replace(/\/+$/, "");
+      await streamDownloadAndDecryptAttachmentToPath({
+        url: `${baseUrl}/api/v1/attachments/${encodeURIComponent(meta.attachment_id)}`,
+        authHeader: authHeaderFor(acc),
+        channelId,
+        attachmentId: meta.attachment_id,
+        fileKeyB64: meta.file_key_b64,
+        nonceB64: meta.nonce_b64,
+        isPreview: false,
+        expectedSha384Hex: meta.sha384_hex,
+        padV: meta.pad_v ?? 0,
+        suggestedFilename: sanitizeDownloadFilename(meta.filename),
+      });
+      return;
+    }
     let plain = this.blobs.get(meta.attachment_id);
     if (!plain) {
       if (isTauriRuntime() && acc.client.baseUrl) {

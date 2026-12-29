@@ -56,9 +56,10 @@ interface MediaStageProps {
   onCloseStage?: () => void;
 }
 
+const STREAM_POPOUT_CHANNEL = "campfire-desktop-stream-popout-v1";
 const STREAM_POPOUT_MAX_WIDTH = 960;
 const STREAM_POPOUT_MAX_BYTES = 512 * 1024;
-const STREAM_POPOUT_INTERVAL_MS = 250;
+const STREAM_POPOUT_INTERVAL_MS = 50; // 20 FPS async non-overlapping capture
 
 function formatMediaStatus(status: MediaState["status"]): string {
   switch (status) {
@@ -156,6 +157,7 @@ export function MediaStage({
   );
   const screenVideosRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const offscreenRef = useRef<OffscreenCanvas | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -212,41 +214,99 @@ export function MediaStage({
     };
   }, [volumePopover, showDevices]);
 
-  // Capture throttled, bounded JPEG frames for any active stream pop-out window.
+  // Capture async non-overlapping JPEG Blobs for stream pop-outs (20 FPS over BroadcastChannel).
   useEffect(() => {
-    if (!onPopoutFrame || streamPopoutIdentities.length === 0) return;
+    if (streamPopoutIdentities.length === 0) return;
+    const bc =
+      typeof BroadcastChannel !== "undefined"
+        ? new BroadcastChannel(STREAM_POPOUT_CHANNEL)
+        : null;
+    if (!bc && !onPopoutFrame) return;
+
+    let cancelled = false;
+    let encoding = false;
+
+    const encodeBlobAsync = async (video: HTMLVideoElement, w: number, h: number): Promise<Blob | null> => {
+      if (typeof OffscreenCanvas !== "undefined") {
+        let off = offscreenRef.current;
+        if (!off || off.width !== w || off.height !== h) {
+          off = new OffscreenCanvas(w, h);
+          offscreenRef.current = off;
+        }
+        const ctx = off.getContext("2d");
+        if (!ctx) return null;
+        ctx.drawImage(video, 0, 0, w, h);
+        return off.convertToBlob({ type: "image/jpeg", quality: 0.72 });
+      }
+      let canvas = captureCanvasRef.current;
+      if (!canvas) {
+        canvas = document.createElement("canvas");
+        captureCanvasRef.current = canvas;
+      }
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== h) canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(video, 0, 0, w, h);
+      return new Promise<Blob | null>((resolve) =>
+        canvas!.toBlob(resolve, "image/jpeg", 0.72),
+      );
+    };
+
     const timer = window.setInterval(() => {
-      for (const id of streamPopoutIdentities) {
-        const video = screenVideosRef.current.get(id);
-        const tile = state.participants.find((p) => p.identity === id && p.screenSharing);
-        if (!video || !tile || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
-          continue;
-        }
-        const scale = Math.min(1, STREAM_POPOUT_MAX_WIDTH / video.videoWidth);
-        const w = Math.max(1, Math.round(video.videoWidth * scale));
-        const h = Math.max(1, Math.round(video.videoHeight * scale));
-        let canvas = captureCanvasRef.current;
-        if (!canvas) {
-          canvas = document.createElement("canvas");
-          captureCanvasRef.current = canvas;
-        }
-        if (canvas.width !== w) canvas.width = w;
-        if (canvas.height !== h) canvas.height = h;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) continue;
+      if (encoding || cancelled) return;
+      encoding = true;
+      void (async () => {
         try {
-          ctx.drawImage(video, 0, 0, w, h);
-          const dataUrl = canvas.toDataURL("image/jpeg", 0.7);
-          if (dataUrl.length <= STREAM_POPOUT_MAX_BYTES) {
-            onPopoutFrame(id, tile.name, dataUrl);
+          for (const id of streamPopoutIdentities) {
+            if (cancelled) break;
+            const video = screenVideosRef.current.get(id);
+            const tile = state.participants.find((p) => p.identity === id && p.screenSharing);
+            if (!video || !tile || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+              continue;
+            }
+            const scale = Math.min(1, STREAM_POPOUT_MAX_WIDTH / video.videoWidth);
+            const w = Math.max(1, Math.round(video.videoWidth * scale));
+            const h = Math.max(1, Math.round(video.videoHeight * scale));
+            const blob = await encodeBlobAsync(video, w, h);
+            if (!blob || cancelled) continue;
+            if (bc && state.accountKey && state.channelId) {
+              bc.postMessage({
+                type: "frame",
+                accountKey: state.accountKey,
+                channelId: state.channelId,
+                streamerIdentity: id,
+                streamerName: tile.name,
+                e2eeActive: state.e2eeActive,
+                active: true,
+                blob,
+              });
+            } else if (onPopoutFrame && blob.size <= STREAM_POPOUT_MAX_BYTES) {
+              const reader = new FileReader();
+              const dataUrl = await new Promise<string | null>((resolve) => {
+                reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
+                reader.onerror = () => resolve(null);
+                reader.readAsDataURL(blob);
+              });
+              if (dataUrl && !cancelled && dataUrl.length <= STREAM_POPOUT_MAX_BYTES) {
+                onPopoutFrame(id, tile.name, dataUrl);
+              }
+            }
           }
         } catch {
-          // ignore tainted/transient frame error
+          // ignore transient/tainted frame error
+        } finally {
+          encoding = false;
         }
-      }
+      })();
     }, STREAM_POPOUT_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [onPopoutFrame, streamPopoutIdentities, state.participants]);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      bc?.close();
+    };
+  }, [onPopoutFrame, streamPopoutIdentities, state.participants, state.accountKey, state.channelId, state.e2eeActive]);
 
   const participants = state.participants.slice(0, 16);
   const gridCols =

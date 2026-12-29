@@ -9,6 +9,8 @@ import { formatByteSize } from "../utils/filename";
 import { formatMessageTime, parseMessageBody, renderFormatNodes } from "./ChatView";
 import { IconLock, IconSend, IconVideo } from "./Icons";
 
+export const STREAM_POPOUT_CHANNEL = "campfire-desktop-stream-popout-v1";
+
 interface StreamPopoutPayload {
   accountKey: string;
   channelId: string;
@@ -18,6 +20,17 @@ interface StreamPopoutPayload {
   e2eeActive?: boolean;
   frameDataUrl?: string | null;
   active: boolean;
+}
+
+interface StreamBroadcastFrame {
+  type: "frame";
+  accountKey: string;
+  channelId: string;
+  streamerIdentity?: string | null;
+  streamerName?: string | null;
+  e2eeActive?: boolean;
+  active: boolean;
+  blob: Blob;
 }
 
 const SAFE_FRAME_RE = /^data:image\/(png|jpeg|webp);base64,/i;
@@ -33,11 +46,14 @@ export function PopoutApp() {
 
   const [messages, setMessages] = useState<CachedMessage[]>([]);
   const [streamInfo, setStreamInfo] = useState<StreamPopoutPayload | null>(null);
+  const [hasBroadcastFrame, setHasBroadcastFrame] = useState(false);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
+  const streamCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastBitmapRef = useRef<ImageBitmap | null>(null);
 
   useEffect(() => {
     const theme = loadThemeState();
@@ -56,12 +72,66 @@ export function PopoutApp() {
     let unlistenStream: (() => void) | undefined;
 
     if (isStream) {
+      let bc: BroadcastChannel | null = null;
+      if (typeof BroadcastChannel !== "undefined") {
+        bc = new BroadcastChannel(STREAM_POPOUT_CHANNEL);
+        bc.onmessage = (ev: MessageEvent<StreamBroadcastFrame>) => {
+          const msg = ev.data;
+          if (!msg || msg.type !== "frame") return;
+          if (
+            msg.accountKey !== accountKey ||
+            msg.channelId !== channelId ||
+            (streamerIdentity && msg.streamerIdentity && msg.streamerIdentity !== streamerIdentity)
+          ) {
+            return;
+          }
+          if (!msg.active || !(msg.blob instanceof Blob)) {
+            setHasBroadcastFrame(false);
+            setStreamInfo((prev) => (prev ? { ...prev, active: msg.active } : null));
+            return;
+          }
+          setHasBroadcastFrame(true);
+          setStreamInfo((prev) => ({
+            accountKey: msg.accountKey,
+            channelId: msg.channelId,
+            streamerIdentity: msg.streamerIdentity,
+            title: prev?.title || title,
+            streamerName: sanitizeSingleLineText(msg.streamerName || prev?.streamerName || ""),
+            e2eeActive: msg.e2eeActive ?? prev?.e2eeActive ?? true,
+            active: true,
+            frameDataUrl: null,
+          }));
+          if (typeof createImageBitmap === "function") {
+            void createImageBitmap(msg.blob)
+              .then((bmp) => {
+                if (cancelled) {
+                  bmp.close();
+                  return;
+                }
+                const canvas = streamCanvasRef.current;
+                if (!canvas) {
+                  bmp.close();
+                  return;
+                }
+                if (canvas.width !== bmp.width) canvas.width = bmp.width;
+                if (canvas.height !== bmp.height) canvas.height = bmp.height;
+                const ctx = canvas.getContext("2d");
+                if (ctx) ctx.drawImage(bmp, 0, 0);
+                lastBitmapRef.current?.close();
+                lastBitmapRef.current = bmp;
+              })
+              .catch(() => {});
+          }
+        };
+      }
+
       void listen<StreamPopoutPayload>("popout-stream-sync", (ev) => {
         if (
           ev.payload.accountKey === accountKey &&
           ev.payload.channelId === channelId &&
           (!streamerIdentity || !ev.payload.streamerIdentity || ev.payload.streamerIdentity === streamerIdentity)
         ) {
+          if (!ev.payload.active) setHasBroadcastFrame(false);
           setStreamInfo((prev) => ({
             ...ev.payload,
             title: sanitizeSingleLineText(ev.payload.title || prev?.title || title) || title,
@@ -83,6 +153,13 @@ export function PopoutApp() {
         unlistenStream = fn;
         void invoke("popout_request_sync").catch((err) => setError(String(err)));
       });
+      return () => {
+        cancelled = true;
+        unlistenStream?.();
+        bc?.close();
+        lastBitmapRef.current?.close();
+        lastBitmapRef.current = null;
+      };
     } else {
       void listen<{ accountKey: string; channelId: string; messages: CachedMessage[] }>(
         "popout-sync",
@@ -133,7 +210,13 @@ export function PopoutApp() {
           )}
         </header>
         <div className="stream-popout-body">
-          {streamInfo?.active !== false && streamInfo?.frameDataUrl ? (
+          {streamInfo?.active !== false && hasBroadcastFrame ? (
+            <canvas
+              ref={streamCanvasRef}
+              className="stream-popout-img"
+              aria-label={`${streamInfo?.streamerName || "Remote"} screen share`}
+            />
+          ) : streamInfo?.active !== false && streamInfo?.frameDataUrl ? (
             <img
               className="stream-popout-img"
               src={streamInfo.frameDataUrl}

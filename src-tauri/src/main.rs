@@ -5,16 +5,19 @@ mod windows;
 
 pub(crate) use campfire_tauri_core::require_main_window;
 use campfire_tauri_core::{
-    audio, autostart, hotkeys, install_pq_tls_provider, media, net, pqc, proxy, steam, store,
+    audio, autostart, fs_stream, hotkeys, install_pq_tls_provider, media, net, pqc, proxy, steam,
+    store,
 };
 use autostart::{AutostartConfig, AutostartState};
+use fs_stream::{ApprovedFilePathsState, P2pStreamState};
 use hotkeys::HotkeyState;
 use net::NetState;
+use pqc::KeyHandleRegistry;
 use proxy::ProxyState;
 use std::sync::atomic::Ordering;
 use store::{StoreConfig, StoreState};
 use tauri::webview::{PermissionKind, PermissionResponse};
-use tauri::{Manager, WindowEvent};
+use tauri::{DragDropEvent, Emitter, Manager, WindowEvent};
 use tray::TrayState;
 
 #[tauri::command]
@@ -67,6 +70,9 @@ fn main() {
         .manage(NetState::default())
         .manage(ProxyState::default())
         .manage(StoreState::default())
+        .manage(KeyHandleRegistry::default())
+        .manage(ApprovedFilePathsState::default())
+        .manage(P2pStreamState::default())
         .manage(AutostartState::new(AutostartConfig::desktop()))
         .manage(HotkeyState::default())
         .manage(media::NativeMediaState::default())
@@ -88,11 +94,37 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if window.label() != "main" {
-                if matches!(event, WindowEvent::Destroyed) {
+                if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                let approved = window.app_handle().state::<ApprovedFilePathsState>();
+                let mut picked = Vec::new();
+                for path in paths {
+                    if let Ok(dto) = approved.register_read_path(path.clone(), Some(256 * 1024 * 1024)) {
+                        picked.push(dto);
+                    }
+                }
+                if !picked.is_empty() {
+                    let _ = window.app_handle().emit_to("main", "desktop-files-dropped", picked);
+                }
+                return;
+            }
+            if matches!(event, WindowEvent::Destroyed) {
                     let scope_state = window
                         .app_handle()
                         .state::<campfire_tauri_core::store::PopoutScopeState>();
                     scope_state.unregister(window.label());
+                }
+                return;
+            }
+            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                let approved = window.app_handle().state::<ApprovedFilePathsState>();
+                let mut picked = Vec::new();
+                for path in paths {
+                    if let Ok(dto) = approved.register_read_path(path.clone(), Some(256 * 1024 * 1024)) {
+                        picked.push(dto);
+                    }
+                }
+                if !picked.is_empty() {
+                    let _ = window.app_handle().emit_to("main", "desktop-files-dropped", picked);
                 }
                 return;
             }
@@ -134,8 +166,13 @@ fn main() {
             pqc::pqc_aead_encrypt,
             pqc::pqc_aead_decrypt,
             pqc::pqc_sig_keygen,
+            pqc::pqc_sig_keygen_handle,
             pqc::pqc_sig_public_from_private,
             pqc::pqc_kem_keygen,
+            pqc::pqc_kem_keygen_handle,
+            pqc::pqc_random_cek_handle,
+            pqc::pqc_key_handle_release,
+            pqc::pqc_key_handle_clear_all,
             pqc::pqc_kem_public_from_private,
             pqc::pqc_kem_encapsulate,
             pqc::pqc_kem_decapsulate,
@@ -153,6 +190,7 @@ fn main() {
             pqc::pqc_verify_device_self_sig,
             pqc::pqc_wrap_cek_envelope,
             pqc::pqc_unwrap_cek_envelope,
+            pqc::pqc_unwrap_cek_envelope_handle,
             pqc::pqc_encrypt_message,
             pqc::pqc_decrypt_message,
             pqc::pqc_sign_message,
@@ -166,16 +204,26 @@ fn main() {
             pqc::pqc_decrypt_p2p_signal,
             pqc::pqc_wrap_vault,
             pqc::pqc_unwrap_vault,
+            pqc::pqc_unwrap_vault_sealed,
             pqc::pqc_encrypt_device_label,
             pqc::pqc_decrypt_device_label,
             pqc::pqc_encode_p2p_chunk,
             pqc::pqc_decode_p2p_chunk,
+            // Capability-Gated File-Path Streaming & Zero-RAM P2P Transfers
+            fs_stream::fs_pick_file_for_upload,
+            fs_stream::fs_pick_save_path,
+            fs_stream::p2p_recv_open,
+            fs_stream::p2p_recv_write_chunk,
+            fs_stream::p2p_recv_finalize_to_save,
+            fs_stream::p2p_recv_abort,
             // PQ-TLS HTTP, Streaming Attachments & WS Bridge
             net::net_register_origin,
             net::net_set_server_ca_pem,
             net::net_http_request,
             net::net_encrypt_and_upload_attachment,
+            net::net_encrypt_and_upload_attachment_from_path,
             net::net_download_and_decrypt_attachment,
+            net::net_download_and_decrypt_attachment_to_path,
             net::net_ws_connect,
             net::net_ws_send,
             net::net_ws_close,
@@ -188,6 +236,7 @@ fn main() {
             store::store_lock,
             store::store_upsert_account,
             store::store_list_accounts,
+            store::store_list_accounts_sealed,
             store::store_delete_account,
             store::store_get_pin,
             store::store_set_pin,
@@ -201,6 +250,7 @@ fn main() {
             store::store_upsert_messages,
             store::store_list_messages,
             store::store_delete_cached_message,
+            store::store_prune_channels,
             store::store_search_messages,
             // System Tray
             tray::tray_is_available,
