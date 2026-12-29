@@ -347,7 +347,36 @@ export class AccountManager {
         // best-effort logout
       }
     }
+    if (acc) {
+      for (const r of acc.dmRatchets.values()) {
+        try {
+          (r as { wipe?: () => void }).wipe?.();
+        } catch {
+          // ignore
+        }
+      }
+      acc.dmRatchets.clear();
+      const handlesToRelease: string[] = [];
+      if (acc.payload.ik_sig_priv_b64) handlesToRelease.push(acc.payload.ik_sig_priv_b64);
+      if (acc.payload.dk_kem_priv_b64) handlesToRelease.push(acc.payload.dk_kem_priv_b64);
+      if (acc.payload.cek_keyring && typeof acc.payload.cek_keyring === "object") {
+        for (const h of Object.values(acc.payload.cek_keyring)) {
+          if (typeof h === "string" && h) handlesToRelease.push(h);
+        }
+      }
+      try {
+        acc.client.zeroizeSecrets?.();
+      } catch {
+        // ignore
+      }
+      if (handlesToRelease.length > 0 && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        void import("../sdk/tauriAdapters")
+          .then((m) => m.pqcReleaseKeyHandles?.(handlesToRelease))
+          .catch(() => {});
+      }
+    }
     this.accounts.delete(accountKey);
+    this.persistQueues.delete(accountKey);
     await storeDeleteAccount(accountKey);
     this.emit({ type: "accounts_changed" });
   }
@@ -367,20 +396,22 @@ export class AccountManager {
   }
 
   async persistAccount(accountKey: string): Promise<void> {
-    const acc = this.accounts.get(accountKey);
-    if (!acc) return;
-    acc.payload.access_token = acc.client.getAccessToken();
-    acc.payload.refresh_token = acc.client.getRefreshToken();
-    acc.payload.cek_keyring = acc.client.exportKeyring();
-    acc.payload.dm_ratchet_states = this.exportDmRatchetStates(acc);
-    acc.payload.treekem_states = acc.client.exportTreekemStates();
-    await storeUpsertAccount(
-      accountKey,
-      acc.payload.server_url,
-      acc.payload.username,
-      acc.enabled,
-      acc.payload,
-    );
+    return this.enqueueSerial(this.persistQueues, accountKey, async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc) return;
+      acc.payload.access_token = acc.client.getAccessToken();
+      acc.payload.refresh_token = acc.client.getRefreshToken();
+      acc.payload.cek_keyring = acc.client.exportKeyring();
+      acc.payload.dm_ratchet_states = this.exportDmRatchetStates(acc);
+      acc.payload.treekem_states = acc.client.exportTreekemStates();
+      await storeUpsertAccount(
+        accountKey,
+        acc.payload.server_url,
+        acc.payload.username,
+        acc.enabled,
+        acc.payload,
+      );
+    });
   }
 
   private startPingLoop(): void {
@@ -695,6 +726,18 @@ export class AccountManager {
 
   private inflightRatchets = new Map<string, Promise<boolean>>();
   private inflightPrekeyReplenish = new Map<string, Promise<void>>();
+  private persistQueues = new Map<string, Promise<void>>();
+  private wsConvQueues = new Map<string, Promise<void>>();
+
+  private enqueueSerial(map: Map<string, Promise<void>>, key: string, task: () => Promise<void>): Promise<void> {
+    const prev = map.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => {}).then(task);
+    map.set(key, run);
+    void run.finally(() => {
+      if (map.get(key) === run) map.delete(key);
+    });
+    return run;
+  }
 
   async replenishPrekeysIfLow(accountKey: string): Promise<void> {
     const existingPromise = this.inflightPrekeyReplenish.get(accountKey);
@@ -705,12 +748,18 @@ export class AccountManager {
       try {
         const countResp = await acc.client.getPrekeyCount();
         const opkCount = Number(
-          countResp.one_time_prekey_count ?? countResp.opk_count ?? countResp.count ?? 0,
+          countResp.opk_remaining ?? countResp.one_time_prekey_count ?? countResp.opk_count ?? countResp.count ?? 0,
         );
         const hasSpk = Boolean(countResp.has_signed_prekey ?? countResp.signed_prekey_id);
         if (hasSpk && opkCount >= 20) return;
         const existing = acc.payload.prekey_state as
-          | { signed_prekey_id?: number; next_opk_id?: number }
+          | {
+              signed_prekey_id?: number;
+              next_opk_id?: number;
+              spk_x25519_priv_b64?: string;
+              spk_mlkem_priv_b64?: string;
+              one_time_prekeys?: Record<string, unknown>;
+            }
           | undefined;
         const signedPrekeyId = hasSpk && existing?.signed_prekey_id
           ? existing.signed_prekey_id
@@ -721,8 +770,22 @@ export class AccountManager {
           { signedPrekeyId, opkCount: 32, startOpkId },
         );
         await acc.client.uploadPrekeys(uploadPayload);
+        const mergedOpks = {
+          ...(existing?.one_time_prekeys && typeof existing.one_time_prekeys === "object"
+            ? existing.one_time_prekeys
+            : {}),
+          ...((localState as { one_time_prekeys?: Record<string, unknown> }).one_time_prekeys ?? {}),
+        };
         acc.payload.prekey_state = {
+          ...(hasSpk && existing?.spk_x25519_priv_b64 ? existing : {}),
           ...localState,
+          ...(hasSpk && existing?.spk_x25519_priv_b64
+            ? {
+                spk_x25519_priv_b64: existing.spk_x25519_priv_b64,
+                spk_mlkem_priv_b64: existing.spk_mlkem_priv_b64,
+              }
+            : {}),
+          one_time_prekeys: mergedOpks,
           next_opk_id: startOpkId + 32,
         };
         await this.persistAccount(accountKey);
@@ -741,46 +804,13 @@ export class AccountManager {
   async ensureDmRatchetSession(
     accountKey: string,
     channelId: string,
-    peerUserId?: string,
+    _peerUserId?: string,
   ): Promise<boolean> {
     const acc = this.accounts.get(accountKey);
     if (!acc || !acc.enabled) return false;
     const normCid = channelId.trim().toLowerCase();
-    if (acc.dmRatchets.has(normCid)) return true;
-    const inflightKey = `${accountKey}::${normCid}`;
-    const existingPromise = this.inflightRatchets.get(inflightKey);
-    if (existingPromise) return existingPromise;
-    const work = (async () => {
-      const dm = acc.dms.find((d) => d.channel_id.toLowerCase() === normCid);
-      if (!dm || dm.is_group) return false;
-      const targetPeer =
-        peerUserId ||
-        (dm as { peer_user_id?: string }).peer_user_id ||
-        dm.participants?.find((p) => p.id !== acc.payload.user_id)?.id;
-      if (!targetPeer) return false;
-      try {
-        const bundle = await acc.client.claimUserPrekeys(targetPeer);
-        if (!bundle || !bundle.spk_x25519_pub_b64 || !bundle.spk_mlkem_pub_b64) return false;
-        const { ratchet } = await acc.client.initiateDmRatchetFromPrekeyBundle(
-          normCid,
-          targetPeer,
-          bundle,
-          this.mlkem,
-        );
-        acc.dmRatchets.set(normCid, ratchet);
-        await this.persistAccount(accountKey);
-        return true;
-      } catch {
-        // Fail-soft: fall back to standard E2EE channel CEK if peer has no prekey bundle.
-        return false;
-      }
-    })();
-    this.inflightRatchets.set(inflightKey, work);
-    try {
-      return await work;
-    } finally {
-      this.inflightRatchets.delete(inflightKey);
-    }
+    // Phase 20 R1 wires the two-sided pqxdh_init handshake; never burn peer OPKs prematurely.
+    return acc.dmRatchets.has(normCid);
   }
 
   async cacheDeviceLabel(accountKey: string, deviceId: string, label: string): Promise<void> {
@@ -867,7 +897,24 @@ export class AccountManager {
 
     const ws = acc.client.connectWs(
       (event) => {
-        void this.handleWsEvent(accountKey, event);
+        const p = (event?.payload && typeof event.payload === "object" ? event.payload : event) as Record<string, any>;
+        const cid = String(p?.channel_id ?? "");
+        const evType = String(event?.type ?? "");
+        if (
+          cid &&
+          (evType === "message_created" ||
+            evType === "message_edited" ||
+            evType === "new_message" ||
+            evType === "treekem_commit")
+        ) {
+          void this.enqueueSerial(
+            this.wsConvQueues,
+            `${accountKey}::${cid.toLowerCase()}`,
+            () => this.handleWsEvent(accountKey, event),
+          );
+        } else {
+          void this.handleWsEvent(accountKey, event);
+        }
       },
       {
         onClose: () => {

@@ -269,7 +269,13 @@ export async function deriveAuthSecret(
     timeCost: Number(kdf.time_cost ?? ARGON2_TIME_COST),
     parallelism: Number(kdf.parallelism ?? ARGON2_PARALLELISM),
   });
-  return b64Encode(pwKeys.authSecret);
+  try {
+    return b64Encode(pwKeys.authSecret);
+  } finally {
+    await client.crypto.releaseKeyHandle?.(pwKeys.vaultKey);
+    pwKeys.authSecret.fill(0);
+    pwKeys.vaultKey.fill(0);
+  }
 }
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {

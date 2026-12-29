@@ -709,6 +709,24 @@ export async function pickSavePath(suggestedFilename: string): Promise<PickedSav
   return invoke<PickedSavePathEntry | null>("fs_pick_save_path", { suggestedFilename });
 }
 
+export async function readApprovedImageBytes(
+  fileToken: string,
+  maxBytes?: number,
+): Promise<Uint8Array> {
+  const b64 = await invoke<string>("fs_read_approved_image_bytes", {
+    fileToken,
+    maxBytes: maxBytes ?? null,
+  });
+  return b64Decode(b64);
+}
+
+export async function pqcReleaseKeyHandles(handles: string[]): Promise<void> {
+  for (const h of handles) {
+    if (!h) continue;
+    await invoke("pqc_key_handle_release", { handleB64: h }).catch(() => {});
+  }
+}
+
 export async function streamEncryptAndUploadAttachmentFromPath(params: {
   fileToken: string;
   url: string;

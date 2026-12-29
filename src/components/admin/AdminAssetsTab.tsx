@@ -920,24 +920,30 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
           <AdminEmptyState text="No jukebox tracks uploaded yet." />
         ) : (
           <div style={inlineListStyle}>
-            {tracks.map((tr) => (
-              <div key={tr.id} style={tableRowStyle}>
-                <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
-                    <code>{tr.id.slice(0, 8)}…</code>
-                    <span className={`trust-pill ${tr.has_blob ? "verified" : "warning"}`}>
-                      {tr.has_blob ? formatBytes(tr.ciphertext_byte_size) : "No blob yet"}
-                    </span>
+            {tracks.map((tr) => {
+              const chObj = tr.channel_id ? channels.find((c) => c.id === tr.channel_id) : undefined;
+              const scopeLabel = chObj ? `#${chObj.name}` : tr.channel_id ? `Channel ${tr.channel_id.slice(0, 8)}…` : "Server-wide";
+              const titleText = (tr as unknown as { title?: string }).title;
+              return (
+                <div key={tr.id} style={tableRowStyle}>
+                  <div>
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                      {titleText ? <strong>{titleText}</strong> : <code>{tr.id.slice(0, 8)}…</code>}
+                      <span className="muted" style={{ fontSize: "0.8em" }}>{scopeLabel}</span>
+                      <span className={`trust-pill ${tr.has_blob ? "verified" : "warning"}`}>
+                        {tr.has_blob ? formatBytes(tr.ciphertext_byte_size) : "No blob yet"}
+                      </span>
+                    </div>
+                    <div className="muted" style={{ fontSize: "0.79em" }}>
+                      {Math.round(tr.duration_ms / 1000)}s · Epoch {tr.epoch}
+                    </div>
                   </div>
-                  <div className="muted" style={{ fontSize: "0.79em" }}>
-                    {Math.round(tr.duration_ms / 1000)}s · Epoch {tr.epoch}
-                  </div>
+                  <button type="button" className="btn danger sm" disabled={busy} onClick={() => handleDeleteTrack(tr)}>
+                    Delete
+                  </button>
                 </div>
-                <button type="button" className="btn danger sm" disabled={busy} onClick={() => handleDeleteTrack(tr)}>
-                  Delete
-                </button>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </AdminSection>

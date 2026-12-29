@@ -72,6 +72,8 @@ interface ChatViewProps {
   inspectorOpen: boolean;
   sidebarOpen?: boolean;
   uploadingAttachment?: boolean;
+  anyModalOpen?: boolean;
+  canEditMessages?: boolean;
   focusMessageId?: string | null;
   onFocusMessageHandled?: () => void;
   onToggleSidebar?: () => void;
@@ -222,6 +224,8 @@ export function ChatView({
   inspectorOpen,
   sidebarOpen = false,
   uploadingAttachment = false,
+  anyModalOpen = false,
+  canEditMessages = true,
   focusMessageId = null,
   onFocusMessageHandled,
   onToggleSidebar,
@@ -278,6 +282,8 @@ export function ChatView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const dragDepthRef = useRef(0);
+  const anyModalOpenRef = useRef(anyModalOpen);
+  anyModalOpenRef.current = anyModalOpen;
   const lastTailIdRef = useRef<string | null>(messages[messages.length - 1]?.message_id ?? null);
 
   const jumpToMessage = (targetId: string) => {
@@ -360,33 +366,46 @@ export function ChatView({
     }
   }, [messages.length, messages[messages.length - 1]?.message_id]);
 
-  // Listen for Tauri native DragDropEvent (`desktop-files-dropped`) for zero-RAM path upload.
+  // Listen for Tauri native DragDropEvent (`desktop-files-dropped` & `desktop-drag-state`) for zero-RAM path upload.
   useEffect(() => {
     if (!onAttachDroppedToken || typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
       return;
     }
     let cancelled = false;
-    let unlisten: (() => void) | undefined;
+    let unlistenDrop: (() => void) | undefined;
+    let unlistenDrag: (() => void) | undefined;
     void import("@tauri-apps/api/event")
-      .then(({ listen }) =>
-        listen<Array<{ token: string; filename: string; size_bytes: number; mime_guess?: string; header_b64?: string }>>(
-          "desktop-files-dropped",
-          (ev) => {
-            if (!Array.isArray(ev.payload)) return;
-            for (const item of ev.payload) {
-              if (item?.token) void onAttachDroppedToken(item);
-            }
-          },
-        ),
-      )
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
+      .then(async ({ listen }) => {
+        const dropFn = await listen<
+          Array<{ token: string; filename: string; size_bytes: number; mime_guess?: string; header_b64?: string }>
+        >("desktop-files-dropped", (ev) => {
+          setDragActive(false);
+          if (anyModalOpenRef.current) return;
+          if (!Array.isArray(ev.payload)) return;
+          for (const item of ev.payload) {
+            if (item?.token) void onAttachDroppedToken(item);
+          }
+        });
+        const dragFn = await listen<boolean>("desktop-drag-state", (ev) => {
+          if (anyModalOpenRef.current) {
+            setDragActive(false);
+            return;
+          }
+          setDragActive(Boolean(ev.payload));
+        });
+        if (cancelled) {
+          dropFn();
+          dragFn();
+        } else {
+          unlistenDrop = dropFn;
+          unlistenDrag = dragFn;
+        }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
-      unlisten?.();
+      unlistenDrop?.();
+      unlistenDrag?.();
     };
   }, [onAttachDroppedToken]);
 
@@ -587,7 +606,7 @@ export function ChatView({
       }
     }
     // ArrowUp quick-edit when composer is empty and not currently editing.
-    if (e.key === "ArrowUp" && !draft.trim() && !editingMsg) {
+    if (canEditMessages !== false && e.key === "ArrowUp" && !draft.trim() && !editingMsg) {
       for (let i = messages.length - 1; i >= 0; i -= 1) {
         const candidate = messages[i];
         if (candidate.author_id === currentUserId && candidate.message_type === "default") {
@@ -818,15 +837,15 @@ export function ChatView({
         {virtualWin.topSpacerPx > 0 && (
           <div style={{ height: `${virtualWin.topSpacerPx}px`, flexShrink: 0 }} aria-hidden="true" />
         )}
-        {(historyMeta?.hasMore || windowStart > 0) && (
+        {(virtualWin.start > 0 || historyMeta?.hasMore) && (
           <div className="load-older-bar">
-            {windowStart > 0 ? (
+            {virtualWin.start > 0 ? (
               <button
                 type="button"
                 className="btn sm"
                 onClick={() => setWindowStart((s) => Math.max(0, s - 30))}
               >
-                Show earlier loaded ({windowStart})
+                Show earlier loaded ({virtualWin.start})
               </button>
             ) : (
               <button
@@ -1085,19 +1104,21 @@ export function ChatView({
                 </button>
                 {msg.author_id === currentUserId && (
                   <>
-                    <button
-                      type="button"
-                      className="msg-action-btn"
-                      title="Edit"
-                      onClick={() => {
-                        setReplyTo(null);
-                        setEditingMsg(msg);
-                        setDraft(parsed.body);
-                        requestAnimationFrame(() => textareaRef.current?.focus());
-                      }}
-                    >
-                      Edit
-                    </button>
+                    {canEditMessages !== false && (
+                      <button
+                        type="button"
+                        className="msg-action-btn"
+                        title="Edit"
+                        onClick={() => {
+                          setReplyTo(null);
+                          setEditingMsg(msg);
+                          setDraft(parsed.body);
+                          requestAnimationFrame(() => textareaRef.current?.focus());
+                        }}
+                      >
+                        Edit
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="msg-action-btn danger"
@@ -1149,10 +1170,11 @@ export function ChatView({
 
       <div className="composer-wrap">
         {mentionSuggestions.length > 0 && (
-          <div className="slash-popup" role="listbox" aria-label="Mention suggestions">
+          <div id="mention-listbox" className="slash-popup" role="listbox" aria-label="Mention suggestions">
             {mentionSuggestions.map((m, idx) => (
               <button
                 key={m.username}
+                id={`mention-opt-${idx}`}
                 type="button"
                 role="option"
                 aria-selected={idx === mentionIdx % mentionSuggestions.length}
@@ -1169,10 +1191,11 @@ export function ChatView({
           </div>
         )}
         {slashSuggestions.length > 0 && (
-          <div className="slash-popup" role="listbox" aria-label="Slash commands">
+          <div id="slash-listbox" className="slash-popup" role="listbox" aria-label="Slash commands">
             {slashSuggestions.map((cmd, idx) => (
               <button
                 key={cmd.name}
+                id={`slash-opt-${idx}`}
                 type="button"
                 role="option"
                 aria-selected={idx === slashIdx % slashSuggestions.length}
@@ -1303,6 +1326,21 @@ export function ChatView({
               rows={1}
               value={draft}
               aria-label={`Message ${conversation.kind === "channel" ? `#${conversation.title}` : conversation.title}`}
+              aria-expanded={mentionSuggestions.length > 0 || slashSuggestions.length > 0}
+              aria-controls={
+                mentionSuggestions.length > 0
+                  ? "mention-listbox"
+                  : slashSuggestions.length > 0
+                    ? "slash-listbox"
+                    : undefined
+              }
+              aria-activedescendant={
+                mentionSuggestions.length > 0
+                  ? `mention-opt-${mentionIdx % mentionSuggestions.length}`
+                  : slashSuggestions.length > 0
+                    ? `slash-opt-${slashIdx % slashSuggestions.length}`
+                    : undefined
+              }
               placeholder={`Message ${conversation.kind === "channel" ? `#${conversation.title}` : conversation.title}...`}
               onInput={(e) => {
                 const ta = e.target as HTMLTextAreaElement;

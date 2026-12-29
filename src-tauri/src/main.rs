@@ -99,19 +99,40 @@ fn main() {
                         .app_handle()
                         .state::<campfire_tauri_core::store::PopoutScopeState>();
                     scope_state.unregister(window.label());
+                    let _ = window.app_handle().emit_to(
+                        "main",
+                        "popout-window-closed",
+                        window.label().to_string(),
+                    );
                 }
                 return;
             }
-            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
-                let approved = window.app_handle().state::<ApprovedFilePathsState>();
-                let mut picked = Vec::new();
-                for path in paths {
-                    if let Ok(dto) = approved.register_read_path(path.clone(), Some(256 * 1024 * 1024)) {
-                        picked.push(dto);
+            if let WindowEvent::DragDrop(ev) = event {
+                match ev {
+                    DragDropEvent::Enter { .. } => {
+                        let _ = window.app_handle().emit_to("main", "desktop-drag-state", true);
                     }
-                }
-                if !picked.is_empty() {
-                    let _ = window.app_handle().emit_to("main", "desktop-files-dropped", picked);
+                    DragDropEvent::Leave => {
+                        let _ = window.app_handle().emit_to("main", "desktop-drag-state", false);
+                    }
+                    DragDropEvent::Drop { paths, .. } => {
+                        let _ = window.app_handle().emit_to("main", "desktop-drag-state", false);
+                        let approved = window.app_handle().state::<ApprovedFilePathsState>();
+                        let mut picked = Vec::new();
+                        for path in paths {
+                            if let Ok(dto) =
+                                approved.register_read_path(path.clone(), Some(256 * 1024 * 1024))
+                            {
+                                picked.push(dto);
+                            }
+                        }
+                        if !picked.is_empty() {
+                            let _ = window
+                                .app_handle()
+                                .emit_to("main", "desktop-files-dropped", picked);
+                        }
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -120,6 +141,12 @@ fn main() {
                     .app_handle()
                     .state::<media::NativeMediaState>()
                     .stop_all();
+                window.app_handle().state::<P2pStreamState>().clear_all();
+                window
+                    .app_handle()
+                    .state::<ApprovedFilePathsState>()
+                    .clear_all();
+                window.app_handle().state::<KeyHandleRegistry>().clear_all();
             } else if let WindowEvent::CloseRequested { api, .. } = event {
                 let tray_state = window.app_handle().state::<TrayState>();
                 if tray_state.available.load(Ordering::Relaxed)
@@ -199,6 +226,7 @@ fn main() {
             // Capability-Gated File-Path Streaming & Zero-RAM P2P Transfers
             fs_stream::fs_pick_file_for_upload,
             fs_stream::fs_pick_save_path,
+            fs_stream::fs_read_approved_image_bytes,
             fs_stream::p2p_recv_open,
             fs_stream::p2p_recv_write_chunk,
             fs_stream::p2p_recv_finalize_to_save,

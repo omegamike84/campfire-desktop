@@ -271,88 +271,106 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
           saltBytes,
           { memoryKib: initMem, timeCost: initTime, parallelism: initPar },
         );
-        const ch = await client.recoveryChallenge({
-          username: normUser,
-          recovery_auth_secret_b64: b64Encode(recKeys.recoveryAuthSecret),
-          totp_code: totpCode,
-          backup_code: backupCode,
-        });
-        const kdf = ch.kdf_params_json ?? {};
-        const chMem = Number(kdf.memory_kib ?? ARGON2_MEMORY_KIB);
-        const chTime = Number(kdf.time_cost ?? ARGON2_TIME_COST);
-        const chPar = Number(kdf.parallelism ?? ARGON2_PARALLELISM);
-        const unwrapKeys =
-          chMem === initMem && chTime === initTime && chPar === initPar
-            ? recKeys
-            : await client.crypto.deriveRecoveryKeys(
-                utf8Encode(wordCheck.normalized),
-                saltBytes,
-                { memoryKib: chMem, timeCost: chTime, parallelism: chPar },
-              );
-        const vaultPlain = await client.crypto.unwrapVault(
-          unwrapKeys.recoveryVaultKey,
-          b64Decode(ch.recovery_wrapped_vault),
-          VAULT_AAD_RECOVERY,
-        );
-        const newAuthSalt = await client.crypto.randomBytes(ARGON2_SALT_LEN);
-        const newKdf = {
-          alg: "argon2id",
-          memory_kib: ARGON2_MEMORY_KIB,
-          parallelism: ARGON2_PARALLELISM,
-          time_cost: ARGON2_TIME_COST,
-        };
-        const newPwKeys = await client.crypto.derivePasswordKeys(
-          utf8Encode(recoverNewPass),
-          newAuthSalt,
-          {
-            memoryKib: newKdf.memory_kib,
-            timeCost: newKdf.time_cost,
-            parallelism: newKdf.parallelism,
-          },
-        );
-        const newWrappedVault = await client.crypto.wrapVault(
-          newPwKeys.vaultKey,
-          vaultPlain,
-          VAULT_AAD_PASSWORD,
-        );
-        const parsedVault = JSON.parse(new TextDecoder().decode(vaultPlain)) as {
-          device_id?: string;
-          ik_sig_priv_b64?: string;
-        };
-        if (!parsedVault.device_id || !parsedVault.ik_sig_priv_b64) {
-          throw new Error("Recovered key backup is missing device signing credentials.");
-        }
-        const recoveredIkSigPriv = b64Decode(parsedVault.ik_sig_priv_b64);
-        let sig: Uint8Array;
+        let unwrapKeys: typeof recKeys | null = null;
+        let newPwKeys: Awaited<ReturnType<typeof client.crypto.derivePasswordKeys>> | null = null;
         try {
-          const newAuthSaltB64 = b64Encode(newAuthSalt);
-          const newAuthSecretB64 = b64Encode(newPwKeys.authSecret);
-          const vaultSha384Hex = hexEncode(await client.crypto.sha384(newWrappedVault));
-          const canonicalKdfJson = JSON.stringify({
-            memory_kib: newKdf.memory_kib,
-            parallelism: newKdf.parallelism,
-            time_cost: newKdf.time_cost,
+          const ch = await client.recoveryChallenge({
+            username: normUser,
+            recovery_auth_secret_b64: b64Encode(recKeys.recoveryAuthSecret),
+            totp_code: totpCode,
+            backup_code: backupCode,
           });
-          const resetMsg = utf8Encode(
-            `${ch.challenge_id}|${ch.challenge_nonce_b64}|${newAuthSaltB64}|${newAuthSecretB64}|${vaultSha384Hex}|${canonicalKdfJson}`,
+          const kdf = ch.kdf_params_json ?? {};
+          const chMem = Number(kdf.memory_kib ?? ARGON2_MEMORY_KIB);
+          const chTime = Number(kdf.time_cost ?? ARGON2_TIME_COST);
+          const chPar = Number(kdf.parallelism ?? ARGON2_PARALLELISM);
+          unwrapKeys =
+            chMem === initMem && chTime === initTime && chPar === initPar
+              ? recKeys
+              : await client.crypto.deriveRecoveryKeys(
+                  utf8Encode(wordCheck.normalized),
+                  saltBytes,
+                  { memoryKib: chMem, timeCost: chTime, parallelism: chPar },
+                );
+          const vaultPlain = await client.crypto.unwrapVault(
+            unwrapKeys.recoveryVaultKey,
+            b64Decode(ch.recovery_wrapped_vault),
+            VAULT_AAD_RECOVERY,
           );
-          sig = await client.crypto.hybridSign(
-            recoveredIkSigPriv,
-            utf8Encode("campfire-recovery-reset-v2|"),
-            resetMsg,
+          const newAuthSalt = await client.crypto.randomBytes(ARGON2_SALT_LEN);
+          const newKdf = {
+            alg: "argon2id",
+            memory_kib: ARGON2_MEMORY_KIB,
+            parallelism: ARGON2_PARALLELISM,
+            time_cost: ARGON2_TIME_COST,
+          };
+          newPwKeys = await client.crypto.derivePasswordKeys(
+            utf8Encode(recoverNewPass),
+            newAuthSalt,
+            {
+              memoryKib: newKdf.memory_kib,
+              timeCost: newKdf.time_cost,
+              parallelism: newKdf.parallelism,
+            },
           );
-          await client.recoveryComplete({
-            challenge_id: ch.challenge_id,
-            device_id: parsedVault.device_id,
-            new_auth_salt_b64: newAuthSaltB64,
-            new_auth_secret_b64: newAuthSecretB64,
-            new_password_wrapped_vault: b64Encode(newWrappedVault),
-            kdf_params_json: newKdf,
-            signature_b64: b64Encode(sig),
-          });
+          const newWrappedVault = await client.crypto.wrapVault(
+            newPwKeys.vaultKey,
+            vaultPlain,
+            VAULT_AAD_PASSWORD,
+          );
+          const parsedVault = JSON.parse(new TextDecoder().decode(vaultPlain)) as {
+            device_id?: string;
+            ik_sig_priv_b64?: string;
+          };
+          if (!parsedVault.device_id || !parsedVault.ik_sig_priv_b64) {
+            throw new Error("Recovered key backup is missing device signing credentials.");
+          }
+          const recoveredIkSigPriv = b64Decode(parsedVault.ik_sig_priv_b64);
+          let sig: Uint8Array;
+          try {
+            const newAuthSaltB64 = b64Encode(newAuthSalt);
+            const newAuthSecretB64 = b64Encode(newPwKeys.authSecret);
+            const vaultSha384Hex = hexEncode(await client.crypto.sha384(newWrappedVault));
+            const canonicalKdfJson = JSON.stringify({
+              memory_kib: newKdf.memory_kib,
+              parallelism: newKdf.parallelism,
+              time_cost: newKdf.time_cost,
+            });
+            const resetMsg = utf8Encode(
+              `${ch.challenge_id}|${ch.challenge_nonce_b64}|${newAuthSaltB64}|${newAuthSecretB64}|${vaultSha384Hex}|${canonicalKdfJson}`,
+            );
+            sig = await client.crypto.hybridSign(
+              recoveredIkSigPriv,
+              utf8Encode("campfire-recovery-reset-v2|"),
+              resetMsg,
+            );
+            await client.recoveryComplete({
+              challenge_id: ch.challenge_id,
+              device_id: parsedVault.device_id,
+              new_auth_salt_b64: newAuthSaltB64,
+              new_auth_secret_b64: newAuthSecretB64,
+              new_password_wrapped_vault: b64Encode(newWrappedVault),
+              kdf_params_json: newKdf,
+              signature_b64: b64Encode(sig),
+            });
+          } finally {
+            recoveredIkSigPriv.fill(0);
+            vaultPlain.fill(0);
+          }
         } finally {
-          recoveredIkSigPriv.fill(0);
-          vaultPlain.fill(0);
+          await client.crypto.releaseKeyHandle?.(recKeys.recoveryVaultKey);
+          if (unwrapKeys && unwrapKeys !== recKeys) {
+            await client.crypto.releaseKeyHandle?.(unwrapKeys.recoveryVaultKey);
+            unwrapKeys.recoveryVaultKey.fill(0);
+            unwrapKeys.recoveryAuthSecret.fill(0);
+          }
+          recKeys.recoveryVaultKey.fill(0);
+          recKeys.recoveryAuthSecret.fill(0);
+          if (newPwKeys) {
+            await client.crypto.releaseKeyHandle?.(newPwKeys.vaultKey);
+            newPwKeys.vaultKey.fill(0);
+            newPwKeys.authSecret.fill(0);
+          }
         }
         setPassword(recoverNewPass);
         setRecoverWords("");
@@ -382,6 +400,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
           timeCost: kdfParams.time_cost,
           parallelism: kdfParams.parallelism,
         });
+        let recKeys: Awaited<ReturnType<typeof client.crypto.deriveRecoveryKeys>> | null = null;
         const vaultPlain = utf8Encode(
           JSON.stringify({
             v: 1,
@@ -390,49 +409,61 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
             dk_kem_priv_b64: b64Encode(kemKp.privateKey),
           }),
         );
-        const pwVault = await client.crypto.wrapVault(pwKeys.vaultKey, vaultPlain, VAULT_AAD_PASSWORD);
-        const labelCt = await client.crypto.encryptDeviceLabel(
-          pwKeys.vaultKey,
-          deviceId,
-          deviceLabel.trim() || "Campfire Desktop",
-        );
-        const selfSig = await client.crypto.signDeviceSelfSig(
-          sigKp.privateKey,
-          deviceId,
-          sigKp.publicKey,
-          kemKp.publicKey,
-        );
-        const newWords = await generateMnemonic24();
         const recSalt = await client.crypto.randomBytes(ARGON2_SALT_LEN);
-        const recKeys = await client.crypto.deriveRecoveryKeys(utf8Encode(newWords), recSalt, {
-          memoryKib: kdfParams.memory_kib,
-          timeCost: kdfParams.time_cost,
-          parallelism: kdfParams.parallelism,
-        });
-        const recVault = await client.crypto.wrapVault(
-          recKeys.recoveryVaultKey,
-          vaultPlain,
-          VAULT_AAD_RECOVERY,
-        );
-        await client.completeAdminReset({
-          reset_token: recoverToken.trim(),
-          auth_salt: b64Encode(authSalt),
-          auth_secret_b64: b64Encode(pwKeys.authSecret),
-          recovery_salt: b64Encode(recSalt),
-          recovery_auth_secret_b64: b64Encode(recKeys.recoveryAuthSecret),
-          device_id: deviceId,
-          device_label_ciphertext: b64Encode(labelCt),
-          ik_sig_pub: b64Encode(sigKp.publicKey),
-          dk_kem_pub: b64Encode(kemKp.publicKey),
-          device_self_sig: b64Encode(selfSig),
-          key_backup: {
-            kdf_params_json: kdfParams,
-            password_wrapped_vault: b64Encode(pwVault),
-            recovery_wrapped_vault: b64Encode(recVault),
-          },
-          totp_code: totpCode,
-          backup_code: backupCode,
-        });
+        const newWords = await generateMnemonic24();
+        try {
+          const pwVault = await client.crypto.wrapVault(pwKeys.vaultKey, vaultPlain, VAULT_AAD_PASSWORD);
+          const labelCt = await client.crypto.encryptDeviceLabel(
+            pwKeys.vaultKey,
+            deviceId,
+            deviceLabel.trim() || "Campfire Desktop",
+          );
+          const selfSig = await client.crypto.signDeviceSelfSig(
+            sigKp.privateKey,
+            deviceId,
+            sigKp.publicKey,
+            kemKp.publicKey,
+          );
+          recKeys = await client.crypto.deriveRecoveryKeys(utf8Encode(newWords), recSalt, {
+            memoryKib: kdfParams.memory_kib,
+            timeCost: kdfParams.time_cost,
+            parallelism: kdfParams.parallelism,
+          });
+          const recVault = await client.crypto.wrapVault(
+            recKeys.recoveryVaultKey,
+            vaultPlain,
+            VAULT_AAD_RECOVERY,
+          );
+          await client.completeAdminReset({
+            reset_token: recoverToken.trim(),
+            auth_salt: b64Encode(authSalt),
+            auth_secret_b64: b64Encode(pwKeys.authSecret),
+            recovery_salt: b64Encode(recSalt),
+            recovery_auth_secret_b64: b64Encode(recKeys.recoveryAuthSecret),
+            device_id: deviceId,
+            device_label_ciphertext: b64Encode(labelCt),
+            ik_sig_pub: b64Encode(sigKp.publicKey),
+            dk_kem_pub: b64Encode(kemKp.publicKey),
+            device_self_sig: b64Encode(selfSig),
+            key_backup: {
+              kdf_params_json: kdfParams,
+              password_wrapped_vault: b64Encode(pwVault),
+              recovery_wrapped_vault: b64Encode(recVault),
+            },
+            totp_code: totpCode,
+            backup_code: backupCode,
+          });
+        } finally {
+          await client.crypto.releaseKeyHandle?.(pwKeys.vaultKey);
+          pwKeys.vaultKey.fill(0);
+          pwKeys.authSecret.fill(0);
+          if (recKeys) {
+            await client.crypto.releaseKeyHandle?.(recKeys.recoveryVaultKey);
+            recKeys.recoveryVaultKey.fill(0);
+            recKeys.recoveryAuthSecret.fill(0);
+          }
+          vaultPlain.fill(0);
+        }
         const recSaltB64 = b64Encode(recSalt);
         setPassword(recoverNewPass);
         setRecoverToken("");

@@ -208,6 +208,16 @@ export function PopoutApp() {
       });
       return () => {
         cancelled = true;
+        try {
+          bc?.postMessage({
+            type: "stream_popout_closed",
+            accountKey,
+            channelId,
+            streamerIdentity,
+          });
+        } catch {
+          // ignore
+        }
         unlistenStream?.();
         bc?.close();
         lastBitmapRef.current?.close();

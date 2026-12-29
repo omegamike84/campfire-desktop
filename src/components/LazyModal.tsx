@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { ComponentType } from "preact";
+import { useModalFocusTrap } from "../utils/modal";
 
 interface LazyModalProps<P extends Record<string, any>> {
   loader: () => Promise<ComponentType<P>>;
@@ -21,6 +22,8 @@ export function LazyModal<P extends Record<string, any>>({
   const [Comp, setComp] = useState<ComponentType<P> | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(dialogRef, Boolean(!Comp || err));
 
   const retry = useCallback(() => {
     setErr(null);
@@ -55,11 +58,12 @@ export function LazyModal<P extends Record<string, any>>({
     return (
       <div
         className="modal-backdrop"
-        onClick={(e) => {
+        onMouseDown={(e) => {
           if (e.target === e.currentTarget) onClose?.();
         }}
       >
         <div
+          ref={dialogRef}
           className="modal-card"
           role="dialog"
           aria-modal="true"
@@ -87,11 +91,12 @@ export function LazyModal<P extends Record<string, any>>({
     return (
       <div
         className="modal-backdrop"
-        onClick={(e) => {
+        onMouseDown={(e) => {
           if (e.target === e.currentTarget) onClose?.();
         }}
       >
         <div
+          ref={dialogRef}
           className="modal-card"
           role="dialog"
           aria-modal="true"

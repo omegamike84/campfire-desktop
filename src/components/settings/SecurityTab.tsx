@@ -486,79 +486,99 @@ export function SecurityTab({
         saltBytes,
         { memoryKib: initMem, timeCost: initTime, parallelism: initPar },
       );
-      const code = recCode.trim();
-      const ch = await account.client.recoveryChallenge({
-        username: account.payload.username,
-        recovery_auth_secret_b64: b64Encode(recKeys.recoveryAuthSecret),
-        totp_code: code && /^\d{6}$/.test(code) ? code : undefined,
-        backup_code: code && !/^\d{6}$/.test(code) ? code : undefined,
-      });
+      let unwrapKeys: typeof recKeys | null = null;
+      let newPwKeys: Awaited<ReturnType<typeof account.client.crypto.derivePasswordKeys>> | null = null;
+      let vaultPlain: Uint8Array | null = null;
+      try {
+        const code = recCode.trim();
+        const ch = await account.client.recoveryChallenge({
+          username: account.payload.username,
+          recovery_auth_secret_b64: b64Encode(recKeys.recoveryAuthSecret),
+          totp_code: code && /^\d{6}$/.test(code) ? code : undefined,
+          backup_code: code && !/^\d{6}$/.test(code) ? code : undefined,
+        });
 
-      // Only re-run Argon2id if the server returned different KDF parameters.
-      const kdf = ch.kdf_params_json ?? {};
-      const memoryKib = Number(kdf.memory_kib ?? ARGON2_MEMORY_KIB);
-      const timeCost = Number(kdf.time_cost ?? ARGON2_TIME_COST);
-      const parallelism = Number(kdf.parallelism ?? ARGON2_PARALLELISM);
-      const unwrapKeys =
-        memoryKib === initMem && timeCost === initTime && parallelism === initPar
-          ? recKeys
-          : await account.client.crypto.deriveRecoveryKeys(
-              utf8Encode(wordCheck.normalized),
-              saltBytes,
-              { memoryKib, timeCost, parallelism },
-            );
-      const vaultPlain = await account.client.crypto.unwrapVault(
-        unwrapKeys.recoveryVaultKey,
-        b64Decode(ch.recovery_wrapped_vault),
-        VAULT_AAD_RECOVERY,
-      );
+        // Only re-run Argon2id if the server returned different KDF parameters.
+        const kdf = ch.kdf_params_json ?? {};
+        const memoryKib = Number(kdf.memory_kib ?? ARGON2_MEMORY_KIB);
+        const timeCost = Number(kdf.time_cost ?? ARGON2_TIME_COST);
+        const parallelism = Number(kdf.parallelism ?? ARGON2_PARALLELISM);
+        unwrapKeys =
+          memoryKib === initMem && timeCost === initTime && parallelism === initPar
+            ? recKeys
+            : await account.client.crypto.deriveRecoveryKeys(
+                utf8Encode(wordCheck.normalized),
+                saltBytes,
+                { memoryKib, timeCost, parallelism },
+              );
+        vaultPlain = await account.client.crypto.unwrapVault(
+          unwrapKeys.recoveryVaultKey,
+          b64Decode(ch.recovery_wrapped_vault),
+          VAULT_AAD_RECOVERY,
+        );
 
-      const newAuthSalt = await account.client.crypto.randomBytes(ARGON2_SALT_LEN);
-      const newKdf = {
-        alg: "argon2id",
-        memory_kib: ARGON2_MEMORY_KIB,
-        parallelism: ARGON2_PARALLELISM,
-        time_cost: ARGON2_TIME_COST,
-      };
-      const newPwKeys = await account.client.crypto.derivePasswordKeys(
-        utf8Encode(recNewPass),
-        newAuthSalt,
-        {
-          memoryKib: newKdf.memory_kib,
-          timeCost: newKdf.time_cost,
+        const newAuthSalt = await account.client.crypto.randomBytes(ARGON2_SALT_LEN);
+        const newKdf = {
+          alg: "argon2id",
+          memory_kib: ARGON2_MEMORY_KIB,
+          parallelism: ARGON2_PARALLELISM,
+          time_cost: ARGON2_TIME_COST,
+        };
+        newPwKeys = await account.client.crypto.derivePasswordKeys(
+          utf8Encode(recNewPass),
+          newAuthSalt,
+          {
+            memoryKib: newKdf.memory_kib,
+            timeCost: newKdf.time_cost,
+            parallelism: newKdf.parallelism,
+          },
+        );
+        const newWrappedVault = await account.client.crypto.wrapVault(
+          newPwKeys.vaultKey,
+          vaultPlain,
+          VAULT_AAD_PASSWORD,
+        );
+        const newAuthSaltB64 = b64Encode(newAuthSalt);
+        const newAuthSecretB64 = b64Encode(newPwKeys.authSecret);
+        const vaultSha384Hex = hexEncode(await account.client.crypto.sha384(newWrappedVault));
+        const canonicalKdfJson = JSON.stringify({
+          memory_kib: newKdf.memory_kib,
           parallelism: newKdf.parallelism,
-        },
-      );
-      const newWrappedVault = await account.client.crypto.wrapVault(
-        newPwKeys.vaultKey,
-        vaultPlain,
-        VAULT_AAD_PASSWORD,
-      );
-      const newAuthSaltB64 = b64Encode(newAuthSalt);
-      const newAuthSecretB64 = b64Encode(newPwKeys.authSecret);
-      const vaultSha384Hex = hexEncode(await account.client.crypto.sha384(newWrappedVault));
-      const canonicalKdfJson = JSON.stringify({
-        memory_kib: newKdf.memory_kib,
-        parallelism: newKdf.parallelism,
-        time_cost: newKdf.time_cost,
-      });
-      const resetMsg = utf8Encode(
-        `${ch.challenge_id}|${ch.challenge_nonce_b64}|${newAuthSaltB64}|${newAuthSecretB64}|${vaultSha384Hex}|${canonicalKdfJson}`,
-      );
-      const sig = await account.client.crypto.hybridSign(
-        account.client.sigKeypair.privateKey,
-        utf8Encode("campfire-recovery-reset-v2|"),
-        resetMsg,
-      );
-      await account.client.recoveryComplete({
-        challenge_id: ch.challenge_id,
-        device_id: account.payload.device_id,
-        new_auth_salt_b64: newAuthSaltB64,
-        new_auth_secret_b64: newAuthSecretB64,
-        new_password_wrapped_vault: b64Encode(newWrappedVault),
-        kdf_params_json: newKdf,
-        signature_b64: b64Encode(sig),
-      });
+          time_cost: newKdf.time_cost,
+        });
+        const resetMsg = utf8Encode(
+          `${ch.challenge_id}|${ch.challenge_nonce_b64}|${newAuthSaltB64}|${newAuthSecretB64}|${vaultSha384Hex}|${canonicalKdfJson}`,
+        );
+        const sig = await account.client.crypto.hybridSign(
+          account.client.sigKeypair.privateKey,
+          utf8Encode("campfire-recovery-reset-v2|"),
+          resetMsg,
+        );
+        await account.client.recoveryComplete({
+          challenge_id: ch.challenge_id,
+          device_id: account.payload.device_id,
+          new_auth_salt_b64: newAuthSaltB64,
+          new_auth_secret_b64: newAuthSecretB64,
+          new_password_wrapped_vault: b64Encode(newWrappedVault),
+          kdf_params_json: newKdf,
+          signature_b64: b64Encode(sig),
+        });
+      } finally {
+        await account.client.crypto.releaseKeyHandle?.(recKeys.recoveryVaultKey);
+        if (unwrapKeys && unwrapKeys !== recKeys) {
+          await account.client.crypto.releaseKeyHandle?.(unwrapKeys.recoveryVaultKey);
+          unwrapKeys.recoveryVaultKey.fill(0);
+          unwrapKeys.recoveryAuthSecret.fill(0);
+        }
+        recKeys.recoveryVaultKey.fill(0);
+        recKeys.recoveryAuthSecret.fill(0);
+        if (newPwKeys) {
+          await account.client.crypto.releaseKeyHandle?.(newPwKeys.vaultKey);
+          newPwKeys.vaultKey.fill(0);
+          newPwKeys.authSecret.fill(0);
+        }
+        vaultPlain?.fill(0);
+      }
       clearRecoveryForm();
       setRecOpen(false);
       report("Password updated and key backup re-encrypted. All devices (including this one) must sign back in.");

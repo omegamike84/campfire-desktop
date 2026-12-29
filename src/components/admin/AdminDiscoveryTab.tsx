@@ -235,9 +235,17 @@ export function AdminDiscoveryTab({ client, onConfirm, onToast }: AdminDiscovery
     setNotice(null);
     try {
       const res = await client.syncConstellationHubs();
-      const msg = `Constellation sync: ${res.synced ?? 0} synced, ${res.failed_over ?? 0} failed over, ${res.failed_back ?? 0} failed back.`;
-      setNotice(msg);
-      onToast?.(msg);
+      const errs = Array.isArray(res.errors) ? res.errors : [];
+      const delisted = Number(res.delisted ?? 0);
+      const base = `Constellation sync: ${res.synced ?? 0} synced, ${res.failed_over ?? 0} failed over, ${res.failed_back ?? 0} failed back${delisted > 0 ? `, ${delisted} delisted` : ""}.`;
+      if (errs.length > 0 || delisted > 0) {
+        const msg = errs.length > 0 ? `${base} Errors: ${errs.join("; ")}` : base;
+        setError(msg);
+        onToast?.(msg);
+      } else {
+        setNotice(base);
+        onToast?.(base);
+      }
       await loadAll();
     } catch (err) {
       setError(formatAdminError(err));
@@ -409,7 +417,7 @@ export function AdminDiscoveryTab({ client, onConfirm, onToast }: AdminDiscovery
                     padding: "10px",
                     borderRadius: "var(--radius-sm)",
                     border: "1px solid var(--cf-border)",
-                    background: "var(--cf-surface-raised)",
+                    background: "var(--cf-bg-surface)",
                     display: "grid",
                     gap: "6px",
                   }}
@@ -503,11 +511,17 @@ export function AdminDiscoveryTab({ client, onConfirm, onToast }: AdminDiscovery
                       Constellation DMs
                     </label>
                   </div>
-                  {(hub.voucher_expires_at || hub.last_error) && (
+                  {(hub.voucher_expires_at || hub.last_error || (hub.enable_constellation_dms && !hub.has_cached_voucher)) && (
                     <div style={{ fontSize: "0.78em", display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                      {hub.voucher_expires_at && (
-                        <span className="muted">Voucher expires: {hub.voucher_expires_at}</span>
-                      )}
+                      {hub.voucher_expires_at ? (
+                        <span className="muted">
+                          Voucher expires: {new Date(hub.voucher_expires_at).toLocaleString()}
+                        </span>
+                      ) : hub.enable_constellation_dms && !hub.has_cached_voucher ? (
+                        <span style={{ color: "var(--cf-warning)" }}>
+                          Voucher pending — click Sync hubs
+                        </span>
+                      ) : null}
                       {hub.last_error && (
                         <span style={{ color: "var(--cf-danger)" }}>Status: {hub.last_error}</span>
                       )}

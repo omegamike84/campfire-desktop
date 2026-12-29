@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from "preact/hooks";
 import type { MutableRef } from "preact/hooks";
-import { hexEncode, PortableTofuMismatchError } from "@campfire/sdk/browser";
+import { b64Decode, hexEncode, PortableTofuMismatchError } from "@campfire/sdk/browser";
+import { readApprovedImageBytes } from "../sdk/tauriAdapters";
 import { formatSafetyCode } from "../components/FingerprintModal";
 import type { FingerprintModalState } from "../components/AppModals";
 import { friendlySettingsError } from "../components/settings/settingsHelpers";
@@ -12,7 +13,7 @@ import {
   fetchHearthStatus,
 } from "../services/desktopFeatures";
 import type { EmojiCache } from "../services/emojiCache";
-import type { AttachmentCache } from "../services/fileTransfer";
+import { isAllowedImageMagic, type AttachmentCache } from "../services/fileTransfer";
 import type { LiveKitJsMediaTransport } from "../services/mediaTransport";
 import { storeListMessages, storeUpsertMessages } from "../sdk/storeClient";
 import type {
@@ -114,10 +115,6 @@ export function useConversationController(params: {
       const manager = managerRef.current;
       const acc = manager?.getAccount(accountKey);
       if (!manager || !acc) throw new Error("Account is not connected.");
-      const dm = acc.dms.find((d) => d.channel_id === channelId);
-      if (dm && !dm.is_group) {
-        void manager.ensureDmRatchetSession(accountKey, channelId).catch(() => {});
-      }
       const { epoch } = await manager.ensureChannelCek(accountKey, channelId);
       const deniable = manager.shouldSendDeniableDm(accountKey, channelId);
       const sent = await acc.client.sendMessage(channelId, text, {
@@ -172,17 +169,39 @@ export function useConversationController(params: {
       if (!manager || !acc) return;
       setUploadingAttachment(true);
       try {
-        const res = await attachmentCacheRef.current.uploadEncryptedAttachmentFromToken(
-          acc,
-          activeConv.channelId,
-          {
-            token: dto.token,
-            filename: dto.filename,
-            size_bytes: dto.size_bytes,
-            mime_guess: dto.mime_guess || "application/octet-stream",
-            header_b64: dto.header_b64 || "",
-          },
-        );
+        const cap = acc.payload.max_upload_bytes ?? 25 * 1024 * 1024;
+        let headerMime: string | null = null;
+        if (dto.header_b64) {
+          try {
+            headerMime = isAllowedImageMagic(b64Decode(dto.header_b64));
+          } catch {
+            headerMime = null;
+          }
+        }
+        const res =
+          headerMime && dto.size_bytes <= cap
+            ? await (async () => {
+                const rawBytes = await readApprovedImageBytes(dto.token, cap);
+                const imgFile = new File([rawBytes.slice()], dto.filename, {
+                  type: headerMime || dto.mime_guess || "application/octet-stream",
+                });
+                return attachmentCacheRef.current.uploadEncryptedAttachment(
+                  acc,
+                  activeConv.channelId,
+                  imgFile,
+                );
+              })()
+            : await attachmentCacheRef.current.uploadEncryptedAttachmentFromToken(
+                acc,
+                activeConv.channelId,
+                {
+                  token: dto.token,
+                  filename: dto.filename,
+                  size_bytes: dto.size_bytes,
+                  mime_guess: dto.mime_guess || "application/octet-stream",
+                  header_b64: dto.header_b64 || "",
+                },
+              );
         if (res.suggestP2p) {
           showToast(
             `File "${dto.filename}" exceeds the server upload cap. Attach via picker in a 1:1 DM for direct P2P transfer.`,
@@ -293,10 +312,6 @@ export function useConversationController(params: {
     const k = convKey(activeConv.accountKey, activeConv.channelId);
     let cancelled = false;
     let serverLoaded = false;
-
-    if (activeConv.kind === "dm") {
-      void manager.ensureDmRatchetSession(activeConv.accountKey, activeConv.channelId).catch(() => {});
-    }
 
     void storeListMessages(activeConv.accountKey, activeConv.channelId, 500)
       .then((rows) => {

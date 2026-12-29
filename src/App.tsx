@@ -598,7 +598,11 @@ export function App() {
           if (!acc) return;
           await acc.client.sendFriendRequest(handle);
           await managerRef.current?.refreshDirectoryState(ak);
-          showToast(`Friend request sent to ${handle}`);
+          showToast(
+            handle.trim().toLowerCase().startsWith("campfire://contact/")
+              ? "Friend request sent via PQ Contact Card"
+              : `Friend request sent to ${handle}`,
+          );
         }}
         onToggleSpark={(ak, cid, active) => {
           const acc = managerRef.current?.getAccount(ak);
@@ -670,6 +674,7 @@ export function App() {
                   channelId: cid,
                   identity: tile.identity,
                   name: tile.name,
+                  label: popoutId,
                 });
                 setStreamPopoutIdentities([...activeStreamPopoutsRef.current.values()].map((e) => e.identity));
                 emitStreamPopoutSync({
@@ -719,6 +724,19 @@ export function App() {
           inspectorOpen={inspectorOpen}
           sidebarOpen={sidebarOpen}
           uploadingAttachment={uploadingAttachment}
+          anyModalOpen={Boolean(
+            showOnboarding ||
+              showSettings ||
+              showAdmin ||
+              showGroupDm ||
+              showMetaContact ||
+              showPollModal ||
+              showArchiveModal ||
+              lightbox ||
+              fpModal ||
+              incomingCall,
+          )}
+          canEditMessages={!managerRef.current?.shouldSendDeniableDm(activeConv.accountKey, activeConv.channelId)}
           focusMessageId={focusMessageId}
           onFocusMessageHandled={() => setFocusMessageId(null)}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}

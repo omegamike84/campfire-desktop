@@ -42,9 +42,62 @@ export function usePopoutController(
   const mediaStateRef = useRef<MediaState>(mediaState);
   const pendingPopoutSyncRef = useRef<Set<string>>(new Set());
   const activeStreamPopoutsRef = useRef<
-    Map<string, { accountKey: string; channelId: string; identity: string; name: string }>
+    Map<string, { accountKey: string; channelId: string; identity: string; name: string; label?: string }>
   >(new Map());
   const [streamPopoutIdentities, setStreamPopoutIdentities] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let cancelled = false;
+    let unlistenClosed: (() => void) | undefined;
+    let bc: BroadcastChannel | null = null;
+    const dropByMatch = (matchFn: (e: { accountKey: string; channelId: string; identity: string; label?: string }) => boolean) => {
+      const tracked = activeStreamPopoutsRef.current;
+      let changed = false;
+      for (const [k, entry] of [...tracked.entries()]) {
+        if (matchFn(entry)) {
+          tracked.delete(k);
+          changed = true;
+        }
+      }
+      if (changed) {
+        setStreamPopoutIdentities([...tracked.values()].map((e) => e.identity));
+      }
+    };
+    if ("__TAURI_INTERNALS__" in window) {
+      void import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen<string>("popout-window-closed", (ev) => {
+            const label = String(ev.payload ?? "");
+            if (label) dropByMatch((e) => e.label === label);
+          }),
+        )
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlistenClosed = fn;
+        })
+        .catch(() => {});
+    }
+    if (typeof BroadcastChannel !== "undefined") {
+      bc = new BroadcastChannel("campfire-desktop-stream-popout-v1");
+      bc.onmessage = (ev: MessageEvent<{ type?: string; accountKey?: string; channelId?: string; streamerIdentity?: string }>) => {
+        const msg = ev.data;
+        if (msg?.type === "stream_popout_closed" && msg.accountKey && msg.channelId && msg.streamerIdentity) {
+          dropByMatch(
+            (e) =>
+              e.accountKey === msg.accountKey &&
+              e.channelId === msg.channelId &&
+              e.identity === msg.streamerIdentity,
+          );
+        }
+      };
+    }
+    return () => {
+      cancelled = true;
+      unlistenClosed?.();
+      bc?.close();
+    };
+  }, []);
 
   const queuePopoutSync = useCallback((accountKey: string, channelId: string) => {
     pendingPopoutSyncRef.current.add(convKey(accountKey, channelId));

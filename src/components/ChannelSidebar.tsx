@@ -215,7 +215,7 @@ export function ChannelSidebar({
                   className="input"
                   aria-label="Friend handle"
                   style={{ padding: "5px 8px", fontSize: "0.82em" }}
-                  placeholder="Add friend handle..."
+                  placeholder="Handle or campfire://contact/..."
                   value={friendHandle}
                   onInput={(e) => setFriendHandle((e.target as HTMLInputElement).value)}
                 />
