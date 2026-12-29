@@ -49,9 +49,10 @@ test("computeVirtualWindow caps DOM rows at <= 60 across 10,500 messages", () =>
 });
 
 test("room-pack and jukebox signing payload builders match server pqc.py contract", () => {
-  assert.equal(ROOM_PACK_SIG_DOMAIN, "campfire-room-pack-v1|");
-  assert.equal(JUKEBOX_SIG_DOMAIN, "campfire-jukebox-v1|");
+  assert.equal(ROOM_PACK_SIG_DOMAIN, "campfire-room-pack-sig-v1|");
+  assert.equal(JUKEBOX_SIG_DOMAIN, "campfire-jukebox-sig-v1|");
   assert.equal(slugifySceneId("Cozy Cabin v1!"), "cozy_cabin_v1");
+  assert.equal(slugifySceneId("Sky-Deck #2"), "sky_deck_2");
   assert.equal(canonicalJsonCompact({ b: 2, a: [3, { d: 4, c: 1 }] }), '{"a":[3,{"c":1,"d":4}],"b":2}');
 
   const s = "a".repeat(96);

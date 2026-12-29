@@ -222,7 +222,6 @@ fn main() {
             store::store_switch_to_os_keyring,
             store::store_lock,
             store::store_upsert_account,
-            store::store_list_accounts,
             store::store_list_accounts_sealed,
             store::store_delete_account,
             store::store_get_pin,

@@ -35,6 +35,20 @@ interface Props {
   onSuccess: (message: string) => void;
 }
 
+function isNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const anyErr = err as { status?: number; statusCode?: number; message?: string };
+  const code = anyErr.status ?? anyErr.statusCode;
+  if (code === 404 || code === 405) return true;
+  const msg = String(anyErr.message ?? err);
+  return /\b(404|405)\b/.test(msg);
+}
+
+function countWords(raw: string): number {
+  const trimmed = raw.trim();
+  return trimmed ? trimmed.split(/\s+/).length : 0;
+}
+
 export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props) {
   const [step, setStep] = useState<"server" | "auth" | "backup">("server");
   const [serverInput, setServerInput] = useState("");
@@ -67,16 +81,19 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
   const [spotIndices, setSpotIndices] = useState<number[]>([]);
   const [spotInputs, setSpotInputs] = useState<Record<number, string>>({});
   const [copiedBackup, setCopiedBackup] = useState(false);
+  const [backupOrigin, setBackupOrigin] = useState<"register" | "admin_reset">("register");
 
   // Signed-out recovery / admin reset state
   const [recoverKind, setRecoverKind] = useState<"mnemonic" | "admin_token">("mnemonic");
   const [recoverWords, setRecoverWords] = useState("");
   const [recoverSaltInput, setRecoverSaltInput] = useState("");
+  const [showLegacySalt, setShowLegacySalt] = useState(false);
   const [recoverToken, setRecoverToken] = useState("");
   const [recoverNewPass, setRecoverNewPass] = useState("");
   const [recoverConfirmPass, setRecoverConfirmPass] = useState("");
   const [recoverMfaCode, setRecoverMfaCode] = useState("");
   const [recoverSuccess, setRecoverSuccess] = useState<string | null>(null);
+  const recoverSaltRef = useRef<HTMLInputElement | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -228,8 +245,9 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
             const rp = await client.recoveryParams(normUser);
             if (rp.recovery_salt) saltB64 = rp.recovery_salt.trim();
             recKdf = rp.kdf_params_json ?? {};
-          } catch {
-            // Legacy server fallback: try login-challenge if recovery/params returns 404.
+          } catch (rpErr) {
+            // Legacy server fallback: ONLY try loginChallenge on 404/405.
+            if (!isNotFoundError(rpErr)) throw rpErr;
             const lc = (await client.loginChallenge(normUser)) as {
               recovery_salt?: string;
               kdf_params_json?: Record<string, unknown>;
@@ -239,18 +257,19 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
           }
         }
         if (!saltB64) {
-          setError("This legacy server does not provide recovery parameters. Expand Advanced below to enter the Recovery Salt from your backup kit.");
+          setShowLegacySalt(true);
+          window.setTimeout(() => recoverSaltRef.current?.focus(), 0);
+          setError("This legacy server does not provide recovery parameters. Enter the Recovery Salt from your backup kit below.");
           return;
         }
         const saltBytes = b64Decode(saltB64);
+        const initMem = Number(recKdf.memory_kib ?? ARGON2_MEMORY_KIB);
+        const initTime = Number(recKdf.time_cost ?? ARGON2_TIME_COST);
+        const initPar = Number(recKdf.parallelism ?? ARGON2_PARALLELISM);
         const recKeys = await client.crypto.deriveRecoveryKeys(
           utf8Encode(wordCheck.normalized),
           saltBytes,
-          {
-            memoryKib: Number(recKdf.memory_kib ?? ARGON2_MEMORY_KIB),
-            timeCost: Number(recKdf.time_cost ?? ARGON2_TIME_COST),
-            parallelism: Number(recKdf.parallelism ?? ARGON2_PARALLELISM),
-          },
+          { memoryKib: initMem, timeCost: initTime, parallelism: initPar },
         );
         const ch = await client.recoveryChallenge({
           username: normUser,
@@ -259,15 +278,17 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
           backup_code: backupCode,
         });
         const kdf = ch.kdf_params_json ?? {};
-        const unwrapKeys = await client.crypto.deriveRecoveryKeys(
-          utf8Encode(wordCheck.normalized),
-          saltBytes,
-          {
-            memoryKib: Number(kdf.memory_kib ?? ARGON2_MEMORY_KIB),
-            timeCost: Number(kdf.time_cost ?? ARGON2_TIME_COST),
-            parallelism: Number(kdf.parallelism ?? ARGON2_PARALLELISM),
-          },
-        );
+        const chMem = Number(kdf.memory_kib ?? ARGON2_MEMORY_KIB);
+        const chTime = Number(kdf.time_cost ?? ARGON2_TIME_COST);
+        const chPar = Number(kdf.parallelism ?? ARGON2_PARALLELISM);
+        const unwrapKeys =
+          chMem === initMem && chTime === initTime && chPar === initPar
+            ? recKeys
+            : await client.crypto.deriveRecoveryKeys(
+                utf8Encode(wordCheck.normalized),
+                saltBytes,
+                { memoryKib: chMem, timeCost: chTime, parallelism: chPar },
+              );
         const vaultPlain = await client.crypto.unwrapVault(
           unwrapKeys.recoveryVaultKey,
           b64Decode(ch.recovery_wrapped_vault),
@@ -412,15 +433,24 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
           totp_code: totpCode,
           backup_code: backupCode,
         });
+        const recSaltB64 = b64Encode(recSalt);
         setPassword(recoverNewPass);
         setRecoverToken("");
         setRecoverNewPass("");
         setRecoverConfirmPass("");
         setRecoverMfaCode("");
+        setMnemonic(newWords);
+        setRecoverySaltB64(recSaltB64);
+        setCopiedBackup(false);
+        setSpotInputs({});
+        const picks = new Set<number>();
+        while (picks.size < 3) picks.add(Math.floor(Math.random() * 24));
+        setSpotIndices([...picks].sort((a, b) => a - b));
+        setBackupOrigin("admin_reset");
         setRecoverSuccess(
-          "Password reset complete using admin token. Save a new 24-word recovery kit after signing in.",
+          "Admin reset succeeded with fresh encryption keys (older history is unreadable without your previous recovery key). Save your NEW 24-word recovery key below before signing in.",
         );
-        setMode("login");
+        setStep("backup");
       }
     } catch (err) {
       setError(String(err));
@@ -501,6 +531,17 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
         setError(`Word #${idx + 1} does not match your recovery backup.`);
         return;
       }
+    }
+    if (backupOrigin === "admin_reset") {
+      setError(null);
+      setBackupOrigin("register");
+      setMnemonic("");
+      setRecoverySaltB64("");
+      setSpotInputs({});
+      setRecoverSuccess("New 24-word recovery key verified. Sign in with your new password.");
+      setMode("login");
+      setStep("auth");
+      return;
     }
     setError(null);
     setBusy(true);
@@ -607,8 +648,8 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
           )}
         </div>
 
-        {error && <div class="alert alert-danger">{error}</div>}
-        {recoverSuccess && <div class="trust-pill verified">{recoverSuccess}</div>}
+        {error && <div class="alert alert-danger" role="alert">{error}</div>}
+        {recoverSuccess && <div class="trust-pill verified" role="status">{recoverSuccess}</div>}
 
         {step === "server" && (
           <form class="stack" onSubmit={handleDiscover}>
@@ -827,7 +868,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
                 {recoverKind === "mnemonic" ? (
                   <>
                     <label class="field">
-                      <span>24-Word Recovery Phrase</span>
+                      <span>24-Word Recovery Phrase ({countWords(recoverWords)} / 24 words)</span>
                       <textarea
                         rows={3}
                         value={recoverWords}
@@ -836,11 +877,16 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
                         required
                       />
                     </label>
-                    <details class="field">
+                    <details
+                      class="field"
+                      open={showLegacySalt}
+                      onToggle={(e) => setShowLegacySalt((e.currentTarget as HTMLDetailsElement).open)}
+                    >
                       <summary class="muted" style={{ cursor: "pointer", fontSize: "0.82em" }}>
                         Advanced: manual recovery salt (legacy servers)
                       </summary>
                       <input
+                        ref={recoverSaltRef}
                         type="text"
                         value={recoverSaltInput}
                         onInput={(e) => setRecoverSaltInput((e.target as HTMLInputElement).value)}
@@ -979,20 +1025,22 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
               ))}
             </div>
             {recoverySaltB64 && (
-              <div class="field">
-                <span class="field-label">Recovery Salt (save alongside your 24 words)</span>
+              <details class="field">
+                <summary class="muted" style={{ cursor: "pointer", fontSize: "0.82em" }}>
+                  Optional legacy server salt (also saved in downloadable .txt backup)
+                </summary>
                 <code class="fingerprint-box">{recoverySaltB64}</code>
-              </div>
+              </details>
             )}
             <div class="row-start">
               <button
                 class="btn"
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard.writeText(
-                    `${mnemonic}\n\nRecovery Salt: ${recoverySaltB64}`,
-                  );
-                  setCopiedBackup(true);
+                  void navigator.clipboard
+                    ?.writeText(`${mnemonic}\n\nRecovery Salt: ${recoverySaltB64}`)
+                    .then(() => setCopiedBackup(true))
+                    .catch(() => setError("Could not copy to clipboard. Use Save Printable Backup (.txt) instead."));
                 }}
               >
                 {copiedBackup ? "Copied" : "Copy 24 Words & Salt"}
@@ -1024,11 +1072,19 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
               </div>
             </div>
             <div class="row-between">
-              <button class="btn" type="button" onClick={() => setStep("auth")}>
-                Back
-              </button>
+              {backupOrigin !== "admin_reset" ? (
+                <button class="btn" type="button" onClick={() => setStep("auth")}>
+                  Back
+                </button>
+              ) : (
+                <span />
+              )}
               <button class="btn btn-primary" type="submit" disabled={busy}>
-                {busy ? "Registering PQ identity…" : "Create & Connect Account"}
+                {busy
+                  ? "Registering PQ identity…"
+                  : backupOrigin === "admin_reset"
+                    ? "Confirm Saved & Continue to Sign In"
+                    : "Create & Connect Account"}
               </button>
             </div>
           </form>

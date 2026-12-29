@@ -266,6 +266,9 @@ export function ChatView({
   const [unreadWhileUp, setUnreadWhileUp] = useState(0);
   const [dragActive, setDragActive] = useState(false);
   const [mentionIdx, setMentionIdx] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
+  const [caretPos, setCaretPos] = useState<number | null>(null);
+  const [dismissedEpochNoticeKey, setDismissedEpochNoticeKey] = useState<string | null>(null);
   const [slashIdx, setSlashIdx] = useState(0);
   const [sending, setSending] = useState(false);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
@@ -274,12 +277,17 @@ export function ChatView({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
-  const prevMsgCountRef = useRef(messages.length);
+  const dragDepthRef = useRef(0);
+  const lastTailIdRef = useRef<string | null>(messages[messages.length - 1]?.message_id ?? null);
 
   const jumpToMessage = (targetId: string) => {
     const idx = messages.findIndex((m) => m.message_id === targetId);
     if (idx < 0) return false;
-    setWindowStart(Math.max(0, Math.min(idx - 10, Math.max(0, messages.length - MAX_VISIBLE_DOM_ROWS))));
+    const targetStart = Math.max(0, Math.min(idx - 10, Math.max(0, messages.length - MAX_VISIBLE_DOM_ROWS)));
+    const targetScroll = Math.max(0, idx * 64 - Math.floor(viewportHeight / 2));
+    setWindowStart(targetStart);
+    setScrollTop(targetScroll);
+    if (feedRef.current) feedRef.current.scrollTop = targetScroll;
     setHighlightedId(targetId);
     if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
     highlightTimerRef.current = window.setTimeout(() => {
@@ -305,9 +313,16 @@ export function ChatView({
     };
   }, []);
 
-  // Clear conversation-scoped composer state and re-anchor virtualized window on switch.
+  // Clear conversation-scoped composer & scroll state and re-anchor virtualized window on switch.
   useEffect(() => {
     setWindowStart(Math.max(0, messages.length - MAX_VISIBLE_DOM_ROWS));
+    setIsScrolledUp(false);
+    setUnreadWhileUp(0);
+    setScrollTop(0);
+    setConfirmDeleteId(null);
+    setMentionDismissed(false);
+    setMentionIdx(0);
+    lastTailIdRef.current = messages[messages.length - 1]?.message_id ?? null;
     setEditingMsg(null);
     setReplyTo(null);
     setReactTargetId(null);
@@ -315,8 +330,18 @@ export function ChatView({
   }, [conversation.accountKey, conversation.channelId]);
 
   useEffect(() => {
-    const delta = messages.length - prevMsgCountRef.current;
-    prevMsgCountRef.current = messages.length;
+    const tailId = messages[messages.length - 1]?.message_id ?? null;
+    const prevTailId = lastTailIdRef.current;
+    let appendedNew = 0;
+    if (tailId && tailId !== prevTailId) {
+      if (prevTailId) {
+        const prevIdx = messages.findIndex((m) => m.message_id === prevTailId);
+        appendedNew = prevIdx >= 0 ? messages.length - 1 - prevIdx : 1;
+      } else {
+        appendedNew = 0;
+      }
+    }
+    lastTailIdRef.current = tailId;
     const el = feedRef.current;
     const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     if (nearBottom) {
@@ -330,10 +355,10 @@ export function ChatView({
           setViewportHeight(feedRef.current.clientHeight || 520);
         }
       });
-    } else if (delta > 0) {
-      setUnreadWhileUp((n) => n + delta);
+    } else if (appendedNew > 0) {
+      setUnreadWhileUp((n) => n + appendedNew);
     }
-  }, [messages.length]);
+  }, [messages.length, messages[messages.length - 1]?.message_id]);
 
   // Listen for Tauri native DragDropEvent (`desktop-files-dropped`) for zero-RAM path upload.
   useEffect(() => {
@@ -409,9 +434,16 @@ export function ChatView({
   );
 
   const mentionMatch = useMemo(() => {
-    const m = /(?:^|[\s([{"'])@([a-zA-Z0-9._-]{0,32})$/.exec(draft);
+    if (mentionDismissed) return null;
+    const pos = caretPos === null ? draft.length : Math.min(caretPos, draft.length);
+    const before = draft.slice(0, pos);
+    const m = /(?:^|[\s([{"'])@([a-zA-Z0-9._-]{0,32})$/.exec(before);
     return m ? m[1].toLowerCase() : null;
-  }, [draft]);
+  }, [draft, caretPos, mentionDismissed]);
+
+  useEffect(() => {
+    setMentionIdx(0);
+  }, [mentionMatch]);
 
   const mentionSuggestions = useMemo(() => {
     if (mentionMatch === null || mentionMembers.length === 0) return [];
@@ -425,8 +457,18 @@ export function ChatView({
   }, [mentionMatch, mentionMembers]);
 
   const insertMention = (username: string) => {
-    setDraft((prev) => prev.replace(/@([a-zA-Z0-9._-]{0,32})$/, `@${username} `));
-    textareaRef.current?.focus();
+    const pos = textareaRef.current?.selectionStart ?? draft.length;
+    const before = draft.slice(0, pos);
+    const after = draft.slice(pos);
+    const replaced = before.replace(/@([a-zA-Z0-9._-]{0,32})$/, `@${username} `);
+    const nextPos = replaced.length;
+    setDraft(replaced + after);
+    setMentionDismissed(false);
+    setCaretPos(nextPos);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(nextPos, nextPos);
+    });
   };
 
   const byId = useMemo(() => new Map(messages.map((m) => [m.message_id, m])), [messages]);
@@ -513,9 +555,18 @@ export function ChatView({
       }
       if (e.key === "Escape") {
         e.preventDefault();
-        setDraft((d) => `${d} `);
+        setMentionDismissed(true);
         return;
       }
+    }
+    if (e.key === "Escape" && (editingMsg || replyTo)) {
+      e.preventDefault();
+      if (editingMsg) {
+        setEditingMsg(null);
+        setDraft("");
+      }
+      if (replyTo) setReplyTo(null);
+      return;
     }
     if (slashSuggestions.length > 0) {
       if (e.key === "ArrowDown") {
@@ -547,7 +598,11 @@ export function ChatView({
             setReplyTo(null);
             setDraft(parsed.body);
             requestAnimationFrame(() => {
-              textareaRef.current?.focus();
+              const ta = textareaRef.current;
+              if (ta) {
+                ta.focus();
+                ta.setSelectionRange(parsed.body.length, parsed.body.length);
+              }
               resizeComposer();
             });
             return;
@@ -566,24 +621,39 @@ export function ChatView({
       className="chat-pane"
       aria-label={conversation.title}
       style={{ position: "relative" }}
-      onDragOver={(e) => {
+      onDragEnter={(e) => {
         if (e.dataTransfer?.types?.includes("Files")) {
           e.preventDefault();
+          dragDepthRef.current += 1;
           setDragActive(true);
         }
       }}
-      onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setDragActive(false);
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes("Files")) {
+          e.preventDefault();
+        }
+      }}
+      onDragLeave={() => {
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setDragActive(false);
       }}
       onDrop={(e) => {
         e.preventDefault();
+        dragDepthRef.current = 0;
         setDragActive(false);
-        const file = e.dataTransfer?.files?.[0];
-        if (file) void onAttachFile(file);
+        const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+        if (files.length > 0) {
+          void (async () => {
+            for (const f of files) {
+              await onAttachFile(f);
+            }
+          })();
+        }
       }}
     >
       {dragActive && (
         <div
+          role="status"
           style={{
             position: "absolute",
             inset: "8px",
@@ -599,7 +669,7 @@ export function ChatView({
             pointerEvents: "none",
           }}
         >
-          Drop file to encrypt and send
+          Drop file(s) to encrypt and send
         </div>
       )}
       <header className="chat-header">
@@ -632,13 +702,19 @@ export function ChatView({
           {(hasBots || botNames.length > 0) && (
             <span
               className="trust-pill warning"
+              tabIndex={0}
+              aria-label={
+                botNames.length > 0
+                  ? `Bots or AI agents present: ${botNames.join(", ")}`
+                  : "One or more bots or AI agents have access to this channel"
+              }
               title={
                 botNames.length > 0
                   ? `Bots / AI agents present: ${botNames.join(", ")}`
                   : "One or more bots or AI agents have access to this channel"
               }
             >
-              AI Bot Present
+              Bot / AI Present
             </span>
           )}
         </div>
@@ -706,14 +782,22 @@ export function ChatView({
           <span>One or more messages in this view failed signature verification.</span>
         </div>
       )}
-      {(missingHistoricalKeysNotice || (historyMeta?.missingEpochs?.length ?? 0) > 0) && (
-        <div className="trust-banner" role="status">
-          <span>
-            Some older messages were encrypted before this device joined (missing epoch key
-            {(historyMeta?.missingEpochs?.length ?? 0) > 1 ? "s" : ""}). Approve or sync keys from an existing device, or restore via your recovery backup.
-          </span>
-        </div>
-      )}
+      {(missingHistoricalKeysNotice || (historyMeta?.missingEpochs?.length ?? 0) > 0) &&
+        dismissedEpochNoticeKey !== `${conversation.accountKey}::${conversation.channelId}` && (
+          <div className="trust-banner" role="status" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+            <span>
+              Some older messages were encrypted before this device joined (missing epoch key
+              {(historyMeta?.missingEpochs?.length ?? 0) > 1 ? "s" : ""}). Approve or sync keys from an existing device, or restore via your recovery backup.
+            </span>
+            <button
+              type="button"
+              className="btn sm ghost"
+              onClick={() => setDismissedEpochNoticeKey(`${conversation.accountKey}::${conversation.channelId}`)}
+            >
+              Got it
+            </button>
+          </div>
+        )}
 
       <div
         ref={feedRef}
@@ -1221,14 +1305,23 @@ export function ChatView({
               aria-label={`Message ${conversation.kind === "channel" ? `#${conversation.title}` : conversation.title}`}
               placeholder={`Message ${conversation.kind === "channel" ? `#${conversation.title}` : conversation.title}...`}
               onInput={(e) => {
-                setDraft((e.target as HTMLTextAreaElement).value);
+                const ta = e.target as HTMLTextAreaElement;
+                setDraft(ta.value);
+                setCaretPos(ta.selectionStart);
+                setMentionDismissed(false);
                 resizeComposer();
               }}
+              onClick={(e) => setCaretPos((e.target as HTMLTextAreaElement).selectionStart)}
+              onKeyUp={(e) => setCaretPos((e.target as HTMLTextAreaElement).selectionStart)}
               onPaste={(e) => {
-                const file = e.clipboardData?.files?.[0];
-                if (file) {
+                const files = e.clipboardData?.files ? Array.from(e.clipboardData.files) : [];
+                if (files.length > 0) {
                   e.preventDefault();
-                  void onAttachFile(file);
+                  void (async () => {
+                    for (const f of files) {
+                      await onAttachFile(f);
+                    }
+                  })();
                 }
               }}
               onKeyDown={onComposerKeyDown}

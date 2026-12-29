@@ -1,10 +1,11 @@
-import { useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useState } from "preact/hooks";
 import type { ComponentType } from "preact";
 
 interface LazyModalProps<P extends Record<string, any>> {
   loader: () => Promise<ComponentType<P>>;
   componentProps: P;
   label?: string;
+  onClose?: () => void;
 }
 
 /**
@@ -15,9 +16,17 @@ export function LazyModal<P extends Record<string, any>>({
   loader,
   componentProps,
   label = "Loading…",
+  onClose,
 }: LazyModalProps<P>) {
   const [Comp, setComp] = useState<ComponentType<P> | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+
+  const retry = useCallback(() => {
+    setErr(null);
+    setComp(null);
+    setAttempt((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -31,21 +40,64 @@ export function LazyModal<P extends Record<string, any>>({
     return () => {
       cancelled = true;
     };
-  }, [loader]);
+  }, [loader, attempt]);
+
+  useEffect(() => {
+    if (Comp || !onClose) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [Comp, onClose]);
 
   if (err) {
     return (
-      <div className="modal-backdrop">
-        <div className="modal" role="alert">
-          <div className="banner danger">Failed to load dialog: {err}</div>
+      <div
+        className="modal-backdrop"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) onClose?.();
+        }}
+      >
+        <div
+          className="modal-card"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Failed to load dialog"
+          style={{ padding: "20px", maxWidth: "420px", display: "flex", flexDirection: "column", gap: "12px" }}
+        >
+          <div className="alert alert-danger" role="alert">
+            Failed to load dialog: {err}
+          </div>
+          <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
+            <button type="button" className="btn sm" onClick={retry}>
+              Retry
+            </button>
+            {onClose && (
+              <button type="button" className="btn ghost sm" onClick={onClose}>
+                Close
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );
   }
   if (!Comp) {
     return (
-      <div className="modal-backdrop">
-        <div className="modal" role="status" aria-live="polite" style={{ padding: "24px", textAlign: "center" }}>
+      <div
+        className="modal-backdrop"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) onClose?.();
+        }}
+      >
+        <div
+          className="modal-card"
+          role="dialog"
+          aria-modal="true"
+          aria-live="polite"
+          style={{ padding: "24px", textAlign: "center", minWidth: "240px" }}
+        >
           <span className="muted">{label}</span>
         </div>
       </div>

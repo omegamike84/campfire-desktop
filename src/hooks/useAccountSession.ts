@@ -297,7 +297,9 @@ export function useAccountSession(p: UseAccountSessionParams): void {
           const emojiCid = curConv?.accountKey === ev.accountKey ? curConv.channelId : acc.channels[0]?.id;
           void emojiCacheRef.current
             .refreshServerEmojis(ev.accountKey, acc.client, emojiCid)
-            .then((map) => setCustomEmojisByAcc((prev) => new Map(prev).set(ev.accountKey, map)));
+            .then((map) => {
+              if (!cancelled) setCustomEmojisByAcc((prev) => new Map(prev).set(ev.accountKey, map));
+            });
           refreshServerIcon(ev.accountKey, acc);
           refreshAvatar(ev.accountKey, acc.payload.user_id);
           if (curConv?.accountKey === ev.accountKey) {
@@ -330,7 +332,9 @@ export function useAccountSession(p: UseAccountSessionParams): void {
           const emojiCid = curConv?.accountKey === ev.accountKey ? curConv.channelId : acc.channels[0]?.id;
           void emojiCacheRef.current
             .refreshServerEmojis(ev.accountKey, acc.client, emojiCid)
-            .then((map) => setCustomEmojisByAcc((prev) => new Map(prev).set(ev.accountKey, map)));
+            .then((map) => {
+              if (!cancelled) setCustomEmojisByAcc((prev) => new Map(prev).set(ev.accountKey, map));
+            });
         }
       } else if (ev.type === "friend_request") {
         playCue(prefsRef.current, "message");
@@ -576,6 +580,7 @@ export function useAccountSession(p: UseAccountSessionParams): void {
       const nextAudio = rawPrefs.audio_processing ?? readAudioProcessingPrefs();
       const hadLegacyStorage =
         legacyCustomKeys.length > 0 ||
+        Boolean(globalThis.localStorage?.getItem("campfire_desktop_custom_themes")) ||
         Boolean(globalThis.localStorage?.getItem("campfire_desktop_theme_preset")) ||
         Boolean(globalThis.localStorage?.getItem("campfire_desktop_ui_scale")) ||
         Boolean(globalThis.localStorage?.getItem("campfire_desktop_audio_processing_v1"));
@@ -596,12 +601,38 @@ export function useAccountSession(p: UseAccountSessionParams): void {
         await storeSavePreferences(loadedPrefs).catch(() => {});
         clearLegacyThemeLocalStorage();
         clearLegacyAudioProcessingLocalStorage();
+        if (cancelled) return;
       }
       setCustomThemes(nextCustomThemes);
       setActiveAudioProcessingPrefs(loadedPrefs.audio_processing);
       setPrefs(loadedPrefs);
       prefsRef.current = loadedPrefs;
       setInspectorOpen(loadedPrefs.show_inspector);
+      // Opt-in startup update check (strictly off by default — zero phone-home unless user opted in).
+      if (loadedPrefs.auto_check_updates === true) {
+        void (async () => {
+          let currentVersion = "0.1.0";
+          try {
+            const { getVersion } = await import("@tauri-apps/api/app");
+            currentVersion = (await getVersion()) || currentVersion;
+          } catch {
+            // fallback
+          }
+          const res = await invoke<{
+            status: string;
+            latest_version: string | null;
+            verified_signature: boolean;
+          }>("updater_check_update", { manifestUrl: null, currentVersion });
+          if (
+            !cancelled &&
+            res?.status === "update_available" &&
+            res.verified_signature &&
+            res.latest_version
+          ) {
+            showToast(`Verified update available: v${res.latest_version} (see Settings → About).`);
+          }
+        })().catch(() => {});
+      }
       const metas = await storeListMetaContacts().catch(() => []);
       if (cancelled) return;
       setMetaContacts(metas);

@@ -6,6 +6,7 @@ import {
   LiveKitJsMediaTransport,
   clampVolume,
   loadAudioProcessingPrefs,
+  setActiveAudioProcessingPrefs,
   shouldUseWssProxy,
   validateSframeMek,
   type LiveKitLikeModule,
@@ -203,6 +204,17 @@ test("loadAudioProcessingPrefs reads saved DSP settings and passes them to micro
       AUDIO_PROCESSING_STORAGE_KEY,
       JSON.stringify({ echoCancellation: false, noiseSuppression: true, autoGainControl: false }),
     );
+    // Plaintext localStorage must be ignored in favor of encrypted activeAudioProcessingPrefs.
+    assert.deepEqual(loadAudioProcessingPrefs(), {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    });
+    setActiveAudioProcessingPrefs({
+      echoCancellation: false,
+      noiseSuppression: true,
+      autoGainControl: false,
+    });
     assert.deepEqual(loadAudioProcessingPrefs(), {
       echoCancellation: false,
       noiseSuppression: true,
@@ -256,6 +268,7 @@ test("loadAudioProcessingPrefs reads saved DSP settings and passes them to micro
     });
     await t.disconnect();
   } finally {
+    setActiveAudioProcessingPrefs(undefined);
     if (prevStorage) {
       Object.defineProperty(globalThis, "localStorage", prevStorage);
     } else {

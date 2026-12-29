@@ -56,8 +56,10 @@ export function VoiceTab({
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
   const micRafRef = useRef<number | null>(null);
+  const micTestGenRef = useRef(0);
 
   const stopMicTest = () => {
+    micTestGenRef.current += 1;
     if (micRafRef.current !== null) {
       cancelAnimationFrame(micRafRef.current);
       micRafRef.current = null;
@@ -76,6 +78,7 @@ export function VoiceTab({
 
   const startMicTest = async () => {
     stopMicTest();
+    const gen = micTestGenRef.current;
     setMicTestError(null);
     if (!navigator.mediaDevices?.getUserMedia) {
       setMicTestError("Microphone preview is unavailable in this environment.");
@@ -87,10 +90,21 @@ export function VoiceTab({
           ? { deviceId: { exact: selectedInput } }
           : true;
       const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+      if (gen !== micTestGenRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       micStreamRef.current = stream;
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx();
       micCtxRef.current = ctx;
+      if (ctx.state === "suspended") {
+        await ctx.resume().catch(() => {});
+      }
+      if (gen !== micTestGenRef.current) {
+        stopMicTest();
+        return;
+      }
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
@@ -98,7 +112,7 @@ export function VoiceTab({
       const data = new Uint8Array(analyser.frequencyBinCount);
       setMicTesting(true);
       const tick = () => {
-        if (!micStreamRef.current) return;
+        if (gen !== micTestGenRef.current || !micStreamRef.current) return;
         analyser.getByteFrequencyData(data);
         let sum = 0;
         for (let i = 0; i < data.length; i += 1) sum += data[i];
@@ -108,8 +122,10 @@ export function VoiceTab({
       };
       micRafRef.current = requestAnimationFrame(tick);
     } catch (err) {
-      stopMicTest();
-      setMicTestError(err instanceof Error ? err.message : "Could not open selected microphone.");
+      if (gen === micTestGenRef.current) {
+        stopMicTest();
+        setMicTestError(err instanceof Error ? err.message : "Could not open selected microphone.");
+      }
     }
   };
 
@@ -355,6 +371,7 @@ export function VoiceTab({
               <button
                 type="button"
                 className={`btn sm${recordingBind === "ptt" ? " primary" : ""}`}
+                aria-pressed={recordingBind === "ptt"}
                 onClick={() => setRecordingBind(recordingBind === "ptt" ? null : "ptt")}
               >
                 {recordingBind === "ptt" ? "Cancel" : "Record"}
@@ -362,8 +379,9 @@ export function VoiceTab({
               <button
                 type="button"
                 className="btn sm"
-                disabled={!pttDraft}
+                disabled={!pttDraft && recordingBind !== "ptt"}
                 onClick={() => {
+                  if (recordingBind === "ptt") setRecordingBind(null);
                   setPttDraft("");
                   pttLatestRef.current = "";
                   pttDirtyRef.current = false;
@@ -401,6 +419,7 @@ export function VoiceTab({
               <button
                 type="button"
                 className={`btn sm${recordingBind === "mute" ? " primary" : ""}`}
+                aria-pressed={recordingBind === "mute"}
                 onClick={() => setRecordingBind(recordingBind === "mute" ? null : "mute")}
               >
                 {recordingBind === "mute" ? "Cancel" : "Record"}
@@ -408,8 +427,9 @@ export function VoiceTab({
               <button
                 type="button"
                 className="btn sm"
-                disabled={!muteDraft}
+                disabled={!muteDraft && recordingBind !== "mute"}
                 onClick={() => {
+                  if (recordingBind === "mute") setRecordingBind(null);
                   setMuteDraft("");
                   muteLatestRef.current = "";
                   muteDirtyRef.current = false;
@@ -422,6 +442,11 @@ export function VoiceTab({
           </label>
         </div>
 
+        {recordingBind && (
+          <div className="muted" role="status" aria-live="polite" style={{ fontSize: "0.78em" }}>
+            Press a key combination or Mouse4/Mouse5 to bind {recordingBind === "ptt" ? "Push-to-Talk" : "Mute Toggle"}; Escape cancels.
+          </div>
+        )}
         <div className="stack" style={{ gap: "6px" }}>
           <div className="row-start" style={{ gap: "8px", alignItems: "center" }}>
             <button
@@ -432,7 +457,11 @@ export function VoiceTab({
               {micTesting ? "Stop Test" : "Test Mic"}
             </button>
             <div
-              aria-label="Microphone level meter"
+              role="meter"
+              aria-label="Microphone input level"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={micLevel}
               style={{
                 flex: 1,
                 height: "8px",
@@ -452,7 +481,16 @@ export function VoiceTab({
               />
             </div>
           </div>
-          {micTestError && <div className="muted" style={{ fontSize: "0.78em" }}>{micTestError}</div>}
+          {micTesting && (
+            <div className="muted" style={{ fontSize: "0.76em" }}>
+              Visual level only — you won&apos;t hear yourself.
+            </div>
+          )}
+          {micTestError && (
+            <div className="alert alert-danger" role="alert" style={{ fontSize: "0.78em" }}>
+              {micTestError}
+            </div>
+          )}
         </div>
 
         <label className="field">

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   b64Encode,
   concatBytes,
@@ -64,8 +64,12 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
   const [tracks, setTracks] = useState<JukeboxTrackRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [roomBusy, setRoomBusy] = useState(false);
+  const [trackBusy, setTrackBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const roomFileInputRef = useRef<HTMLInputElement | null>(null);
+  const trackFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // One-step encrypted custom world form
   const [roomName, setRoomName] = useState("");
@@ -75,11 +79,13 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
   const [roomThemeTag, setRoomThemeTag] = useState("custom");
   const [roomMoodPreset, setRoomMoodPreset] = useState("");
   const [roomMaxOccupants, setRoomMaxOccupants] = useState(16);
+  const [roomKeyChannelId, setRoomKeyChannelId] = useState("");
   const [roomEncryptFile, setRoomEncryptFile] = useState<File | null>(null);
 
   // One-step encrypted jukebox track form
   const [trackTitle, setTrackTitle] = useState("");
   const [trackChannelId, setTrackChannelId] = useState("");
+  const [trackKeyChannelId, setTrackKeyChannelId] = useState("");
   const [trackDurationSec, setTrackDurationSec] = useState(180);
   const [trackEncryptFile, setTrackEncryptFile] = useState<File | null>(null);
 
@@ -94,17 +100,18 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
   const [trackUploadId, setTrackUploadId] = useState("");
   const [trackBlobFile, setTrackBlobFile] = useState<File | null>(null);
 
-  const pickKeyChannel = (preferredId?: string) => {
-    if (preferredId) {
-      const k = client.getLatestChannelCek(preferredId);
-      if (k) return { channelId: preferredId, ...k };
-    }
-    for (const ch of channels) {
-      const k = client.getLatestChannelCek(ch.id);
-      if (k) return { channelId: ch.id, ...k };
-    }
-    return null;
-  };
+  // Only allow non-DM server channels with a cached CEK for wrapping server-wide assets.
+  const keyedChannels = useMemo(
+    () =>
+      channels
+        .filter((ch) => ch.type !== "dm" && ch.type !== "group_dm")
+        .map((ch) => {
+          const cek = client.getLatestChannelCek(ch.id);
+          return cek ? { ch, ...cek } : null;
+        })
+        .filter((x): x is { ch: Channel; epoch: number; cek: Uint8Array } => Boolean(x)),
+    [channels, client],
+  );
 
   const probeAudioDurationSec = async (file: File): Promise<number | null> => {
     if (typeof document === "undefined" || typeof URL === "undefined") return null;
@@ -112,10 +119,19 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
       const url = URL.createObjectURL(file);
       const audio = document.createElement("audio");
       audio.preload = "metadata";
+      let done = false;
+      let timer: number | null = null;
       const finish = (val: number | null) => {
+        if (done) return;
+        done = true;
+        if (timer !== null) window.clearTimeout(timer);
+        audio.onloadedmetadata = null;
+        audio.onerror = null;
+        audio.src = "";
         URL.revokeObjectURL(url);
         resolve(val);
       };
+      timer = window.setTimeout(() => finish(null), 5000);
       audio.onloadedmetadata = () => {
         const d = audio.duration;
         if (Number.isFinite(d) && d >= 1) finish(Math.min(1800, Math.max(1, Math.round(d))));
@@ -136,7 +152,7 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
     }
     const sceneId = (roomSceneId.trim() || slugifySceneId(roomName)).toLowerCase();
     if (!SCENE_ID_RE.test(sceneId)) {
-      setError("Scene ID must be 3–64 lowercase letters, numbers, underscores, or hyphens.");
+      setError("Scene ID must be 1–64 lowercase letters, numbers, or underscores.");
       return;
     }
     if (!roomName.trim() || !roomEncryptFile) {
@@ -148,12 +164,13 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
       setError(sizeCheck.error ?? "Invalid world file.");
       return;
     }
-    const keyInfo = pickKeyChannel();
+    const chosenRoomCid = roomKeyChannelId || keyedChannels[0]?.ch.id || "";
+    const keyInfo = keyedChannels.find((k) => k.ch.id === chosenRoomCid);
     if (!keyInfo) {
-      setError("No cached channel key available to wrap the world file key. Open a channel first.");
+      setError("Select a server channel with a loaded encryption key (open a server channel first).");
       return;
     }
-    setBusy(true);
+    setRoomBusy(true);
     const fek = await client.crypto.randomBytes(32);
     try {
       const rawBytes = new Uint8Array(await roomEncryptFile.arrayBuffer());
@@ -212,6 +229,7 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
       setRoomSceneId("");
       setRoomSceneTouched(false);
       setRoomEncryptFile(null);
+      if (roomFileInputRef.current) roomFileInputRef.current.value = "";
       const msg = `Encrypted, PQ-signed, and uploaded custom world "${sceneId}".`;
       setNotice(msg);
       onToast?.(msg);
@@ -220,7 +238,7 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
       setError(formatAdminError(err));
     } finally {
       zeroBytes(fek);
-      setBusy(false);
+      setRoomBusy(false);
     }
   };
 
@@ -242,13 +260,14 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
       return;
     }
     const scopedChannelId = trackChannelId.trim() || null;
-    const keyInfo = pickKeyChannel(scopedChannelId ?? undefined);
+    const chosenTrackKeyCid = scopedChannelId || trackKeyChannelId || keyedChannels[0]?.ch.id || "";
+    const keyInfo = keyedChannels.find((k) => k.ch.id === chosenTrackKeyCid);
     if (!keyInfo) {
-      setError("No cached channel key available to wrap the track key. Open a channel first.");
+      setError("Select a server channel with a loaded encryption key (open a server channel first).");
       return;
     }
     const durationMs = Math.min(1_800_000, Math.max(1000, Math.round(trackDurationSec * 1000)));
-    setBusy(true);
+    setTrackBusy(true);
     const fek = await client.crypto.randomBytes(32);
     try {
       const trackId = randomUuid();
@@ -308,6 +327,7 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
       await client.uploadJukeboxTrackBlob(trackId, uploadedBlob);
       setTrackTitle("");
       setTrackEncryptFile(null);
+      if (trackFileInputRef.current) trackFileInputRef.current.value = "";
       const msg = `Encrypted, PQ-signed, and uploaded jukebox track (${trackId.slice(0, 8)}…).`;
       setNotice(msg);
       onToast?.(msg);
@@ -316,7 +336,7 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
       setError(formatAdminError(err));
     } finally {
       zeroBytes(fek);
-      setBusy(false);
+      setTrackBusy(false);
     }
   };
 
@@ -535,7 +555,7 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
               />
             </label>
             <label className="field">
-              <span className="field-label">Scene ID</span>
+              <span className="field-label">Scene ID (1–64: a–z, 0–9, _)</span>
               <input
                 type="text"
                 className="input"
@@ -547,6 +567,24 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
                 }}
                 required
               />
+            </label>
+            <label className="field">
+              <span className="field-label">Key Scope Channel</span>
+              <select
+                className="select"
+                value={roomKeyChannelId || keyedChannels[0]?.ch.id || ""}
+                onChange={(e) => setRoomKeyChannelId((e.target as HTMLSelectElement).value)}
+              >
+                {keyedChannels.length === 0 ? (
+                  <option value="">No loaded server channel key</option>
+                ) : (
+                  keyedChannels.map(({ ch, epoch }) => (
+                    <option key={ch.id} value={ch.id}>
+                      #{ch.name} (epoch {epoch})
+                    </option>
+                  ))
+                )}
+              </select>
             </label>
             <label className="field">
               <span className="field-label">Renderer</span>
@@ -590,8 +628,14 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
               />
             </label>
           </div>
+          {keyedChannels.length === 0 && (
+            <div className="muted" style={{ fontSize: "0.8em" }}>
+              Open a server channel first so its encryption key is cached for wrapping assets.
+            </div>
+          )}
           <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
             <input
+              ref={roomFileInputRef}
               type="file"
               accept=".cfroom,.glb,.json,application/octet-stream"
               aria-label="Choose world pack file to encrypt and upload"
@@ -603,9 +647,9 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
             <button
               type="submit"
               className="btn primary sm"
-              disabled={busy || !roomName.trim() || !roomEncryptFile}
+              disabled={roomBusy || keyedChannels.length === 0 || !roomName.trim() || !roomEncryptFile}
             >
-              {busy ? "Encrypting…" : "Encrypt, Sign & Upload World"}
+              {roomBusy ? "Encrypting…" : "Encrypt, Sign & Upload World"}
             </button>
           </div>
         </form>
@@ -742,13 +786,35 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
                 onChange={(e) => setTrackChannelId((e.target as HTMLSelectElement).value)}
               >
                 <option value="">Server-wide</option>
-                {channels.map((ch) => (
-                  <option key={ch.id} value={ch.id}>
-                    #{ch.name}
-                  </option>
-                ))}
+                {channels
+                  .filter((ch) => ch.type !== "dm" && ch.type !== "group_dm")
+                  .map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      #{ch.name}
+                    </option>
+                  ))}
               </select>
             </label>
+            {!trackChannelId && (
+              <label className="field">
+                <span className="field-label">Key Scope Channel</span>
+                <select
+                  className="select"
+                  value={trackKeyChannelId || keyedChannels[0]?.ch.id || ""}
+                  onChange={(e) => setTrackKeyChannelId((e.target as HTMLSelectElement).value)}
+                >
+                  {keyedChannels.length === 0 ? (
+                    <option value="">No loaded server channel key</option>
+                  ) : (
+                    keyedChannels.map(({ ch, epoch }) => (
+                      <option key={ch.id} value={ch.id}>
+                        #{ch.name} (epoch {epoch})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </label>
+            )}
             <label className="field">
               <span className="field-label">Duration (seconds, 1–1800)</span>
               <input
@@ -763,6 +829,7 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
           </div>
           <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
             <input
+              ref={trackFileInputRef}
               type="file"
               accept=".ogg,.opus,.mp3,.wav,audio/*"
               aria-label="Choose audio file to encrypt and upload"
@@ -780,9 +847,9 @@ export function AdminAssetsTab({ client, channels, onConfirm, onToast }: AdminAs
             <button
               type="submit"
               className="btn primary sm"
-              disabled={busy || !trackTitle.trim() || !trackEncryptFile}
+              disabled={trackBusy || keyedChannels.length === 0 || !trackTitle.trim() || !trackEncryptFile}
             >
-              {busy ? "Encrypting…" : "Encrypt, Sign & Upload Track"}
+              {trackBusy ? "Encrypting…" : "Encrypt, Sign & Upload Track"}
             </button>
           </div>
         </form>

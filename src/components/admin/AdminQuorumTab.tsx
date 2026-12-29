@@ -33,6 +33,15 @@ interface AdminQuorumTabProps {
   onToast?: (msg: string) => void;
 }
 
+type LocalStewardDraft = QuorumStewardDraft & { localId: string };
+
+const makeLocalSteward = (draft?: Partial<QuorumStewardDraft>): LocalStewardDraft => ({
+  localId: typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `st-${Math.random().toString(36).slice(2)}`,
+  label: draft?.label ?? "",
+  steward_sig_fp: draft?.steward_sig_fp ?? "",
+  steward_sig_pub: draft?.steward_sig_pub ?? "",
+});
+
 export function AdminQuorumTab({ client, role, onConfirm, onToast }: AdminQuorumTabProps) {
   const isOwner = isOwnerRole(role);
   const [root, setRoot] = useState<CommunityRootState | null>(null);
@@ -40,14 +49,16 @@ export function AdminQuorumTab({ client, role, onConfirm, onToast }: AdminQuorum
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [infoNotice, setInfoNotice] = useState<string | null>(null);
 
   // Steward quorum form
   const [threshold, setThreshold] = useState("1");
-  const [stewards, setStewards] = useState<QuorumStewardDraft[]>([
-    { label: "", steward_sig_fp: "", steward_sig_pub: "" },
-  ]);
+  const [stewards, setStewards] = useState<LocalStewardDraft[]>([makeLocalSteward()]);
   const [staffUsers, setStaffUsers] = useState<Array<{ id: string; username: string; display_name: string; role: string }>>([]);
   const [selectedStaffId, setSelectedStaffId] = useState("");
+  const [pendingStaffDevices, setPendingStaffDevices] = useState<
+    Array<{ device_id: string; fingerprint_sha384: string; ik_sig_pub: string; label: string }>
+  >([]);
 
   // Domain migration certificate JSON
   const [certJson, setCertJson] = useState("");
@@ -65,11 +76,13 @@ export function AdminQuorumTab({ client, role, onConfirm, onToast }: AdminQuorum
       if (res.quorum_threshold) setThreshold(String(res.quorum_threshold));
       if (Array.isArray(res.stewards) && res.stewards.length > 0) {
         setStewards(
-          res.stewards.map((s) => ({
-            label: s.label ?? "",
-            steward_sig_fp: s.steward_sig_fp ?? "",
-            steward_sig_pub: s.steward_sig_pub ?? "",
-          })),
+          res.stewards.map((s) =>
+            makeLocalSteward({
+              label: s.label ?? "",
+              steward_sig_fp: s.steward_sig_fp ?? "",
+              steward_sig_pub: s.steward_sig_pub ?? "",
+            }),
+          ),
         );
       }
     } catch (err) {
@@ -100,18 +113,20 @@ export function AdminQuorumTab({ client, role, onConfirm, onToast }: AdminQuorum
 
   const appendUniqueSteward = (draft: QuorumStewardDraft) => {
     const fp = draft.steward_sig_fp.trim().toLowerCase();
-    setStewards((prev) => {
-      if (prev.some((s) => s.steward_sig_fp.trim().toLowerCase() === fp)) {
-        setNotice("That device is already in the steward list.");
-        return prev;
-      }
-      const cleaned = prev.filter((s) => s.steward_sig_fp.trim() || s.steward_sig_pub.trim());
-      if (cleaned.length >= 16) {
-        setError("A community can have at most 16 stewards.");
-        return prev;
-      }
-      return [...cleaned, draft];
-    });
+    setError(null);
+    setInfoNotice(null);
+    if (stewards.some((s) => s.steward_sig_fp.trim().toLowerCase() === fp)) {
+      setInfoNotice("That device is already in the steward list.");
+      return;
+    }
+    const cleaned = stewards.filter(
+      (s) => s.steward_sig_fp.trim() || s.steward_sig_pub.trim() || s.label.trim(),
+    );
+    if (cleaned.length >= 16) {
+      setError("A community can have at most 16 stewards.");
+      return;
+    }
+    setStewards([...cleaned, makeLocalSteward(draft)]);
   };
 
   const handleAddCurrentDevice = async () => {
@@ -131,26 +146,38 @@ export function AdminQuorumTab({ client, role, onConfirm, onToast }: AdminQuorum
   const handleAddStaffMember = async () => {
     if (!selectedStaffId) return;
     setError(null);
+    setInfoNotice(null);
+    setPendingStaffDevices([]);
     setBusy(true);
     try {
       const keys = await client.getUserKeys(selectedStaffId);
-      const active = Array.isArray(keys) ? keys.find((k: any) => !k.revoked_at && k.ik_sig_pub) : null;
-      if (!active || typeof active.ik_sig_pub !== "string") {
+      const activeList = Array.isArray(keys)
+        ? keys.filter((k: any) => !k.revoked_at && typeof k.ik_sig_pub === "string" && k.fingerprint_sha384)
+        : [];
+      if (activeList.length === 0) {
         setError("Selected admin has no active signing key registered.");
         return;
       }
       const staff = staffUsers.find((u) => u.id === selectedStaffId);
-      const fp = String(active.fingerprint_sha384 ?? "").trim().toLowerCase();
-      if (!fp) {
-        setError("Selected device is missing a SHA-384 fingerprint.");
-        return;
+      const baseLabel = staff ? `${staff.display_name} (@${staff.username})` : `Admin ${selectedStaffId.slice(0, 8)}`;
+      if (activeList.length === 1) {
+        const active = activeList[0];
+        appendUniqueSteward({
+          label: baseLabel,
+          steward_sig_fp: String(active.fingerprint_sha384).trim().toLowerCase(),
+          steward_sig_pub: active.ik_sig_pub,
+        });
+        setSelectedStaffId("");
+      } else {
+        setPendingStaffDevices(
+          activeList.map((k: any) => ({
+            device_id: String(k.device_id ?? ""),
+            fingerprint_sha384: String(k.fingerprint_sha384).trim().toLowerCase(),
+            ik_sig_pub: String(k.ik_sig_pub),
+            label: baseLabel,
+          })),
+        );
       }
-      appendUniqueSteward({
-        label: staff ? `${staff.display_name} (@${staff.username})` : `Admin ${selectedStaffId.slice(0, 8)}`,
-        steward_sig_fp: fp,
-        steward_sig_pub: active.ik_sig_pub,
-      });
-      setSelectedStaffId("");
     } catch (err) {
       setError(formatAdminError(err));
     } finally {
@@ -280,6 +307,43 @@ export function AdminQuorumTab({ client, role, onConfirm, onToast }: AdminQuorum
     <div style={inlineListStyle}>
       {error && <AdminBanner kind="error" message={error} onDismiss={() => setError(null)} />}
       {notice && <AdminBanner kind="success" message={notice} onDismiss={() => setNotice(null)} />}
+      {infoNotice && (
+        <div className="alert" role="status" style={{ fontSize: "0.85em" }}>
+          {infoNotice}
+        </div>
+      )}
+      {pendingStaffDevices.length > 1 && (
+        <div className="alert" role="region" aria-label="Choose steward device key" style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+          <div style={{ fontSize: "0.85em", fontWeight: 600 }}>
+            Multiple active devices found — choose which device key to add:
+          </div>
+          {pendingStaffDevices.map((dev) => (
+            <div key={dev.device_id || dev.fingerprint_sha384} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+              <span className="mono" style={{ fontSize: "0.78em" }}>
+                {dev.device_id.slice(0, 8)} · {dev.fingerprint_sha384.slice(0, 16)}…
+              </span>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => {
+                  appendUniqueSteward({
+                    label: `${dev.label} (${dev.device_id.slice(0, 8)})`,
+                    steward_sig_fp: dev.fingerprint_sha384,
+                    steward_sig_pub: dev.ik_sig_pub,
+                  });
+                  setPendingStaffDevices([]);
+                  setSelectedStaffId("");
+                }}
+              >
+                Use this device
+              </button>
+            </div>
+          ))}
+          <button type="button" className="btn ghost sm" onClick={() => setPendingStaffDevices([])}>
+            Cancel
+          </button>
+        </div>
+      )}
 
       <AdminSection
         title="Community Continuity Status"
@@ -326,23 +390,27 @@ export function AdminQuorumTab({ client, role, onConfirm, onToast }: AdminQuorum
         subtitle="Trusted stewards co-sign domain moves so no single stolen server key can hijack your community."
       >
         <form onSubmit={handleSaveQuorum} style={inlineListStyle}>
-          <div className="field" style={{ maxWidth: "200px" }}>
+          <div className="field" style={{ maxWidth: "240px" }}>
             <label className="field-label" htmlFor="quorum-threshold">
               Approvals required
             </label>
             <input
               id="quorum-threshold"
               type="number"
+              className="input"
               min={1}
-              max={16}
+              max={Math.max(1, stewards.length)}
               value={threshold}
               onInput={(e) => setThreshold((e.target as HTMLInputElement).value)}
             />
+            <span className="muted" style={{ fontSize: "0.76em" }}>
+              Requires {Math.min(Math.max(1, Number(threshold) || 1), Math.max(1, stewards.length))} of {stewards.length} steward(s)
+            </span>
           </div>
 
           {stewards.map((st, idx) => (
             <div
-              key={idx}
+              key={st.localId}
               style={{
                 padding: "8px",
                 borderRadius: "var(--radius-sm)",
@@ -423,10 +491,7 @@ export function AdminQuorumTab({ client, role, onConfirm, onToast }: AdminQuorum
               className="btn sm"
               disabled={stewards.length >= 16}
               onClick={() =>
-                setStewards((prev) => [
-                  ...prev,
-                  { label: "", steward_sig_fp: "", steward_sig_pub: "" },
-                ])
+                setStewards((prev) => [...prev, makeLocalSteward()])
               }
             >
               Add steward

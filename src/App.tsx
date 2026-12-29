@@ -953,6 +953,7 @@ export function App() {
         setServerIcons={setServerIcons}
         setMessagesByConv={setMessagesByConv}
         setHistoryMetaByConv={setHistoryMetaByConv}
+        setPreviewUrls={setPreviewUrls}
         setAvatarUrls={setAvatarUrls}
         avatarUrls={avatarUrls}
         setCustomEmojisByAcc={setCustomEmojisByAcc}

@@ -183,10 +183,18 @@ export function useMediaController(params: {
     (preset: "720p30" | "1080p60") => {
       screenPresetRef.current = preset;
       const media = mediaRef.current;
+      media?.setScreenPreset(preset);
       if (media?.getState().screenSharing) {
+        const activeAppAudioTargetId = media.getActiveAppAudioTargetId();
         void media
           .stopScreenShare()
-          .then(() => media.startScreenShare({ preset, includeAudio: true }))
+          .then(() =>
+            media.startScreenShare({
+              preset,
+              includeAudio: true,
+              appAudioTargetId: activeAppAudioTargetId,
+            }),
+          )
           .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
       }
     },

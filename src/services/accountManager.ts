@@ -693,35 +693,48 @@ export class AccountManager {
     }
   }
 
+  private inflightRatchets = new Map<string, Promise<boolean>>();
+  private inflightPrekeyReplenish = new Map<string, Promise<void>>();
+
   async replenishPrekeysIfLow(accountKey: string): Promise<void> {
-    const acc = this.accounts.get(accountKey);
-    if (!acc || !acc.enabled || this.disposed) return;
+    const existingPromise = this.inflightPrekeyReplenish.get(accountKey);
+    if (existingPromise) return existingPromise;
+    const work = (async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc || !acc.enabled || this.disposed) return;
+      try {
+        const countResp = await acc.client.getPrekeyCount();
+        const opkCount = Number(
+          countResp.one_time_prekey_count ?? countResp.opk_count ?? countResp.count ?? 0,
+        );
+        const hasSpk = Boolean(countResp.has_signed_prekey ?? countResp.signed_prekey_id);
+        if (hasSpk && opkCount >= 20) return;
+        const existing = acc.payload.prekey_state as
+          | { signed_prekey_id?: number; next_opk_id?: number }
+          | undefined;
+        const signedPrekeyId = hasSpk && existing?.signed_prekey_id
+          ? existing.signed_prekey_id
+          : (Number(existing?.signed_prekey_id ?? 0) + 1) || 1;
+        const startOpkId = Number(existing?.next_opk_id ?? 1);
+        const { uploadPayload, localState } = await acc.client.generatePrekeyBundlePayload(
+          this.mlkem,
+          { signedPrekeyId, opkCount: 32, startOpkId },
+        );
+        await acc.client.uploadPrekeys(uploadPayload);
+        acc.payload.prekey_state = {
+          ...localState,
+          next_opk_id: startOpkId + 32,
+        };
+        await this.persistAccount(accountKey);
+      } catch {
+        // Fail-soft when server does not support prekeys or is temporarily unavailable.
+      }
+    })();
+    this.inflightPrekeyReplenish.set(accountKey, work);
     try {
-      const countResp = await acc.client.getPrekeyCount();
-      const opkCount = Number(
-        countResp.one_time_prekey_count ?? countResp.opk_count ?? countResp.count ?? 0,
-      );
-      const hasSpk = Boolean(countResp.has_signed_prekey ?? countResp.signed_prekey_id);
-      if (hasSpk && opkCount >= 20) return;
-      const existing = acc.payload.prekey_state as
-        | { signed_prekey_id?: number; next_opk_id?: number }
-        | undefined;
-      const signedPrekeyId = hasSpk && existing?.signed_prekey_id
-        ? existing.signed_prekey_id
-        : (Number(existing?.signed_prekey_id ?? 0) + 1) || 1;
-      const startOpkId = Number(existing?.next_opk_id ?? 1);
-      const { uploadPayload, localState } = await acc.client.generatePrekeyBundlePayload(
-        this.mlkem,
-        { signedPrekeyId, opkCount: 32, startOpkId },
-      );
-      await acc.client.uploadPrekeys(uploadPayload);
-      acc.payload.prekey_state = {
-        ...localState,
-        next_opk_id: startOpkId + 32,
-      };
-      await this.persistAccount(accountKey);
-    } catch {
-      // Fail-soft when server does not support prekeys or is temporarily unavailable.
+      await work;
+    } finally {
+      this.inflightPrekeyReplenish.delete(accountKey);
     }
   }
 
@@ -734,28 +747,39 @@ export class AccountManager {
     if (!acc || !acc.enabled) return false;
     const normCid = channelId.trim().toLowerCase();
     if (acc.dmRatchets.has(normCid)) return true;
-    const dm = acc.dms.find((d) => d.channel_id.toLowerCase() === normCid);
-    if (!dm || dm.is_group) return false;
-    const targetPeer =
-      peerUserId ||
-      (dm as { peer_user_id?: string }).peer_user_id ||
-      dm.participants?.find((p) => p.id !== acc.payload.user_id)?.id;
-    if (!targetPeer) return false;
+    const inflightKey = `${accountKey}::${normCid}`;
+    const existingPromise = this.inflightRatchets.get(inflightKey);
+    if (existingPromise) return existingPromise;
+    const work = (async () => {
+      const dm = acc.dms.find((d) => d.channel_id.toLowerCase() === normCid);
+      if (!dm || dm.is_group) return false;
+      const targetPeer =
+        peerUserId ||
+        (dm as { peer_user_id?: string }).peer_user_id ||
+        dm.participants?.find((p) => p.id !== acc.payload.user_id)?.id;
+      if (!targetPeer) return false;
+      try {
+        const bundle = await acc.client.claimUserPrekeys(targetPeer);
+        if (!bundle || !bundle.spk_x25519_pub_b64 || !bundle.spk_mlkem_pub_b64) return false;
+        const { ratchet } = await acc.client.initiateDmRatchetFromPrekeyBundle(
+          normCid,
+          targetPeer,
+          bundle,
+          this.mlkem,
+        );
+        acc.dmRatchets.set(normCid, ratchet);
+        await this.persistAccount(accountKey);
+        return true;
+      } catch {
+        // Fail-soft: fall back to standard E2EE channel CEK if peer has no prekey bundle.
+        return false;
+      }
+    })();
+    this.inflightRatchets.set(inflightKey, work);
     try {
-      const bundle = await acc.client.claimUserPrekeys(targetPeer);
-      if (!bundle || !bundle.spk_x25519_pub_b64 || !bundle.spk_mlkem_pub_b64) return false;
-      const { ratchet } = await acc.client.initiateDmRatchetFromPrekeyBundle(
-        normCid,
-        targetPeer,
-        bundle,
-        this.mlkem,
-      );
-      acc.dmRatchets.set(normCid, ratchet);
-      await this.persistAccount(accountKey);
-      return true;
-    } catch {
-      // Fail-soft: fall back to standard E2EE channel CEK if peer has no prekey bundle.
-      return false;
+      return await work;
+    } finally {
+      this.inflightRatchets.delete(inflightKey);
     }
   }
 
@@ -791,6 +815,8 @@ export class AccountManager {
       acc.client.listReadStates().catch(() => [...acc.readStates.values()]),
       acc.client.getMe().catch(() => null),
     ]);
+    const prevChannelCount = acc.channels.length;
+    const prevDmCount = acc.dms.length;
     acc.friends = friends;
     acc.dms = dms;
     acc.channels = channels;
@@ -801,11 +827,18 @@ export class AccountManager {
       acc.role = "member";
     }
 
-    if (dmsOk && channelsOk) {
+    if (
+      dmsOk &&
+      channelsOk &&
+      !(prevChannelCount > 0 && channels.length === 0) &&
+      !(prevDmCount > 0 && dms.length === 0)
+    ) {
       const activeIds = [
         ...channels.map((c) => c.id),
         ...dms.map((d) => d.channel_id),
-      ].filter(Boolean);
+      ]
+        .map((id) => String(id ?? "").trim().toLowerCase())
+        .filter(Boolean);
       if (activeIds.length > 0) {
         void storePruneChannels(accountKey, activeIds).catch(() => {});
       }
@@ -1475,6 +1508,8 @@ export class AccountManager {
       }
     }
     this.accounts.clear();
+    this.inflightRatchets.clear();
+    this.inflightPrekeyReplenish.clear();
   }
 }
 

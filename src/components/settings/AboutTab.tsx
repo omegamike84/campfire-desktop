@@ -38,13 +38,26 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
     }
   };
 
+  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    void import("@tauri-apps/api/app")
+      .then((m) => m.getVersion())
+      .then((v) => {
+        if (v) setAppVersion(v);
+      })
+      .catch(() => {});
+  }, []);
+
   const checkForUpdates = async () => {
     setUpdateBusy(true);
     setUpdateErr(null);
     try {
       const res = await invoke<UpdateCheckResult>("updater_check_update", {
         manifestUrl: null,
-        currentVersion: "0.1.0",
+        currentVersion: appVersion,
       });
       setUpdateInfo(res);
     } catch (err) {
@@ -70,7 +83,7 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
       <div className="settings-section">
         <div className="row-between">
           <span className="settings-section-title">Campfire Desktop</span>
-          <span className="trust-pill verified">v0.1.0</span>
+          <span className="trust-pill verified">v{appVersion}</span>
         </div>
         <p className="muted" style={{ margin: 0, fontSize: "0.84em" }}>
           Multi-account post-quantum end-to-end encrypted desktop hangout client built on Tauri v2, pure-Rust cryptography, Preact, and <code>@campfire/sdk</code>.
@@ -78,7 +91,7 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
         <div className="settings-grid">
           <div className="field">
             <span className="field-label">Version</span>
-            <div>0.1.0</div>
+            <div>{appVersion}</div>
           </div>
           <div className="field">
             <span className="field-label">License</span>
@@ -121,7 +134,7 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
           Update manifests are verified offline against a hybrid <code>Ed25519 + ML-DSA-65</code> release signature with HTTPS-only transport and anti-downgrade semver checks.
         </div>
         {updateErr && (
-          <div className="banner danger" role="alert">
+          <div className="alert alert-danger" role="alert">
             {updateErr}
           </div>
         )}
@@ -131,7 +144,7 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
           </div>
         )}
         {updateInfo && updateInfo.status === "up_to_date" && (
-          <div className="banner" role="status">
+          <div className="alert" role="status">
             Verified: you are up to date on v{updateInfo.current_version}.
           </div>
         )}
@@ -139,7 +152,13 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
           <div className="stack" style={{ gap: "4px", fontSize: "0.82em" }}>
             <div>
               <strong>Update available: v{updateInfo.latest_version}</strong>{" "}
-              <span className="trust-pill verified">PQ Signature Verified</span>
+              {updateInfo.verified_signature ? (
+                <span className="trust-pill verified">PQ Signature Verified</span>
+              ) : (
+                <span className="alert alert-danger" role="alert">
+                  Signature NOT verified — do not install
+                </span>
+              )}
             </div>
             {updateInfo.release_notes && <div className="muted">{updateInfo.release_notes}</div>}
             {updateInfo.download_url && (
@@ -150,9 +169,17 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
                 <button
                   type="button"
                   className="btn sm"
-                  onClick={() => void navigator.clipboard?.writeText(updateInfo.download_url ?? "")}
+                  onClick={() => {
+                    void navigator.clipboard
+                      ?.writeText(updateInfo.download_url ?? "")
+                      .then(() => {
+                        setCopiedUrl(true);
+                        window.setTimeout(() => setCopiedUrl(false), 2000);
+                      })
+                      .catch(() => setUpdateErr("Could not copy URL to clipboard."));
+                  }}
                 >
-                  Copy URL
+                  {copiedUrl ? "Copied!" : "Copy URL"}
                 </button>
               </div>
             )}

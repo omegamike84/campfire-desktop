@@ -102,6 +102,7 @@ interface AppModalsProps {
   setServerIcons: (fn: (prev: Map<string, string>) => Map<string, string>) => void;
   setMessagesByConv: (fn: (prev: Map<string, CachedMessage[]>) => Map<string, CachedMessage[]>) => void;
   setHistoryMetaByConv: (fn: (prev: Map<string, HistoryPageMeta>) => Map<string, HistoryPageMeta>) => void;
+  setPreviewUrls: (fn: (prev: Map<string, string>) => Map<string, string>) => void;
   setAvatarUrls: (fn: (prev: Map<string, string>) => Map<string, string>) => void;
   avatarUrls: Map<string, string>;
   setCustomEmojisByAcc: (fn: (prev: Map<string, Map<string, string>>) => Map<string, Map<string, string>>) => void;
@@ -153,7 +154,7 @@ export function AppModals(p: AppModalsProps) {
     userRole, mediaDevices, hotkeyStatus, refreshMediaDevices, managerRef, mediaRef,
     mediaStateRef, steamRef, attachmentCacheRef, avatarCacheRef, emojiCacheRef, serverIconsRef,
     activeStreamPopoutsRef, lockedCleanlyRef, setStreamPopoutIdentities, setServerIcons,
-    setMessagesByConv, setHistoryMetaByConv, setAvatarUrls, avatarUrls, setCustomEmojisByAcc,
+    setMessagesByConv, setHistoryMetaByConv, setPreviewUrls, setAvatarUrls, avatarUrls, setCustomEmojisByAcc,
     setMetaContacts, setTraces, setSearchHits, setMembers, setRemoteActivities, setShowMediaStage,
     setMediaState, setKeystore, showSettings, setShowSettings, showAdmin, setShowAdmin,
     setShowOnboarding, showGroupDm, setShowGroupDm, manageGroupDm, setManageGroupDm,
@@ -170,6 +171,7 @@ export function AppModals(p: AppModalsProps) {
         <LazyModal
           loader={loadSettingsModal}
           label="Loading Settings…"
+          onClose={() => setShowSettings(false)}
           componentProps={{
             prefs,
             customThemes,
@@ -227,6 +229,22 @@ export function AppModals(p: AppModalsProps) {
                 return next;
               });
               setMessagesByConv((prev) => {
+                const next = new Map(prev);
+                const prefix = `${ak}::`;
+                for (const k of [...next.keys()]) {
+                  if (k.startsWith(prefix)) next.delete(k);
+                }
+                return next;
+              });
+              setHistoryMetaByConv((prev) => {
+                const next = new Map(prev);
+                const prefix = `${ak}::`;
+                for (const k of [...next.keys()]) {
+                  if (k.startsWith(prefix)) next.delete(k);
+                }
+                return next;
+              });
+              setAvatarUrls((prev) => {
                 const next = new Map(prev);
                 const prefix = `${ak}::`;
                 for (const k of [...next.keys()]) {
@@ -299,6 +317,9 @@ export function AppModals(p: AppModalsProps) {
               setMediaState({ ...INITIAL_MEDIA_STATE });
               setMessagesByConv(() => new Map());
               setHistoryMetaByConv(() => new Map());
+              setPreviewUrls(() => new Map());
+              setAvatarUrls(() => new Map());
+              setCustomEmojisByAcc(() => new Map());
               setTraces([]);
               setSearchHits([]);
               setMembers([]);
@@ -310,7 +331,12 @@ export function AppModals(p: AppModalsProps) {
               }
               serverIconsRef.current.clear();
               setServerIcons(() => new Map());
-              void storeLock().then((st) => setKeystore(st));
+              void storeLock()
+                .then((st) => setKeystore(st))
+                .catch((err) => {
+                  lockedCleanlyRef.current = false;
+                  showToast(err instanceof Error ? err.message : String(err));
+                });
             },
             onClose: () => setShowSettings(false),
           }}
@@ -331,6 +357,7 @@ export function AppModals(p: AppModalsProps) {
         <LazyModal
           loader={loadAdminModal}
           label="Loading Server Admin…"
+          onClose={() => setShowAdmin(false)}
           componentProps={{
             serverName: sidebarAccount.payload.server_name,
             role: userRole || "member",

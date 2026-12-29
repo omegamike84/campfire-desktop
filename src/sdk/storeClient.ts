@@ -63,19 +63,14 @@ export async function storeUpsertAccount(
 }
 
 export async function storeListAccounts(): Promise<StoredAccountRow[]> {
-  let rows: Array<{
+  const rows: Array<{
     account_key: string;
     server_url: string;
     username: string;
     enabled: boolean;
     updated_at: number;
     payload_json: string;
-  }>;
-  try {
-    rows = await invoke("store_list_accounts_sealed");
-  } catch {
-    rows = await invoke("store_list_accounts");
-  }
+  }> = await invoke("store_list_accounts_sealed");
   return rows.map((r) => ({
     accountKey: r.account_key,
     serverUrl: r.server_url,

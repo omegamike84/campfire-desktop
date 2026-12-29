@@ -216,6 +216,9 @@ export function MediaStage({
     };
   }, [volumePopover, showDevices]);
 
+  const popoutStateRef = useRef(state);
+  popoutStateRef.current = state;
+
   // Capture async non-overlapping JPEG Blobs for stream pop-outs (20 FPS over BroadcastChannel).
   useEffect(() => {
     if (streamPopoutIdentities.length === 0) return;
@@ -260,10 +263,11 @@ export function MediaStage({
       encoding = true;
       void (async () => {
         try {
+          const curState = popoutStateRef.current;
           for (const id of streamPopoutIdentities) {
             if (cancelled) break;
             const video = screenVideosRef.current.get(id);
-            const tile = state.participants.find((p) => p.identity === id && p.screenSharing);
+            const tile = curState.participants.find((p) => p.identity === id && p.screenSharing);
             if (!video || !tile || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
               continue;
             }
@@ -271,19 +275,19 @@ export function MediaStage({
             const w = Math.max(1, Math.round(video.videoWidth * scale));
             const h = Math.max(1, Math.round(video.videoHeight * scale));
             const blob = await encodeBlobAsync(video, w, h);
-            if (!blob || cancelled) continue;
-            if (bc && state.accountKey && state.channelId) {
+            if (!blob || cancelled || blob.size > STREAM_POPOUT_MAX_BYTES) continue;
+            if (bc && curState.accountKey && curState.channelId) {
               bc.postMessage({
                 type: "frame",
-                accountKey: state.accountKey,
-                channelId: state.channelId,
+                accountKey: curState.accountKey,
+                channelId: curState.channelId,
                 streamerIdentity: id,
                 streamerName: tile.name,
-                e2eeActive: state.e2eeActive,
+                e2eeActive: curState.e2eeActive,
                 active: true,
                 blob,
               });
-            } else if (onPopoutFrame && blob.size <= STREAM_POPOUT_MAX_BYTES) {
+            } else if (onPopoutFrame) {
               const reader = new FileReader();
               const dataUrl = await new Promise<string | null>((resolve) => {
                 reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
@@ -308,7 +312,7 @@ export function MediaStage({
       window.clearInterval(timer);
       bc?.close();
     };
-  }, [onPopoutFrame, streamPopoutIdentities, state.participants, state.accountKey, state.channelId, state.e2eeActive]);
+  }, [onPopoutFrame, streamPopoutIdentities]);
 
   const participants = state.participants.slice(0, 16);
   const gridCols =

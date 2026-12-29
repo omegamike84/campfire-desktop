@@ -43,11 +43,15 @@ export function useAccountLifecycle(prefsRef: MutableRef<DesktopPreferences>) {
     applyThemeToDocument(saved.preset, { customThemes: saved.customThemes, uiScale: saved.uiScale });
   }, []);
 
+  // Sync audio DSP preferences independently so toggling DSP doesn't churn the theme BroadcastChannel.
+  useEffect(() => {
+    setActiveAudioProcessingPrefs(prefs.audio_processing);
+  }, [prefs.audio_processing]);
+
   // Apply theme, broadcast to pop-outs, respond to theme_request, & follow system theme.
   useEffect(() => {
     applyThemeToDocument(prefs.theme_preset, { customThemes, uiScale: prefs.ui_scale });
     saveThemeState({ preset: prefs.theme_preset, uiScale: prefs.ui_scale, customThemes });
-    setActiveAudioProcessingPrefs(prefs.audio_processing);
     let themeBc: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== "undefined") {
       themeBc = new BroadcastChannel(THEME_SYNC_CHANNEL);
@@ -72,7 +76,7 @@ export function useAccountLifecycle(prefsRef: MutableRef<DesktopPreferences>) {
       stopSys?.();
       themeBc?.close();
     };
-  }, [prefs.theme_preset, prefs.ui_scale, prefs.audio_processing, customThemes]);
+  }, [prefs.theme_preset, prefs.ui_scale, customThemes]);
 
   // Check keystore status on boot (fail-closed on error).
   useEffect(() => {

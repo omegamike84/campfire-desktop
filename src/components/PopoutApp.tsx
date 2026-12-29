@@ -1,7 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { applyThemeToDocument, loadThemeState, THEME_SYNC_CHANNEL, watchSystemTheme, type CustomThemeEntry } from "../themes";
+import {
+  THEME_SYNC_CHANNEL,
+  applyThemeToDocument,
+  loadThemeState,
+  validateCustomTheme,
+  watchSystemTheme,
+  type CustomThemeEntry,
+} from "../themes";
 import type { CachedMessage } from "../types";
 import { parseChatMessage, sanitizeSingleLineText, sanitizeUntrustedText } from "../utils/chatFormat";
 import { getMessageTrustBadges } from "../utils/trustBadges";
@@ -34,6 +41,9 @@ interface StreamBroadcastFrame {
 }
 
 const SAFE_FRAME_RE = /^data:image\/(png|jpeg|webp);base64,/i;
+const ALLOWED_FRAME_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const MAX_STREAM_FRAME_BYTES = 512 * 1024;
+const MAX_STREAM_DIM = 1920;
 
 export function PopoutApp() {
   const params = new URLSearchParams(window.location.search);
@@ -78,7 +88,16 @@ export function PopoutApp() {
         if (!msg || msg.type !== "theme_update" || typeof msg.preset !== "string") return;
         activePreset = msg.preset;
         activeScale = typeof msg.uiScale === "number" ? msg.uiScale : activeScale;
-        activeCustom = msg.customThemes && typeof msg.customThemes === "object" ? msg.customThemes : activeCustom;
+        if (msg.customThemes && typeof msg.customThemes === "object") {
+          const validated: Record<string, CustomThemeEntry> = {};
+          for (const [id, entry] of Object.entries(msg.customThemes)) {
+            const check = validateCustomTheme(entry);
+            if (check.ok) {
+              validated[id] = { id, slug: check.slug, name: check.name, tokens: check.tokens };
+            }
+          }
+          activeCustom = validated;
+        }
         applyThemeToDocument(activePreset, { customThemes: activeCustom, uiScale: activeScale });
       };
       // Request decrypted theme state immediately from main window (avoids plaintext localStorage).
@@ -97,6 +116,8 @@ export function PopoutApp() {
 
     if (isStream) {
       let bc: BroadcastChannel | null = null;
+      let frameSeq = 0;
+      let lastDrawnSeq = 0;
       if (typeof BroadcastChannel !== "undefined") {
         bc = new BroadcastChannel(STREAM_POPOUT_CHANNEL);
         bc.onmessage = (ev: MessageEvent<StreamBroadcastFrame>) => {
@@ -114,6 +135,14 @@ export function PopoutApp() {
             setStreamInfo((prev) => (prev ? { ...prev, active: msg.active } : null));
             return;
           }
+          if (
+            msg.blob.size === 0 ||
+            msg.blob.size > MAX_STREAM_FRAME_BYTES ||
+            !ALLOWED_FRAME_MIMES.has(msg.blob.type.toLowerCase())
+          ) {
+            return;
+          }
+          const mySeq = ++frameSeq;
           setHasBroadcastFrame(true);
           setStreamInfo((prev) => ({
             accountKey: msg.accountKey,
@@ -128,21 +157,21 @@ export function PopoutApp() {
           if (typeof createImageBitmap === "function") {
             void createImageBitmap(msg.blob)
               .then((bmp) => {
-                if (cancelled) {
+                try {
+                  if (cancelled || mySeq < lastDrawnSeq) return;
+                  if (bmp.width > MAX_STREAM_DIM || bmp.height > MAX_STREAM_DIM) return;
+                  const canvas = streamCanvasRef.current;
+                  if (!canvas) return;
+                  if (canvas.width !== bmp.width) canvas.width = bmp.width;
+                  if (canvas.height !== bmp.height) canvas.height = bmp.height;
+                  const ctx = canvas.getContext("2d");
+                  if (ctx) {
+                    ctx.drawImage(bmp, 0, 0);
+                    lastDrawnSeq = mySeq;
+                  }
+                } finally {
                   bmp.close();
-                  return;
                 }
-                const canvas = streamCanvasRef.current;
-                if (!canvas) {
-                  bmp.close();
-                  return;
-                }
-                if (canvas.width !== bmp.width) canvas.width = bmp.width;
-                if (canvas.height !== bmp.height) canvas.height = bmp.height;
-                const ctx = canvas.getContext("2d");
-                if (ctx) ctx.drawImage(bmp, 0, 0);
-                lastBitmapRef.current?.close();
-                lastBitmapRef.current = bmp;
               })
               .catch(() => {});
           }

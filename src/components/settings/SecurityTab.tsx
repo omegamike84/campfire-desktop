@@ -135,7 +135,11 @@ export function SecurityTab({
 
   // AI Memory Controls
   const [aiBots, setAiBots] = useState<Array<{ id: string; display_name: string; username: string }>>([]);
+  const [aiBotsLoadFailed, setAiBotsLoadFailed] = useState(false);
   const [aiBotCustomMode, setAiBotCustomMode] = useState(false);
+  const [showLegacyRecSalt, setShowLegacyRecSalt] = useState(false);
+  const recSaltInputRef = useRef<HTMLInputElement | null>(null);
+  const customBotInputRef = useRef<HTMLInputElement | null>(null);
   const [aiBotId, setAiBotId] = useState("");
   const [aiMemoryResult, setAiMemoryResult] = useState<Record<string, any> | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
@@ -195,7 +199,11 @@ export function SecurityTab({
             username: String(u.username ?? ""),
           }));
         setAiBots(bots);
+        setAiBotsLoadFailed(false);
         if (bots.length === 0) setAiBotCustomMode(true);
+      } else if (usersRes.status === "rejected") {
+        setAiBotsLoadFailed(true);
+        setAiBotCustomMode(true);
       }
       if (meRes.status === "fulfilled") {
         const tier = meRes.value.inbound_reachability;
@@ -449,7 +457,11 @@ export function SecurityTab({
           const rp = await account.client.recoveryParams(account.payload.username);
           if (rp.recovery_salt) saltB64 = rp.recovery_salt.trim();
           recKdf = rp.kdf_params_json ?? {};
-        } catch {
+        } catch (rpErr) {
+          const anyErr = rpErr as { status?: number; statusCode?: number; message?: string };
+          const code = anyErr?.status ?? anyErr?.statusCode;
+          const is404 = code === 404 || code === 405 || /\b(404|405)\b/.test(String(anyErr?.message ?? rpErr));
+          if (!is404) throw rpErr;
           const lc = (await account.client.loginChallenge(account.payload.username)) as {
             recovery_salt?: string;
             kdf_params_json?: Record<string, unknown>;
@@ -459,18 +471,19 @@ export function SecurityTab({
         }
       }
       if (!saltB64) {
-        report("This legacy server does not provide recovery parameters. Expand Advanced below to paste the Recovery Salt from your saved recovery kit.", "danger");
+        setShowLegacyRecSalt(true);
+        window.setTimeout(() => recSaltInputRef.current?.focus(), 0);
+        report("This legacy server does not provide recovery parameters. Paste the Recovery Salt from your saved recovery kit below.", "danger");
         return;
       }
       const saltBytes = b64Decode(saltB64);
+      const initMem = Number(recKdf.memory_kib ?? ARGON2_MEMORY_KIB);
+      const initTime = Number(recKdf.time_cost ?? ARGON2_TIME_COST);
+      const initPar = Number(recKdf.parallelism ?? ARGON2_PARALLELISM);
       const recKeys = await account.client.crypto.deriveRecoveryKeys(
         utf8Encode(wordCheck.normalized),
         saltBytes,
-        {
-          memoryKib: Number(recKdf.memory_kib ?? ARGON2_MEMORY_KIB),
-          timeCost: Number(recKdf.time_cost ?? ARGON2_TIME_COST),
-          parallelism: Number(recKdf.parallelism ?? ARGON2_PARALLELISM),
-        },
+        { memoryKib: initMem, timeCost: initTime, parallelism: initPar },
       );
       const code = recCode.trim();
       const ch = await account.client.recoveryChallenge({
@@ -480,16 +493,19 @@ export function SecurityTab({
         backup_code: code && !/^\d{6}$/.test(code) ? code : undefined,
       });
 
-      // Unwrap vault using recovery key derived with server's KDF params if different
+      // Only re-run Argon2id if the server returned different KDF parameters.
       const kdf = ch.kdf_params_json ?? {};
       const memoryKib = Number(kdf.memory_kib ?? ARGON2_MEMORY_KIB);
       const timeCost = Number(kdf.time_cost ?? ARGON2_TIME_COST);
       const parallelism = Number(kdf.parallelism ?? ARGON2_PARALLELISM);
-      const unwrapKeys = await account.client.crypto.deriveRecoveryKeys(
-        utf8Encode(wordCheck.normalized),
-        saltBytes,
-        { memoryKib, timeCost, parallelism },
-      );
+      const unwrapKeys =
+        memoryKib === initMem && timeCost === initTime && parallelism === initPar
+          ? recKeys
+          : await account.client.crypto.deriveRecoveryKeys(
+              utf8Encode(wordCheck.normalized),
+              saltBytes,
+              { memoryKib, timeCost, parallelism },
+            );
       const vaultPlain = await account.client.crypto.unwrapVault(
         unwrapKeys.recoveryVaultKey,
         b64Decode(ch.recovery_wrapped_vault),
@@ -1117,10 +1133,12 @@ export function SecurityTab({
             {recOpen && (
               <form className="stack" style={{ gap: "8px" }} onSubmit={(e) => void handleRecoveryReset(e)}>
                 <div className="muted" style={{ fontSize: "0.78em" }}>
-                  Updates your encrypted key backup on the server with a new password using only your 24-word recovery phrase.
+                  Updates your encrypted key backup on the server with a new password using only your 24-word recovery phrase. This will sign out all devices (including this one).
                 </div>
                 <label className="field">
-                  <span className="field-label">24-Word Recovery Phrase</span>
+                  <span className="field-label">
+                    24-Word Recovery Phrase ({recWords.trim() ? recWords.trim().split(/\s+/).length : 0} / 24 words)
+                  </span>
                   <textarea
                     className="textarea"
                     rows={3}
@@ -1159,11 +1177,16 @@ export function SecurityTab({
                     />
                   </label>
                 </div>
-                <details className="field">
+                <details
+                  className="field"
+                  open={showLegacyRecSalt}
+                  onToggle={(e) => setShowLegacyRecSalt((e.currentTarget as HTMLDetailsElement).open)}
+                >
                   <summary className="muted" style={{ cursor: "pointer", fontSize: "0.78em" }}>
                     Advanced: manual recovery salt (legacy servers)
                   </summary>
                   <input
+                    ref={recSaltInputRef}
                     type="text"
                     className="input"
                     placeholder="Only needed for older servers without /recovery/params"
@@ -1336,6 +1359,11 @@ export function SecurityTab({
             <div className="muted" style={{ fontSize: "0.78em" }}>
               Request to view or delete any notes an AI bot on this server has saved about you.
             </div>
+            {aiBotsLoadFailed && (
+              <div className="muted" style={{ fontSize: "0.76em" }}>
+                Could not load bot directory from server — enter the bot&apos;s user ID manually below.
+              </div>
+            )}
             <div className="row-start" style={{ gap: "8px", flexWrap: "wrap" }}>
               {aiBots.length > 0 && !aiBotCustomMode ? (
                 <select
@@ -1348,6 +1376,7 @@ export function SecurityTab({
                     if (val === "__custom__") {
                       setAiBotCustomMode(true);
                       setAiBotId("");
+                      window.setTimeout(() => customBotInputRef.current?.focus(), 0);
                     } else {
                       setAiBotId(val);
                     }
@@ -1363,6 +1392,7 @@ export function SecurityTab({
                 </select>
               ) : (
                 <input
+                  ref={customBotInputRef}
                   type="text"
                   className="input"
                   aria-label="AI agent ID"

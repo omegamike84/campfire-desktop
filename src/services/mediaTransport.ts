@@ -222,23 +222,11 @@ export function loadAudioProcessingPrefs(): AudioProcessingPrefs {
   if (activeAudioProcessingPrefs) {
     return { ...activeAudioProcessingPrefs };
   }
-  const fallback: AudioProcessingPrefs = {
+  return {
     echoCancellation: true,
     noiseSuppression: true,
     autoGainControl: true,
   };
-  try {
-    const raw = globalThis.localStorage?.getItem(AUDIO_PROCESSING_STORAGE_KEY);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as Partial<AudioProcessingPrefs>;
-    return {
-      echoCancellation: parsed.echoCancellation ?? true,
-      noiseSuppression: parsed.noiseSuppression ?? true,
-      autoGainControl: parsed.autoGainControl ?? true,
-    };
-  } catch {
-    return fallback;
-  }
 }
 
 export function clampVolume(value: number): number {
@@ -306,6 +294,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private screenVideoTrack: MediaStreamTrack | null = null;
   private screenAudioTrack: MediaStreamTrack | null = null;
   private appAudioLoopback: AppAudioLoopbackLike | null = null;
+  private activeAppAudioTargetId: string | undefined = undefined;
   private screenEndedHandler: (() => void) | null = null;
   private screenStreamRegistered = false;
   private preferredOutput = "Default";
@@ -1171,6 +1160,15 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     }
   }
 
+  setScreenPreset(preset: "720p30" | "1080p60"): void {
+    this.state.screenPreset = preset;
+    this.emit();
+  }
+
+  getActiveAppAudioTargetId(): string | undefined {
+    return this.activeAppAudioTargetId;
+  }
+
   async startScreenShare(options: ScreenShareOptions = {}): Promise<boolean> {
     if (!this.room || !this.activeParams) return false;
     const preset = options.preset ?? "720p30";
@@ -1329,6 +1327,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
 
     this.state.screenSharing = true;
     this.state.screenPreset = preset;
+    this.activeAppAudioTargetId = options.appAudioTargetId;
     this.syncParticipants();
     return true;
   }
@@ -1344,6 +1343,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     this.appAudioLoopback = null;
     this.screenStream = null;
     this.screenEndedHandler = null;
+    this.activeAppAudioTargetId = undefined;
 
     if (vTrack && endedHandler && typeof vTrack.removeEventListener === "function") {
       try {

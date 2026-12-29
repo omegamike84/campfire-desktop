@@ -394,18 +394,18 @@ export function formatAdminError(err: unknown): string {
   return "Something went wrong. Please try again.";
 }
 
-export const ROOM_PACK_SIG_DOMAIN = "campfire-room-pack-v1|";
-export const JUKEBOX_SIG_DOMAIN = "campfire-jukebox-v1|";
-export const SCENE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,62}[a-z0-9]$/;
+export const ROOM_PACK_SIG_DOMAIN = "campfire-room-pack-sig-v1|";
+export const JUKEBOX_SIG_DOMAIN = "campfire-jukebox-sig-v1|";
+export const SCENE_ID_RE = /^[a-z0-9_]{1,64}$/;
 
 export function slugifySceneId(displayName: string): string {
   const base = displayName
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "_")
-    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "")
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "")
     .slice(0, 64);
-  return base.length >= 3 ? base : "";
+  return base.length >= 1 ? base : "";
 }
 
 export function canonicalJsonCompact(value: unknown): string {

@@ -464,32 +464,40 @@ export class P2pTransferManager {
     const iceServers = await acc.client.getIceServers().catch(() => []);
     const pc = new RTCPeerConnection({ iceServers: iceServers as RTCIceServer[] });
     const diskStreaming = isTauriRuntime();
-    if (diskStreaming) {
-      await p2pRecvOpen({
-        transferId,
-        suggestedFilename: offer.filename,
-        expectedSize: offer.sizeBytes,
+    let tx: ActiveTransfer;
+    try {
+      if (diskStreaming) {
+        await p2pRecvOpen({
+          transferId,
+          suggestedFilename: offer.filename,
+          expectedSize: offer.sizeBytes,
+          expectedSha384: offer.sha384.toLowerCase(),
+        });
+      }
+      tx = {
+        pc,
+        acc,
+        dmId: offer.dmId,
+        peerUserId: offer.senderUserId,
+        epoch: offer.epoch,
+        fileKey,
+        cancelled: false,
+        diskStreaming,
+        chunks: [],
+        expectedIndex: 0,
         expectedSha384: offer.sha384.toLowerCase(),
-      });
+        filename: offer.filename,
+        sizeBytes: offer.sizeBytes,
+        receivedBytes: 0,
+        queue: createSequentialQueue(),
+      };
+      this.transfers.set(transferId, tx);
+    } catch (err) {
+      if (diskStreaming) void p2pRecvAbort(transferId).catch(() => {});
+      pc.close();
+      fileKey.fill(0);
+      throw err;
     }
-    const tx: ActiveTransfer = {
-      pc,
-      acc,
-      dmId: offer.dmId,
-      peerUserId: offer.senderUserId,
-      epoch: offer.epoch,
-      fileKey,
-      cancelled: false,
-      diskStreaming,
-      chunks: [],
-      expectedIndex: 0,
-      expectedSha384: offer.sha384.toLowerCase(),
-      filename: offer.filename,
-      sizeBytes: offer.sizeBytes,
-      receivedBytes: 0,
-      queue: createSequentialQueue(),
-    };
-    this.transfers.set(transferId, tx);
     this.emit({
       transferId,
       filename: tx.filename,
