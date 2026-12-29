@@ -827,6 +827,47 @@ export async function readApprovedImageBytes(
   return b64Decode(b64);
 }
 
+export async function hashApprovedFileSha384(fileToken: string): Promise<string> {
+  return invoke<string>("fs_hash_approved_file_sha384", { fileToken });
+}
+
+export async function readApprovedFileChunk(
+  fileToken: string,
+  offset: number,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  const b64 = await invoke<string>("fs_read_approved_chunk", {
+    fileToken,
+    offset,
+    maxBytes,
+  });
+  return b64 ? b64Decode(b64) : new Uint8Array(0);
+}
+
+export async function releaseApprovedFileToken(fileToken: string): Promise<void> {
+  await invoke("fs_release_approved_token", { fileToken }).catch(() => {});
+}
+
+export interface DownloadReleaseResult {
+  saved_path: string;
+  version: string;
+  sha384: string;
+  size_bytes: number;
+  verified_signature: boolean;
+}
+
+export async function downloadAndVerifyRelease(params: {
+  manifestUrl?: string | null;
+  currentVersion: string;
+  saveToken: string;
+}): Promise<DownloadReleaseResult> {
+  return invoke<DownloadReleaseResult>("updater_download_and_verify_release", {
+    manifestUrl: params.manifestUrl ?? null,
+    currentVersion: params.currentVersion,
+    saveToken: params.saveToken,
+  });
+}
+
 export async function pqcReleaseKeyHandles(handles: string[]): Promise<void> {
   for (const h of handles) {
     if (!h) continue;

@@ -1,6 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "preact/hooks";
+import {
+  downloadAndVerifyRelease,
+  pickSavePath,
+  type DownloadReleaseResult,
+} from "../../sdk/tauriAdapters";
+import { sanitizeDownloadFilename } from "../../utils/filename";
 import type { DesktopPreferences } from "../../types";
+
+export function deriveReleaseFilename(downloadUrl: string | null, version: string | null): string {
+  if (downloadUrl) {
+    try {
+      const u = new URL(downloadUrl);
+      const last = u.pathname.split("/").filter(Boolean).pop();
+      if (last) return sanitizeDownloadFilename(last);
+    } catch {
+      // fall through to default
+    }
+  }
+  return sanitizeDownloadFilename(`campfire-desktop-${version || "update"}.bin`);
+}
 
 interface UpdateCheckResult {
   status: "up_to_date" | "update_available" | "unconfigured";
@@ -23,6 +42,8 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
   const [rssKb, setRssKb] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [updateBusy, setUpdateBusy] = useState(false);
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const [downloadedInfo, setDownloadedInfo] = useState<DownloadReleaseResult | null>(null);
   const [updateErr, setUpdateErr] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
 
@@ -60,10 +81,35 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
         currentVersion: appVersion,
       });
       setUpdateInfo(res);
+      setDownloadedInfo(null);
     } catch (err) {
       setUpdateErr(err instanceof Error ? err.message : String(err));
     } finally {
       setUpdateBusy(false);
+    }
+  };
+
+  const handleDownloadAndVerify = async () => {
+    if (!updateInfo || updateInfo.status !== "update_available" || !updateInfo.verified_signature) {
+      return;
+    }
+    setDownloadBusy(true);
+    setUpdateErr(null);
+    setDownloadedInfo(null);
+    try {
+      const suggested = deriveReleaseFilename(updateInfo.download_url, updateInfo.latest_version);
+      const picked = await pickSavePath(suggested);
+      if (!picked) return;
+      const saved = await downloadAndVerifyRelease({
+        manifestUrl: null,
+        currentVersion: appVersion,
+        saveToken: picked.token,
+      });
+      setDownloadedInfo(saved);
+    } catch (err) {
+      setUpdateErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDownloadBusy(false);
     }
   };
 
@@ -181,6 +227,22 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
                 >
                   {copiedUrl ? "Copied!" : "Copy URL"}
                 </button>
+                {updateInfo.verified_signature && (
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    disabled={downloadBusy}
+                    onClick={() => void handleDownloadAndVerify()}
+                  >
+                    {downloadBusy ? "Downloading & Verifying…" : "Download & Verify Update"}
+                  </button>
+                )}
+              </div>
+            )}
+            {downloadedInfo && (
+              <div className="alert" role="status">
+                Verified v{downloadedInfo.version} saved to <code>{downloadedInfo.saved_path}</code>{" "}
+                (SHA-384 &amp; PQ signature verified).
               </div>
             )}
           </div>

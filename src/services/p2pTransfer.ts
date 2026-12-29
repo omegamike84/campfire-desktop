@@ -7,10 +7,13 @@ import {
   utf8Decode,
 } from "@campfire/sdk/browser";
 import {
+  hashApprovedFileSha384,
   p2pRecvAbort,
   p2pRecvFinalizeToSave,
   p2pRecvOpen,
   p2pRecvWriteChunk,
+  readApprovedFileChunk,
+  releaseApprovedFileToken,
 } from "../sdk/tauriAdapters.ts";
 import { sanitizeDownloadFilename } from "../utils/filename.ts";
 import type { AccountRuntimeState } from "./accountManager";
@@ -462,6 +465,182 @@ export class P2pTransferManager {
       pc.close();
       this.transfers.delete(transferId);
       throw err;
+    }
+  }
+
+  /**
+   * Stream a 256 MiB+ direct P2P file from a Rust-approved file token without
+   * buffering the full file in WebView RAM. Releases the token when finished/aborted.
+   */
+  async sendFileDirectFromToken(
+    acc: AccountRuntimeState,
+    dmId: string,
+    targetUserId: string,
+    epoch: number,
+    dto: { token: string; filename: string; size_bytes: number; mime_guess?: string },
+  ): Promise<void> {
+    if (dto.size_bytes > MAX_P2P_FILE_BYTES) {
+      await releaseApprovedFileToken(dto.token);
+      throw new Error(`File exceeds ${MAX_P2P_FILE_BYTES / (1024 * 1024)} MiB P2P limit.`);
+    }
+    const safeName = sanitizeDownloadFilename(dto.filename);
+    const transferId = randomUuid();
+    const fileKey = await acc.client.crypto.randomBytes(32);
+    let handedToDc = false;
+    let pc: RTCPeerConnection | null = null;
+    let tx: ActiveTransfer | undefined;
+    try {
+      const sha384 = await hashApprovedFileSha384(dto.token);
+      const iceServers = await acc.client.getIceServers().catch(() => []);
+      const dmMeta = acc.dms.find((d) => d.dm_id === dmId || d.channel_id === dmId);
+      const iceSel = selectSafeIceConfig(iceServers as any[], dmMeta);
+      if (iceSel.mode === "blocked_no_turn" || !iceSel.rtcConfig) {
+        throw new Error(
+          "Direct P2P file transfer is blocked on non-peered DMs without a TURN relay to protect your IP.",
+        );
+      }
+      pc = new RTCPeerConnection(iceSel.rtcConfig as RTCConfiguration);
+      const dc = pc.createDataChannel("campfire-p2p-file-v1", { ordered: true });
+      dc.binaryType = "arraybuffer";
+      dc.bufferedAmountLowThreshold = DC_LOW_WATER_MARK;
+
+      tx = {
+        pc,
+        acc,
+        dmId,
+        peerUserId: targetUserId,
+        epoch,
+        fileKey,
+        cancelled: false,
+        diskStreaming: true,
+        chunks: [],
+        expectedIndex: 0,
+        expectedSha384: sha384,
+        filename: safeName,
+        sizeBytes: dto.size_bytes,
+        receivedBytes: 0,
+        queue: createSequentialQueue(),
+      };
+      this.transfers.set(transferId, tx);
+      this.emit({
+        transferId,
+        filename: safeName,
+        direction: "send",
+        bytesDone: 0,
+        bytesTotal: dto.size_bytes,
+        status: "negotiating",
+      });
+
+      pc.onicecandidate = (ev) => {
+        if (!ev.candidate || !tx || tx.cancelled) return;
+        if (iceSel.mode === "relay_only") {
+          const c = String(ev.candidate.candidate || "").toLowerCase();
+          if (!c.includes(" typ relay")) return;
+        }
+        void acc.client
+          .sendP2pSignalEncrypted({
+            dmId,
+            targetUserId,
+            transferId,
+            signalType: "ice_candidate",
+            epoch,
+            payload: { candidate: ev.candidate },
+          })
+          .catch(() => {});
+      };
+
+      dc.onopen = () => {
+        void (async () => {
+          try {
+            const totalSize = dto.size_bytes;
+            let offset = 0;
+            let idx = 0;
+            while (offset < totalSize || (totalSize === 0 && idx === 0)) {
+              if (!tx || tx.cancelled) return;
+              if (dc.bufferedAmount > DC_HIGH_WATER_MARK) {
+                await waitForBufferDrain(dc, DC_LOW_WATER_MARK, () => Boolean(!tx || tx.cancelled));
+                if (!tx || tx.cancelled) return;
+              }
+              const chunkLen = Math.min(P2P_CHUNK_SIZE, Math.max(0, totalSize - offset));
+              const slice =
+                totalSize === 0
+                  ? new Uint8Array(0)
+                  : await readApprovedFileChunk(dto.token, offset, chunkLen);
+              const nextOffset = offset + slice.byteLength;
+              const isFinal = totalSize === 0 || nextOffset >= totalSize || slice.byteLength === 0;
+              const frame = await acc.client.crypto.encodeP2pChunk({
+                transferId,
+                fileKey,
+                chunkIndex: idx,
+                plaintext: slice,
+                isFinal,
+              });
+              const frameBuf = new ArrayBuffer(frame.byteLength);
+              new Uint8Array(frameBuf).set(frame);
+              dc.send(frameBuf);
+              offset = nextOffset;
+              idx += 1;
+              this.emit({
+                transferId,
+                filename: safeName,
+                direction: "send",
+                bytesDone: offset,
+                bytesTotal: totalSize,
+                status: isFinal ? "done" : "transferring",
+              });
+              if (isFinal) break;
+            }
+            await waitForBufferDrain(dc, 0, () => Boolean(!tx || tx.cancelled), 10_000);
+          } catch (err) {
+            this.emit({
+              transferId,
+              filename: safeName,
+              direction: "send",
+              bytesDone: 0,
+              bytesTotal: dto.size_bytes,
+              status: "error",
+              error: String(err),
+            });
+          } finally {
+            await releaseApprovedFileToken(dto.token);
+            fileKey.fill(0);
+            pc?.close();
+            this.transfers.delete(transferId);
+          }
+        })();
+      };
+
+      handedToDc = true;
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await acc.client.sendP2pSignalEncrypted({
+        dmId,
+        targetUserId,
+        transferId,
+        signalType: "offer",
+        epoch,
+        payload: {
+          transfer_id: transferId,
+          filename: safeName,
+          size_bytes: dto.size_bytes,
+          sha384,
+          file_key_b64: b64Encode(fileKey),
+          mime: dto.mime_guess || "application/octet-stream",
+          chunk_size: P2P_CHUNK_SIZE,
+          sdp: offer.sdp,
+        },
+      });
+    } catch (err) {
+      if (tx) tx.cancelled = true;
+      handedToDc = false;
+      fileKey.fill(0);
+      pc?.close();
+      this.transfers.delete(transferId);
+      throw err;
+    } finally {
+      if (!handedToDc) {
+        await releaseApprovedFileToken(dto.token);
+      }
     }
   }
 

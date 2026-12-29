@@ -234,6 +234,9 @@ fn main() {
             fs_stream::fs_pick_file_for_upload,
             fs_stream::fs_pick_save_path,
             fs_stream::fs_read_approved_image_bytes,
+            fs_stream::fs_hash_approved_file_sha384,
+            fs_stream::fs_read_approved_chunk,
+            fs_stream::fs_release_approved_token,
             fs_stream::p2p_recv_open,
             fs_stream::p2p_recv_write_chunk,
             fs_stream::p2p_recv_finalize_to_save,
@@ -316,6 +319,7 @@ fn main() {
             steam::steam_detect_activity,
             // PQ-Signed Desktop Auto-Updater
             updater::updater_check_update,
+            updater::updater_download_and_verify_release,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Campfire Desktop");

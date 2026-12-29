@@ -291,6 +291,7 @@ export function App() {
     handleStartDm,
   } = useConversationController({
     managerRef,
+    p2pRef,
     mediaRef,
     mediaStateRef,
     attachmentCacheRef,

@@ -1281,7 +1281,22 @@ export function ChatView({
                 title="Attach file"
                 aria-label="Attach file"
                 disabled={uploadingAttachment}
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => {
+                  if (
+                    onAttachDroppedToken &&
+                    typeof window !== "undefined" &&
+                    "__TAURI_INTERNALS__" in window
+                  ) {
+                    void import("../sdk/tauriAdapters")
+                      .then(({ pickFileForUpload }) => pickFileForUpload(256 * 1024 * 1024))
+                      .then((picked) => {
+                        if (picked) void onAttachDroppedToken(picked);
+                      })
+                      .catch(() => {});
+                    return;
+                  }
+                  fileInputRef.current?.click();
+                }}
               >
                 <IconPaperclip size={16} />
               </button>

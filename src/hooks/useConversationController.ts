@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from "preact/hooks";
 import type { MutableRef } from "preact/hooks";
 import { b64Decode, hexEncode, PortableTofuMismatchError } from "@campfire/sdk/browser";
-import { readApprovedImageBytes } from "../sdk/tauriAdapters";
+import { readApprovedImageBytes, releaseApprovedFileToken } from "../sdk/tauriAdapters";
 import { formatSafetyCode } from "../components/FingerprintModal";
 import type { FingerprintModalState } from "../components/AppModals";
 import { friendlySettingsError } from "../components/settings/settingsHelpers";
@@ -15,6 +15,7 @@ import {
 import type { EmojiCache } from "../services/emojiCache";
 import { isAllowedImageMagic, type AttachmentCache } from "../services/fileTransfer";
 import type { LiveKitJsMediaTransport } from "../services/mediaTransport";
+import type { P2pTransferManager } from "../services/p2pTransfer";
 import { storeListMessages, storeUpsertMessages } from "../sdk/storeClient";
 import type {
   AttachmentMeta,
@@ -40,6 +41,7 @@ export interface MemberEntry {
 
 export function useConversationController(params: {
   managerRef: MutableRef<AccountManager | null>;
+  p2pRef?: MutableRef<P2pTransferManager | null>;
   mediaRef: MutableRef<LiveKitJsMediaTransport | null>;
   mediaStateRef: MutableRef<MediaState>;
   attachmentCacheRef: MutableRef<AttachmentCache>;
@@ -71,6 +73,7 @@ export function useConversationController(params: {
 }) {
   const {
     managerRef,
+    p2pRef,
     mediaRef,
     mediaStateRef,
     attachmentCacheRef,
@@ -172,8 +175,29 @@ export function useConversationController(params: {
       const acc = manager?.getAccount(activeConv.accountKey);
       if (!manager || !acc) return;
       setUploadingAttachment(true);
+      let handedToP2p = false;
       try {
         const cap = acc.payload.max_upload_bytes ?? 25 * 1024 * 1024;
+        if (dto.size_bytes > cap) {
+          if (activeConv.kind === "dm" && activeConv.peerUserId && p2pRef?.current) {
+            const epoch = acc.client.getLatestChannelCek(activeConv.channelId)?.epoch ?? 1;
+            const dm = acc.dms.find((d) => d.channel_id === activeConv.channelId);
+            handedToP2p = true;
+            await p2pRef.current.sendFileDirectFromToken(
+              acc,
+              dm?.dm_id ?? activeConv.channelId,
+              activeConv.peerUserId,
+              epoch,
+              dto,
+            );
+            showToast(`Started direct P2P transfer: ${dto.filename}`);
+            return;
+          }
+          showToast(
+            `File "${dto.filename}" exceeds the server upload cap. Direct P2P is available in 1:1 DMs.`,
+          );
+          return;
+        }
         let headerMime: string | null = null;
         if (dto.header_b64) {
           try {
@@ -219,10 +243,13 @@ export function useConversationController(params: {
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err));
       } finally {
+        if (!handedToP2p) {
+          await releaseApprovedFileToken(dto.token);
+        }
         setUploadingAttachment(false);
       }
     },
-    [activeConv, attachmentCacheRef, handleSendTo, managerRef, setUploadingAttachment, showToast],
+    [activeConv, attachmentCacheRef, handleSendTo, managerRef, p2pRef, setUploadingAttachment, showToast],
   );
 
   const reloadMessagesFromServer = useCallback(
