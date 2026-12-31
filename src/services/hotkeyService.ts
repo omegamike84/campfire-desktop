@@ -272,6 +272,12 @@ export class HotkeyService {
       this.releasePttIfPressed();
     }
 
+    // Sync lock-free Rust native audio PTT gate directly (zero-latency path).
+    void this.invokeFn("media_native_audio_configure_ptt", {
+      pttMode: this.inputMode === "push_to_talk",
+      releaseDelayMs: this.pttReleaseDelayMs,
+    }).catch(() => {});
+
     const ptt = cfg.pttBinding?.trim() || "";
     const mute = cfg.muteBinding?.trim() || "";
     const wantsActive = cfg.enabled && Boolean(ptt || mute);

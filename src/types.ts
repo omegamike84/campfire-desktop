@@ -70,6 +70,7 @@ export interface DesktopPreferences {
   audio_processing?: AudioProcessingPrefs;
   auto_check_updates?: boolean;
   auto_lock_tray_minutes?: number;
+  prefer_native_audio?: boolean;
 }
 
 export const DEFAULT_PREFERENCES: DesktopPreferences = {
@@ -121,6 +122,7 @@ export const DEFAULT_PREFERENCES: DesktopPreferences = {
   },
   auto_check_updates: false,
   auto_lock_tray_minutes: 0,
+  prefer_native_audio: false,
 };
 
 export interface KeystoreStatus {

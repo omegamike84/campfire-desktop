@@ -1,6 +1,7 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { INITIAL_MEDIA_STATE, type InputMode, type MediaState } from "../types.ts";
+import { decodeCfapPcmFrame } from "../utils/appAudioRingBuffer.ts";
 import {
   validateSframeMek,
   type MediaConnectParams,
@@ -78,10 +79,64 @@ export interface LoopbackAudioDestinationNode {
   disconnect?(): void;
 }
 
+export interface NativeAudioEngineStatusDto {
+  ready_for_calls: boolean;
+  sframe_supported: boolean;
+  direct_ptt_gate: boolean;
+  dsp_supported: boolean;
+  transport_backend: string;
+  audio_backend: string;
+  detected_libraries: string[];
+  notes: string[];
+}
+
+export function getNativeAudioEngineStatus(
+  invokeFn: InvokeFn = invoke,
+): Promise<NativeAudioEngineStatusDto> {
+  return invokeFn<NativeAudioEngineStatusDto>("media_native_audio_status");
+}
+
+export function configureNativeAudioPtt(
+  pttMode: boolean,
+  releaseDelayMs: number,
+  invokeFn: InvokeFn = invoke,
+): Promise<void> {
+  return invokeFn<void>("media_native_audio_configure_ptt", {
+    pttMode,
+    releaseDelayMs,
+  });
+}
+
+export function selectAudioTransportBackend(
+  opts: { preferNativeAudio?: boolean; hasVideo?: boolean },
+  status: NativeAudioEngineStatusDto | null | undefined,
+): "native-audio" | "livekit-js" {
+  if (
+    opts.preferNativeAudio &&
+    !opts.hasVideo &&
+    status?.ready_for_calls === true &&
+    status?.sframe_supported === true
+  ) {
+    return "native-audio";
+  }
+  return "livekit-js";
+}
+
+export interface LoopbackWorkletNode {
+  port: {
+    postMessage(message: unknown, transfer?: Transferable[]): void;
+  };
+  connect(dest: unknown): void;
+  disconnect(): void;
+}
+
 export interface LoopbackAudioContext {
   currentTime: number;
   sampleRate?: number;
   state?: string;
+  audioWorklet?: {
+    addModule(moduleUrl: string): Promise<void>;
+  };
   createBuffer(channels: number, length: number, sampleRate: number): LoopbackAudioBuffer;
   createBufferSource(): LoopbackBufferSourceNode;
   createMediaStreamDestination(): LoopbackAudioDestinationNode;
@@ -93,6 +148,13 @@ export interface AppAudioLoopbackTrackDeps {
   invokeFn?: InvokeFn;
   listenFn?: ListenFn;
   createAudioContext?: () => LoopbackAudioContext | null;
+  createWorkletNode?: (
+    ctx: LoopbackAudioContext,
+    name: string,
+  ) => Promise<LoopbackWorkletNode | null>;
+  createChannel?: (
+    onMessage: (raw: ArrayBuffer | Uint8Array) => void,
+  ) => { onmessage: ((raw: ArrayBuffer | Uint8Array) => void) | null };
 }
 
 export interface NativeRustMediaTransportDeps {
@@ -143,7 +205,14 @@ export function listAudioApps(invokeFn: InvokeFn = invoke): Promise<AudioAppDto[
 export function startAppAudioCapture(
   targetId: string | null,
   invokeFn: InvokeFn = invoke,
+  onPcm?: unknown,
 ): Promise<boolean> {
+  if (onPcm) {
+    return invokeFn<boolean>("media_start_app_audio_capture_channel", {
+      targetId,
+      onPcm,
+    });
+  }
   return invokeFn<boolean>("media_start_app_audio_capture", { targetId });
 }
 
@@ -188,9 +257,17 @@ export class AppAudioLoopbackTrack {
   private readonly invokeFn: InvokeFn;
   private readonly listenFn: ListenFn;
   private readonly createAudioContextFn: () => LoopbackAudioContext | null;
+  private readonly createWorkletNodeFn?: (
+    ctx: LoopbackAudioContext,
+    name: string,
+  ) => Promise<LoopbackWorkletNode | null>;
+  private readonly createChannelFn?: (
+    onMessage: (raw: ArrayBuffer | Uint8Array) => void,
+  ) => { onmessage: ((raw: ArrayBuffer | Uint8Array) => void) | null };
 
   private ctx: LoopbackAudioContext | null = null;
   private destination: LoopbackAudioDestinationNode | null = null;
+  private workletNode: LoopbackWorkletNode | null = null;
   private track: MediaStreamTrack | null = null;
   private unlisten: (() => void) | null = null;
   private activeSources = new Set<LoopbackBufferSourceNode>();
@@ -199,11 +276,14 @@ export class AppAudioLoopbackTrack {
   private droppedChunks = 0;
   private stopped = true;
   private captureAttempted = false;
+  private usingWorklet = false;
 
   constructor(deps: AppAudioLoopbackTrackDeps = {}) {
     this.invokeFn = deps.invokeFn ?? invoke;
     this.listenFn = deps.listenFn ?? listen;
     this.createAudioContextFn = deps.createAudioContext ?? defaultAudioContextFactory;
+    this.createWorkletNodeFn = deps.createWorkletNode;
+    this.createChannelFn = deps.createChannel;
   }
 
   getTrack(): MediaStreamTrack | null {
@@ -216,6 +296,35 @@ export class AppAudioLoopbackTrack {
 
   getDroppedChunks(): number {
     return this.droppedChunks;
+  }
+
+  isUsingWorklet(): boolean {
+    return this.usingWorklet;
+  }
+
+  private async tryInitWorklet(ctx: LoopbackAudioContext): Promise<LoopbackWorkletNode | null> {
+    if (this.createWorkletNodeFn) {
+      return this.createWorkletNodeFn(ctx, "campfire-app-audio-loopback").catch(() => null);
+    }
+    if (
+      !ctx.audioWorklet ||
+      typeof ctx.audioWorklet.addModule !== "function" ||
+      typeof AudioWorkletNode === "undefined"
+    ) {
+      return null;
+    }
+    try {
+      const workletMod = await import("../workers/appAudioLoopback.worklet.ts?worker&url");
+      await ctx.audioWorklet.addModule(workletMod.default);
+      const node = new AudioWorkletNode(ctx as unknown as BaseAudioContext, "campfire-app-audio-loopback", {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+      });
+      return node as unknown as LoopbackWorkletNode;
+    } catch {
+      return null;
+    }
   }
 
   async start(targetId: string | null): Promise<MediaStreamTrack> {
@@ -233,6 +342,7 @@ export class AppAudioLoopbackTrack {
     this.nextPlayTime = 0;
     this.droppedChunks = 0;
     this.stopped = false;
+    this.usingWorklet = false;
 
     try {
       const dest = ctx.createMediaStreamDestination();
@@ -246,6 +356,58 @@ export class AppAudioLoopbackTrack {
         void ctx.resume?.().catch(() => {});
       }
 
+      const workletNode = await this.tryInitWorklet(ctx);
+      if (this.stopped) {
+        workletNode?.disconnect();
+        throw new Error("Per-app audio loopback was stopped during startup.");
+      }
+
+      if (workletNode) {
+        this.workletNode = workletNode;
+        this.usingWorklet = true;
+        workletNode.connect(dest);
+
+        const handleBinary = (raw: ArrayBuffer | Uint8Array) => {
+          if (this.stopped || !this.workletNode) return;
+          const decoded = decodeCfapPcmFrame(raw);
+          if (!decoded || decoded.samples.length === 0) return;
+          const mono =
+            decoded.channels === 1
+              ? decoded.samples
+              : (() => {
+                  const m = new Float32Array(decoded.frameCount);
+                  for (let i = 0; i < decoded.frameCount; i++) {
+                    let sum = 0;
+                    for (let c = 0; c < decoded.channels; c++) {
+                      sum += decoded.samples[i * decoded.channels + c];
+                    }
+                    m[i] = sum / decoded.channels;
+                  }
+                  return m;
+                })();
+          this.workletNode.port.postMessage({ type: "pcm", samples: mono }, [mono.buffer]);
+        };
+
+        const channel = this.createChannelFn
+          ? this.createChannelFn(handleBinary)
+          : (() => {
+              const ch = new Channel<ArrayBuffer | Uint8Array>();
+              ch.onmessage = handleBinary;
+              return ch;
+            })();
+
+        this.captureAttempted = true;
+        const ok = await startAppAudioCapture(targetId, this.invokeFn, channel);
+        if (!ok) {
+          throw new Error("Native per-app audio capture did not start.");
+        }
+        if (this.stopped) {
+          throw new Error("Per-app audio loopback was stopped during startup.");
+        }
+        return track;
+      }
+
+      // Legacy fallback when AudioWorklet is unavailable (e.g. unit tests / older WebKitGTK).
       const unlisten = await this.listenFn<AppAudioPcmPayload>(
         APP_AUDIO_PCM_EVENT,
         (ev) => {
@@ -369,6 +531,22 @@ export class AppAudioLoopbackTrack {
       }
       try {
         source.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+
+    const workletNode = this.workletNode;
+    this.workletNode = null;
+    this.usingWorklet = false;
+    if (workletNode) {
+      try {
+        workletNode.port.postMessage({ type: "reset" });
+      } catch {
+        // ignore
+      }
+      try {
+        workletNode.disconnect();
       } catch {
         // ignore
       }

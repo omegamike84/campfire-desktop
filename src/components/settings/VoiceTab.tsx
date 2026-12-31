@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { HotkeyStatus } from "../../services/hotkeyService";
 import type { MediaDeviceListDto } from "../../services/mediaTransport";
 import {
+  getNativeAudioEngineStatus,
   getNativeMediaCapabilities,
+  type NativeAudioEngineStatusDto,
   type NativeMediaCapabilitiesDto,
 } from "../../services/nativeMediaBridge";
 import type { DesktopPreferences, InputMode } from "../../types";
@@ -53,6 +55,7 @@ export function VoiceTab({
   const [micLevel, setMicLevel] = useState(0);
   const [micTestError, setMicTestError] = useState<string | null>(null);
   const [nativeCaps, setNativeCaps] = useState<NativeMediaCapabilitiesDto | null>(null);
+  const [nativeAudioStatus, setNativeAudioStatus] = useState<NativeAudioEngineStatusDto | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
   const micRafRef = useRef<number | null>(null);
@@ -208,6 +211,11 @@ export function VoiceTab({
     void getNativeMediaCapabilities()
       .then((caps) => {
         if (!cancelled) setNativeCaps(caps);
+      })
+      .catch(() => null);
+    void getNativeAudioEngineStatus()
+      .then((st) => {
+        if (!cancelled) setNativeAudioStatus(st);
       })
       .catch(() => null);
     return () => {
@@ -576,6 +584,43 @@ export function VoiceTab({
             )}
           </div>
         )}
+      </div>
+
+      <div className="settings-section">
+        <span className="settings-section-title">Native Audio Engine (Experimental)</span>
+        <div className="stack" style={{ gap: "6px" }}>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={Boolean(prefs.prefer_native_audio)}
+              onChange={(e) =>
+                onUpdatePrefs({ prefer_native_audio: (e.target as HTMLInputElement).checked })
+              }
+            />
+            Prefer Native Rust Audio Engine (Experimental — Audio-Only Calls)
+          </label>
+          {nativeAudioStatus && (
+            <div className="stack" style={{ gap: "4px", fontSize: "0.78em" }}>
+              <div className="row-start" style={{ gap: "6px", flexWrap: "wrap" }}>
+                <span className={`trust-pill ${nativeAudioStatus.sframe_supported ? "verified" : "archived"}`}>
+                  {nativeAudioStatus.sframe_supported ? "SFrame v1 Ready" : "SFrame Unavailable"}
+                </span>
+                <span className={`trust-pill ${nativeAudioStatus.direct_ptt_gate ? "verified" : "archived"}`}>
+                  {nativeAudioStatus.direct_ptt_gate ? "Direct PTT Gate" : "WebView PTT"}
+                </span>
+                <span className="nav-tag">Audio: {nativeAudioStatus.audio_backend}</span>
+                <span className="nav-tag">
+                  Call Transport: {nativeAudioStatus.ready_for_calls ? "Native" : "JS Fallback"}
+                </span>
+              </div>
+              {nativeAudioStatus.notes?.map((note, idx) => (
+                <div key={idx} className="muted" style={{ fontSize: "0.92em" }}>
+                  {note}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="settings-section">
