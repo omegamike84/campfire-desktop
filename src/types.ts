@@ -69,6 +69,7 @@ export interface DesktopPreferences {
   custom_themes?: Record<string, CustomThemePrefEntry>;
   audio_processing?: AudioProcessingPrefs;
   auto_check_updates?: boolean;
+  auto_lock_tray_minutes?: number;
 }
 
 export const DEFAULT_PREFERENCES: DesktopPreferences = {
@@ -119,6 +120,7 @@ export const DEFAULT_PREFERENCES: DesktopPreferences = {
     autoGainControl: true,
   },
   auto_check_updates: false,
+  auto_lock_tray_minutes: 0,
 };
 
 export interface KeystoreStatus {

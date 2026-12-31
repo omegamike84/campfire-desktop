@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { MutableRef } from "preact/hooks";
+import { listen } from "@tauri-apps/api/event";
+import { useEffect, useRef, type MutableRef } from "preact/hooks";
 import type { DmThread } from "@campfire/sdk/browser";
 import type { AccountManager, AccountRuntimeState } from "../services/accountManager";
 import {
@@ -165,6 +166,96 @@ export function AppModals(p: AppModalsProps) {
     clearPeerVerified, showToast,
   } = p;
 
+  const lockKeystoreNow = () => {
+    setShowSettings(false);
+    setShowAdmin(false);
+    setShowGroupDm(false);
+    setShowMetaContact(false);
+    setShowPollModal(false);
+    setShowArchiveModal(false);
+    setShowOnboarding(false);
+    setFpModal(null);
+    setLightbox(null);
+    lockedCleanlyRef.current = true;
+    for (const entry of activeStreamPopoutsRef.current.values()) {
+      emitStreamPopoutSync({
+        accountKey: entry.accountKey,
+        channelId: entry.channelId,
+        streamerIdentity: entry.identity,
+        streamerName: entry.name,
+        active: false,
+      });
+    }
+    activeStreamPopoutsRef.current.clear();
+    setStreamPopoutIdentities([]);
+    void mediaRef.current?.disconnect().catch(() => {});
+    void invoke("windows_close_all_popouts").catch(() => {});
+    steamRef.current?.dispose();
+    setIncomingCall(null);
+    setRemoteActivities(new Map());
+    setShowMediaStage(false);
+    setMediaState({ ...INITIAL_MEDIA_STATE });
+    setMessagesByConv(() => new Map());
+    setHistoryMetaByConv(() => new Map());
+    setPreviewUrls(() => new Map());
+    setAvatarUrls(() => new Map());
+    setCustomEmojisByAcc(() => new Map());
+    setTraces([]);
+    setSearchHits([]);
+    setMembers([]);
+    setAccounts([]);
+    setActiveConv(null);
+    setActiveView("home");
+    for (const url of serverIconsRef.current.values()) {
+      URL.revokeObjectURL(url);
+    }
+    serverIconsRef.current.clear();
+    setServerIcons(() => new Map());
+    void storeLock()
+      .then((st) => setKeystore(st))
+      .catch((err) => {
+        lockedCleanlyRef.current = false;
+        showToast(err instanceof Error ? err.message : String(err));
+      });
+  };
+  const lockKeystoreRef = useRef(lockKeystoreNow);
+  lockKeystoreRef.current = lockKeystoreNow;
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    let timer: number | null = null;
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+    void listen<boolean>("main-window-visibility", (ev) => {
+      if (ev.payload) {
+        clearTimer();
+        return;
+      }
+      clearTimer();
+      const minutes = Number(prefsRef.current.auto_lock_tray_minutes ?? 0);
+      if (minutes > 0) {
+        timer = window.setTimeout(() => {
+          timer = null;
+          if (Number(prefsRef.current.auto_lock_tray_minutes ?? 0) <= 0) return;
+          lockKeystoreRef.current();
+        }, minutes * 60_000);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      clearTimer();
+      unlisten?.();
+    };
+  }, [prefsRef]);
+
   return (
     <>
       {showSettings && (
@@ -286,58 +377,7 @@ export function AppModals(p: AppModalsProps) {
               void openServerFingerprint(target.accountKey);
             },
             onShowToast: (msg: string) => showToast(msg),
-            onLockKeystore: () => {
-              setShowSettings(false);
-              setShowAdmin(false);
-              setShowGroupDm(false);
-              setShowMetaContact(false);
-              setShowPollModal(false);
-              setShowArchiveModal(false);
-              setShowOnboarding(false);
-              setFpModal(null);
-              setLightbox(null);
-              lockedCleanlyRef.current = true;
-              for (const entry of activeStreamPopoutsRef.current.values()) {
-                emitStreamPopoutSync({
-                  accountKey: entry.accountKey,
-                  channelId: entry.channelId,
-                  streamerIdentity: entry.identity,
-                  streamerName: entry.name,
-                  active: false,
-                });
-              }
-              activeStreamPopoutsRef.current.clear();
-              setStreamPopoutIdentities([]);
-              void mediaRef.current?.disconnect().catch(() => {});
-              void invoke("windows_close_all_popouts").catch(() => {});
-              steamRef.current?.dispose();
-              setIncomingCall(null);
-              setRemoteActivities(new Map());
-              setShowMediaStage(false);
-              setMediaState({ ...INITIAL_MEDIA_STATE });
-              setMessagesByConv(() => new Map());
-              setHistoryMetaByConv(() => new Map());
-              setPreviewUrls(() => new Map());
-              setAvatarUrls(() => new Map());
-              setCustomEmojisByAcc(() => new Map());
-              setTraces([]);
-              setSearchHits([]);
-              setMembers([]);
-              setAccounts([]);
-              setActiveConv(null);
-              setActiveView("home");
-              for (const url of serverIconsRef.current.values()) {
-                URL.revokeObjectURL(url);
-              }
-              serverIconsRef.current.clear();
-              setServerIcons(() => new Map());
-              void storeLock()
-                .then((st) => setKeystore(st))
-                .catch((err) => {
-                  lockedCleanlyRef.current = false;
-                  showToast(err instanceof Error ? err.message : String(err));
-                });
-            },
+            onLockKeystore: lockKeystoreNow,
             onClose: () => setShowSettings(false),
           }}
         />

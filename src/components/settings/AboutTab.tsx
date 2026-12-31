@@ -30,6 +30,8 @@ interface UpdateCheckResult {
   size_bytes: number | null;
   release_notes: string | null;
   published_at: string | null;
+  expires_at?: string | null;
+  stale_warning?: string | null;
   verified_signature: boolean;
 }
 
@@ -182,6 +184,11 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
         {updateErr && (
           <div className="alert alert-danger" role="alert">
             {updateErr}
+          </div>
+        )}
+        {updateInfo?.stale_warning && (
+          <div className="alert alert-warning" role="alert">
+            {updateInfo.stale_warning}
           </div>
         )}
         {updateInfo && updateInfo.status === "unconfigured" && (

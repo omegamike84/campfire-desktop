@@ -34,7 +34,10 @@ import {
   storeListAccounts,
   storePruneChannels,
   storeUpsertAccount,
+  storeUpsertChannelCek,
+  storeUpsertDmRatchet,
   storeUpsertMessages,
+  storeUpsertTreekemState,
   TauriPinStorage,
 } from "../sdk/storeClient";
 import type { CachedMessage, ConnectionState, PersistedAccountPayload, RemoteActivity } from "../types";
@@ -531,6 +534,74 @@ export class AccountManager {
     });
   }
 
+  /** Persist only base account metadata (tokens, presence, pins, prekeys, device labels) without touching granular crypto rows. */
+  async persistAccountMetadata(accountKey: string): Promise<void> {
+    return this.enqueueSerial(this.persistQueues, accountKey, async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc) return;
+      acc.payload.access_token = acc.client.getAccessToken();
+      acc.payload.refresh_token = acc.client.getRefreshToken();
+      await storeUpsertAccount(
+        accountKey,
+        acc.payload.server_url,
+        acc.payload.username,
+        acc.enabled,
+        acc.payload,
+        true,
+      );
+    });
+  }
+
+  /** Incrementally persist a single mutated DM SPQR ratchet state row (O(1) write). */
+  async persistDmRatchet(accountKey: string, channelId: string): Promise<void> {
+    const normCid = channelId.trim().toLowerCase();
+    return this.enqueueSerial(this.persistQueues, `${accountKey}:dm:${normCid}`, async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc) return;
+      const ratchet = acc.dmRatchets.get(normCid);
+      if (!ratchet) return;
+      const state = ratchet.exportState();
+      if (!acc.payload.dm_ratchet_states) acc.payload.dm_ratchet_states = {};
+      acc.payload.dm_ratchet_states[normCid] = state;
+      await storeUpsertDmRatchet(accountKey, normCid, state);
+    });
+  }
+
+  /** Incrementally persist all cached CEK epochs for a single channel. */
+  async persistChannelCek(accountKey: string, channelId: string): Promise<void> {
+    const normCid = channelId.trim().toLowerCase();
+    return this.enqueueSerial(this.persistQueues, `${accountKey}:cek:${normCid}`, async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc) return;
+      const keyring = acc.client.exportKeyring();
+      const prefix = `${normCid}:`;
+      for (const [k, cekB64] of Object.entries(keyring)) {
+        if (!k.toLowerCase().startsWith(prefix)) continue;
+        const epStr = k.slice(prefix.length);
+        const epoch = Number.parseInt(epStr, 10);
+        if (Number.isFinite(epoch) && epoch > 0 && cekB64) {
+          acc.payload.cek_keyring[k] = cekB64;
+          await storeUpsertChannelCek(accountKey, normCid, epoch, cekB64);
+        }
+      }
+    });
+  }
+
+  /** Incrementally persist a single channel's TreeKEM state row. */
+  async persistTreekemState(accountKey: string, channelId: string): Promise<void> {
+    const normCid = channelId.trim().toLowerCase();
+    return this.enqueueSerial(this.persistQueues, `${accountKey}:tk:${normCid}`, async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc) return;
+      const all = acc.client.exportTreekemStates();
+      const state = all[normCid] ?? all[channelId];
+      if (!state) return;
+      if (!acc.payload.treekem_states) acc.payload.treekem_states = {};
+      acc.payload.treekem_states[normCid] = state;
+      await storeUpsertTreekemState(accountKey, normCid, state);
+    });
+  }
+
   private startPingLoop(): void {
     this.attachLifecycleListeners();
     if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
@@ -598,7 +669,7 @@ export class AccountManager {
           return;
         }
         await acc.client.refreshSession();
-        await this.persistAccount(accountKey);
+        await this.persistAccountMetadata(accountKey);
       }
 
       const info = await acc.client.getInfo(true);
@@ -619,7 +690,7 @@ export class AccountManager {
               ...root,
               monotonic_seq: pinned.monotonic_seq,
             };
-            await this.persistAccount(accountKey);
+            await this.persistAccountMetadata(accountKey);
           }
         } catch {
           // Server may not have steward quorum configured yet.
@@ -701,7 +772,7 @@ export class AccountManager {
 
     let latest = acc.client.getLatestChannelCek(channelId);
     if (latest && latest.epoch >= knownEpoch && (!options.forceRefresh || latest.epoch > beforeEpoch)) {
-      await this.persistAccount(accountKey);
+      await this.persistChannelCek(accountKey, channelId);
       this.emit({ type: "cek_updated", accountKey, channelId });
       return latest;
     }
@@ -725,7 +796,7 @@ export class AccountManager {
 
     latest = acc.client.getLatestChannelCek(channelId);
     if (latest && latest.epoch >= serverEpoch && (!options.forceRefresh || latest.epoch > beforeEpoch)) {
-      await this.persistAccount(accountKey);
+      await this.persistChannelCek(accountKey, channelId);
       this.emit({ type: "cek_updated", accountKey, channelId });
       return latest;
     }
@@ -738,7 +809,7 @@ export class AccountManager {
       }
       latest = acc.client.getLatestChannelCek(channelId);
       if (latest && latest.epoch >= serverEpoch && (!options.forceRefresh || latest.epoch > beforeEpoch)) {
-        await this.persistAccount(accountKey);
+        await this.persistChannelCek(accountKey, channelId);
         this.emit({ type: "cek_updated", accountKey, channelId });
         return latest;
       }
@@ -760,7 +831,7 @@ export class AccountManager {
         await acc.client.createEpoch(channelId, 1, "initial");
         const cek = await acc.client.wrapAndUploadCek(channelId, 1, { isDm });
         setLocalEpoch(1);
-        await this.persistAccount(accountKey);
+        await this.persistChannelCek(accountKey, channelId);
         this.emit({ type: "cek_updated", accountKey, channelId });
         this.emit({ type: "accounts_changed" });
         return { epoch: 1, cek };
@@ -772,7 +843,7 @@ export class AccountManager {
           await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
           const got = acc.client.getLatestChannelCek(channelId);
           if (got && got.epoch >= 1) {
-            await this.persistAccount(accountKey);
+            await this.persistChannelCek(accountKey, channelId);
             this.emit({ type: "cek_updated", accountKey, channelId });
             return got;
           }
@@ -788,7 +859,7 @@ export class AccountManager {
       await acc.client.createEpoch(channelId, nextEpoch, "new_device");
       const cek = await acc.client.wrapAndUploadCek(channelId, nextEpoch, { isDm });
       setLocalEpoch(nextEpoch);
-      await this.persistAccount(accountKey);
+      await this.persistChannelCek(accountKey, channelId);
       this.emit({ type: "cek_updated", accountKey, channelId });
       this.emit({ type: "accounts_changed" });
       return { epoch: nextEpoch, cek };
@@ -800,7 +871,7 @@ export class AccountManager {
         await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
         const got = acc.client.getLatestChannelCek(channelId);
         if (got) {
-          await this.persistAccount(accountKey);
+          await this.persistChannelCek(accountKey, channelId);
           this.emit({ type: "cek_updated", accountKey, channelId });
           return got;
         }
@@ -845,8 +916,8 @@ export class AccountManager {
 
     const renamed = await this.decryptGroupDmNames(acc);
     if (updatedChannelIds.length > 0) {
-      await this.persistAccount(accountKey);
       for (const cid of updatedChannelIds) {
+        await this.persistChannelCek(accountKey, cid);
         this.emit({ type: "cek_updated", accountKey, channelId: cid });
       }
     }
@@ -919,7 +990,7 @@ export class AccountManager {
           one_time_prekeys: mergedOpks,
           next_opk_id: startOpkId + 32,
         };
-        await this.persistAccount(accountKey);
+        await this.persistAccountMetadata(accountKey);
       } catch {
         // Fail-soft when server does not support prekeys or is temporarily unavailable.
       }
@@ -961,7 +1032,7 @@ export class AccountManager {
         this.mlkem,
       );
       acc.dmRatchets.set(normCid, ratchet);
-      await this.persistAccount(accountKey);
+      await this.persistDmRatchet(accountKey, normCid);
       return true;
     } catch {
       return false;
@@ -976,7 +1047,7 @@ export class AccountManager {
       ...(acc.payload.device_labels_cache ?? {}),
       [deviceId.toLowerCase()]: cleaned,
     };
-    await this.persistAccount(accountKey);
+    await this.persistAccountMetadata(accountKey);
   }
 
   async refreshDirectoryState(
@@ -1112,7 +1183,7 @@ export class AccountManager {
     const timer = window.setTimeout(async () => {
       try {
         await acc.client.refreshSession();
-        await this.persistAccount(accountKey);
+        await this.persistAccountMetadata(accountKey);
         if (acc.connection === "connected") {
           try {
             acc.client.reauthWs();
@@ -1212,8 +1283,11 @@ export class AccountManager {
           verified: dec.signature_valid,
         };
         await storeUpsertMessages([cached]);
-        if (unwrappedNewCek || this.hasActiveDmRatchet(accountKey, channelId)) {
-          await this.persistAccount(accountKey);
+        if (unwrappedNewCek) {
+          await this.persistChannelCek(accountKey, channelId);
+        }
+        if (this.hasActiveDmRatchet(accountKey, channelId)) {
+          await this.persistDmRatchet(accountKey, channelId);
         }
         await this.ackDmMessagesIfNeeded(
           accountKey,
@@ -1276,7 +1350,7 @@ export class AccountManager {
       }
       const count = await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
       if (count > 0) {
-        await this.persistAccount(accountKey);
+        await this.persistChannelCek(accountKey, channelId);
         await this.decryptGroupDmNames(acc);
         this.emit({ type: "cek_updated", accountKey, channelId });
         this.emit({ type: "accounts_changed" });
@@ -1290,7 +1364,7 @@ export class AccountManager {
       if (channelId) {
         const count = await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
         if (count > 0) {
-          await this.persistAccount(accountKey);
+          await this.persistChannelCek(accountKey, channelId);
           await this.decryptGroupDmNames(acc);
           this.emit({ type: "cek_updated", accountKey, channelId });
           this.emit({ type: "accounts_changed" });
@@ -1311,7 +1385,8 @@ export class AccountManager {
           const ch = acc.channels.find((c) => c.id === channelId);
           if (ch && latest.epoch > ch.current_key_epoch) ch.current_key_epoch = latest.epoch;
         }
-        await this.persistAccount(accountKey);
+        await this.persistTreekemState(accountKey, channelId);
+        await this.persistChannelCek(accountKey, channelId);
         await this.decryptGroupDmNames(acc);
         this.emit({ type: "cek_updated", accountKey, channelId });
         this.emit({ type: "accounts_changed" });
@@ -1634,7 +1709,7 @@ export class AccountManager {
         // ignore
       }
     }
-    await this.persistAccount(accountKey);
+    await this.persistAccountMetadata(accountKey);
     this.emit({ type: "accounts_changed" });
   }
 
@@ -1662,7 +1737,7 @@ export class AccountManager {
     }
     acc.dmRatchets.set(normCid, ratchet);
     acc.client.setDmRatchet(normCid, ratchet);
-    await this.persistAccount(accountKey);
+    await this.persistDmRatchet(accountKey, normCid);
   }
 
   hasActiveDmRatchet(accountKey: string, channelId: string): boolean {

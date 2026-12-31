@@ -221,6 +221,8 @@ export function SettingsModal({
             )}
             {activeTab === "security" && (
               <SecurityTab
+                prefs={prefs}
+                onUpdatePrefs={onUpdatePrefs}
                 accounts={runtimeAccounts}
                 selectedAccountKey={selectedAccountKey}
                 onSelectAccountKey={setSelectedAccountKey}

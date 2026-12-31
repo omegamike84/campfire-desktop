@@ -20,7 +20,7 @@ import {
   storeSwitchToPassphrase,
 } from "../../sdk/storeClient";
 import type { AccountRuntimeState } from "../../services/accountManager";
-import type { KeystoreStatus } from "../../types";
+import type { DesktopPreferences, KeystoreStatus } from "../../types";
 import { formatSafetyCode } from "../FingerprintModal";
 import { qrToSvgPath } from "../../utils/qrSvg";
 import {
@@ -35,6 +35,8 @@ import {
 } from "./settingsHelpers";
 
 interface SecurityTabProps {
+  prefs: DesktopPreferences;
+  onUpdatePrefs: (patch: Partial<DesktopPreferences>) => void;
   accounts: AccountRuntimeState[];
   selectedAccountKey: string;
   onSelectAccountKey: (key: string) => void;
@@ -60,6 +62,8 @@ interface MfaState {
 }
 
 export function SecurityTab({
+  prefs,
+  onUpdatePrefs,
   accounts,
   selectedAccountKey,
   onSelectAccountKey,
@@ -729,6 +733,25 @@ export function SecurityTab({
             Lock Keystore Now
           </button>
         </div>
+        <label className="field">
+          <span className="field-label">Auto-lock keystore after hidden in tray</span>
+          <select
+            className="select"
+            aria-label="Auto-lock keystore after minutes hidden in tray"
+            value={String(prefs.auto_lock_tray_minutes ?? 0)}
+            onChange={(e) =>
+              onUpdatePrefs({
+                auto_lock_tray_minutes: Number((e.target as HTMLSelectElement).value) || 0,
+              })
+            }
+          >
+            <option value="0">Off</option>
+            <option value="5">5 minutes</option>
+            <option value="15">15 minutes</option>
+            <option value="30">30 minutes</option>
+            <option value="60">60 minutes</option>
+          </select>
+        </label>
         {ks?.mode === "os_keyring" && (
           <form className="stack" style={{ gap: "6px" }} onSubmit={(e) => void handleSwitchToPassphrase(e)}>
             <span className="field-label">Switch to a Local Master Passphrase</span>
