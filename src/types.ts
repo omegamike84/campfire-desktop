@@ -13,6 +13,8 @@ export type RetentionMode = "archive" | "disappearing" | "after_delivery";
 export type InspectorTab = "members" | "traces" | "search";
 export type InputMode = "voice_activity" | "push_to_talk";
 export type SteamActivityVisibility = "friends_only" | "server";
+export type UiMode = "desktop" | "pager";
+export type PagerDoubleClickAction = "pop_out" | "expand_desktop";
 
 export interface AudioProcessingPrefs {
   echoCancellation: boolean;
@@ -71,6 +73,8 @@ export interface DesktopPreferences {
   auto_check_updates?: boolean;
   auto_lock_tray_minutes?: number;
   prefer_native_audio?: boolean;
+  ui_mode: UiMode;
+  pager_double_click_action: PagerDoubleClickAction;
 }
 
 export const DEFAULT_PREFERENCES: DesktopPreferences = {
@@ -123,6 +127,8 @@ export const DEFAULT_PREFERENCES: DesktopPreferences = {
   auto_check_updates: false,
   auto_lock_tray_minutes: 0,
   prefer_native_audio: false,
+  ui_mode: "desktop",
+  pager_double_click_action: "pop_out",
 };
 
 export interface KeystoreStatus {

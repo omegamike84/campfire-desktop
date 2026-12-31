@@ -1,6 +1,7 @@
 //! System tray integration with graceful Linux fallback (`R-TRAY-LINUX`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -11,6 +12,7 @@ pub struct TrayState {
     pub available: AtomicBool,
     pub close_to_tray: AtomicBool,
     pub minimize_to_tray: AtomicBool,
+    pub toggle_mode_item: Mutex<Option<MenuItem<tauri::Wry>>>,
 }
 
 impl Default for TrayState {
@@ -19,6 +21,22 @@ impl Default for TrayState {
             available: AtomicBool::new(false),
             close_to_tray: AtomicBool::new(true),
             minimize_to_tray: AtomicBool::new(true),
+            toggle_mode_item: Mutex::new(None),
+        }
+    }
+}
+
+fn toggle_mode_label(mode: crate::windows::UiMode) -> &'static str {
+    match mode {
+        crate::windows::UiMode::Pager => "Switch to Desktop Mode",
+        crate::windows::UiMode::Desktop => "Switch to Pager Mode",
+    }
+}
+
+pub fn update_tray_ui_mode(state: &TrayState, mode: crate::windows::UiMode) {
+    if let Ok(guard) = state.toggle_mode_item.lock() {
+        if let Some(ref item) = *guard {
+            let _ = item.set_text(toggle_mode_label(mode));
         }
     }
 }
@@ -32,9 +50,19 @@ pub fn show_main_window(app: &AppHandle) {
     }
 }
 
-pub fn init_tray(app: &AppHandle, state: &TrayState) {
+pub fn init_tray(app: &AppHandle, state: &TrayState, initial_mode: crate::windows::UiMode) {
     let build = (|| -> Result<(), Box<dyn std::error::Error>> {
         let show = MenuItem::with_id(app, "show", "Show Campfire Desktop", true, None::<&str>)?;
+        let toggle_mode = MenuItem::with_id(
+            app,
+            "toggle_ui_mode",
+            toggle_mode_label(initial_mode),
+            true,
+            None::<&str>,
+        )?;
+        if let Ok(mut guard) = state.toggle_mode_item.lock() {
+            *guard = Some(toggle_mode.clone());
+        }
         let sep1 = PredefinedMenuItem::separator(app)?;
         let p_online =
             MenuItem::with_id(app, "presence_online", "Status: Online", true, None::<&str>)?;
@@ -44,14 +72,29 @@ pub fn init_tray(app: &AppHandle, state: &TrayState) {
         let sep2 = PredefinedMenuItem::separator(app)?;
         let quit = MenuItem::with_id(app, "quit", "Quit Campfire Desktop", true, None::<&str>)?;
 
-        let menu =
-            Menu::with_items(app, &[&show, &sep1, &p_online, &p_idle, &p_dnd, &sep2, &quit])?;
+        let menu = Menu::with_items(
+            app,
+            &[
+                &show,
+                &toggle_mode,
+                &sep1,
+                &p_online,
+                &p_idle,
+                &p_dnd,
+                &sep2,
+                &quit,
+            ],
+        )?;
         let mut builder = TrayIconBuilder::with_id(TRAY_ID)
             .menu(&menu)
             .tooltip("Campfire Desktop")
             .show_menu_on_left_click(false)
             .on_menu_event(|app, event| match event.id.as_ref() {
                 "show" => show_main_window(app),
+                "toggle_ui_mode" => {
+                    show_main_window(app);
+                    let _ = app.emit_to("main", "ui-mode-toggle-requested", ());
+                }
                 "presence_online" => {
                     let _ = app.emit_to("main", "tray-presence", "online");
                 }

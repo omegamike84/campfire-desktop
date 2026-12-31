@@ -1,6 +1,6 @@
 import type { AccountRuntimeState } from "../services/accountManager";
 import { userInitials } from "../services/avatarCache";
-import { IconHome, IconPlus, IconSettings } from "./Icons";
+import { IconCompactLayout, IconHome, IconPlus, IconSettings } from "./Icons";
 
 interface ServerRailProps {
   accounts: AccountRuntimeState[];
@@ -10,6 +10,7 @@ interface ServerRailProps {
   onSelectHome: () => void;
   onSelectAccount: (accountKey: string) => void;
   onAddServer: () => void;
+  onSwitchToPagerMode?: () => void;
   onOpenSettings: () => void;
 }
 
@@ -29,6 +30,7 @@ export function ServerRail({
   onSelectHome,
   onSelectAccount,
   onAddServer,
+  onSwitchToPagerMode,
   onOpenSettings,
 }: ServerRailProps) {
   return (
@@ -88,6 +90,20 @@ export function ServerRail({
       </div>
 
       <div className="rail-spacer" />
+
+      {onSwitchToPagerMode && (
+        <div className="rail-item-wrap">
+          <button
+            type="button"
+            className="rail-btn"
+            title="Switch to Pager Mode (Ctrl+Shift+P)"
+            aria-label="Switch to Pager Mode"
+            onClick={onSwitchToPagerMode}
+          >
+            <IconCompactLayout size={18} />
+          </button>
+        </div>
+      )}
 
       <div className="rail-item-wrap">
         <button

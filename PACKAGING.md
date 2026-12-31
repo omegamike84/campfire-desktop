@@ -1,6 +1,6 @@
 # Campfire Desktop — Cross-Platform Build & Packaging Guide
 
-`campfire-desktop` implements Campfire's Hybrid PQ cryptography in **pure Rust** (`fips203` / `fips204`, `x25519-dalek`, `ed25519-dalek`, `aes-gcm`, `argon2` via `campfire-tauri-core`), uses pure-Rust PQ TLS (`rustls` with `aws_lc_rs` + `prefer-post-quantum`) and bundled SQLite (`rusqlite/bundled`), and ships as a native Tauri v2 desktop binary. End users require **zero `liboqs`, OpenSSL 3.5+, Godot, Python, or Node.js runtime dependencies**.
+`campfire-desktop` implements Campfire's Hybrid PQ cryptography in **pure Rust** (`fips203` / `fips204`, `x25519-dalek`, `ed25519-dalek`, `aes-gcm`, `argon2` via `campfire-tauri-core`), uses pure-Rust PQ TLS (`rustls` with `aws_lc_rs` + `prefer-post-quantum`) and bundled SQLite (`rusqlite/bundled`, single `desktop.db` vault), and ships as a native Tauri v2 desktop binary serving both full 3-pane **Desktop Mode** and toggleable compact **Pager Mode** (`--pager` flag / `Ctrl+Shift+P`). The standalone `campfire-pager` package is retired and superseded by `campfire-desktop`. End users require **zero `liboqs`, OpenSSL 3.5+, Godot, Python, or Node.js runtime dependencies**.
 
 ## Workspace Layout Prerequisite (All Platforms)
 

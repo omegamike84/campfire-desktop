@@ -413,6 +413,7 @@ export class AttachmentCache {
     acc: AccountRuntimeState,
     channelId: string,
     meta: AttachmentMeta,
+    saveToken?: string,
   ): Promise<void> {
     if (isTauriRuntime() && acc.client.baseUrl) {
       const baseUrl = acc.client.baseUrl.replace(/\/+$/, "");
@@ -427,6 +428,7 @@ export class AttachmentCache {
         expectedSha384Hex: meta.sha384_hex,
         padV: meta.pad_v ?? 0,
         suggestedFilename: sanitizeDownloadFilename(meta.filename),
+        saveToken,
       });
       return;
     }

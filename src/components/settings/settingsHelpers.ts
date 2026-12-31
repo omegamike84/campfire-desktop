@@ -54,29 +54,47 @@ export const REACHABILITY_OPTIONS: readonly ReachabilityOption[] = Object.freeze
   {
     value: "friends_only",
     label: "Friends only",
-    description: "Only accepted friends can start a direct message with you.",
+    description:
+      "Only accepted friends can DM you. Your PQ keys, profile, and WebFinger stay hidden from unleased servers.",
   },
   {
     value: "peered_servers",
     label: "Friends & trusted servers",
-    description: "Members of servers your home server trusts can message you.",
+    description:
+      "Members of peered servers can reach you and discover your keys. Hidden from unpeered Constellation and open servers.",
   },
   {
     value: "constellation_servers",
     label: "Constellation & trusted servers",
-    description: "Members of peered servers and shared Constellation mesh communities can reach you.",
+    description:
+      "Members of peered servers and shared Constellation hubs can reach you and fetch your keys (bounded by server policy).",
   },
   {
     value: "message_requests",
     label: "Anyone (as message requests)",
-    description: "New senders land in requests so you can accept or ignore them.",
+    description:
+      "New senders land in requests and can discover your keys when your server allows open federation.",
   },
   {
     value: "contact_card_only",
     label: "Contact card link only",
-    description: "Only people with one of your single- or limited-use contact links can reach you.",
+    description:
+      "Only people with one of your single- or limited-use contact links can reach you. Keys and WebFinger stay hidden from all other lookups.",
   },
 ]);
+
+export function deriveDiscoverabilityLabel(tier: ReachabilityTier): string {
+  switch (tier) {
+    case "message_requests":
+      return "Synced key/profile visibility: Anyone (capped by server ceiling)";
+    case "constellation_servers":
+      return "Synced key/profile visibility: Peered & Constellation servers";
+    case "peered_servers":
+      return "Synced key/profile visibility: Peered servers & leased friends";
+    default:
+      return "Synced key/profile visibility: Active leases & Contact Card holders only";
+  }
+}
 
 export const MAX_AVATAR_BYTES = 512 * 1024; // 512 KiB
 export const ALLOWED_AVATAR_MIMES = new Set(["image/png", "image/webp", "image/jpeg"]);

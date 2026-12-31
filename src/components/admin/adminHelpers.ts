@@ -480,3 +480,87 @@ export function buildJukeboxSigPayload(params: {
     params.nonceSha384Hex.trim().toLowerCase(),
   ].join("|");
 }
+
+export type FederationPostureId = "isolated" | "peered_cards" | "constellation" | "open";
+
+export interface FederationPostureDef {
+  id: FederationPostureId;
+  label: string;
+  badge?: string;
+  description: string;
+  settings: {
+    federation_enabled: boolean;
+    dm_federation_policy: string;
+    allow_contact_card_dms: boolean;
+    default_federation_discoverability: "leases_only" | "constellation" | "anyone";
+  };
+}
+
+export const FEDERATION_POSTURES: readonly FederationPostureDef[] = Object.freeze([
+  {
+    id: "isolated",
+    label: "Isolated Hearth",
+    description: "Local members only. Disables all cross-server federation, DMs, and lookups.",
+    settings: {
+      federation_enabled: false,
+      dm_federation_policy: "local_only",
+      allow_contact_card_dms: false,
+      default_federation_discoverability: "leases_only",
+    },
+  },
+  {
+    id: "peered_cards",
+    label: "Peered + Contact Cards",
+    badge: "Recommended",
+    description:
+      "Connect with explicitly peered servers and allow single-use PQ Contact Cards. Existing mutual friends stay connected even without hubs.",
+    settings: {
+      federation_enabled: true,
+      dm_federation_policy: "peered_only",
+      allow_contact_card_dms: true,
+      default_federation_discoverability: "leases_only",
+    },
+  },
+  {
+    id: "constellation",
+    label: "Constellation Vouched",
+    description:
+      "Accept introductions from peered servers, PQ Contact Cards, and shared Constellation hubs. Existing friendships persist if hubs go offline.",
+    settings: {
+      federation_enabled: true,
+      dm_federation_policy: "constellation",
+      allow_contact_card_dms: true,
+      default_federation_discoverability: "constellation",
+    },
+  },
+  {
+    id: "open",
+    label: "Open Federation",
+    description:
+      "Accept introductions from any verified non-blocked Campfire server, plus peered servers and Contact Cards.",
+    settings: {
+      federation_enabled: true,
+      dm_federation_policy: "open",
+      allow_contact_card_dms: true,
+      default_federation_discoverability: "anyone",
+    },
+  },
+]);
+
+export function deriveFederationPosture(settings: {
+  federation_enabled?: boolean;
+  dm_federation_policy?: string;
+}): FederationPostureId {
+  if (!settings.federation_enabled) return "isolated";
+  const policy = String(settings.dm_federation_policy ?? "peered_only").toLowerCase();
+  if (policy === "local_only") return "isolated";
+  if (policy === "constellation") return "constellation";
+  if (policy === "open") return "open";
+  return "peered_cards";
+}
+
+export function postureToSettingsPatch(posture: FederationPostureId) {
+  return (
+    FEDERATION_POSTURES.find((p) => p.id === posture)?.settings ?? FEDERATION_POSTURES[1].settings
+  );
+}

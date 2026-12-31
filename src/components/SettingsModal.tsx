@@ -3,7 +3,7 @@ import type { AccountRuntimeState } from "../services/accountManager";
 import type { HotkeyStatus } from "../services/hotkeyService";
 import type { MediaDeviceListDto } from "../services/mediaTransport";
 import type { CustomThemeEntry } from "../themes";
-import type { DesktopPreferences, RemoteActivity } from "../types";
+import type { DesktopPreferences, RemoteActivity, UiMode } from "../types";
 import { useEscapeKey, useModalFocusTrap } from "../utils/modal";
 import { ConfirmModal } from "./ConfirmModal";
 import { IconClose } from "./Icons";
@@ -30,6 +30,7 @@ export interface SettingsModalProps {
   initialTab?: SettingsTabId;
   onRefreshDevices?: () => void;
   onUpdatePrefs: (patch: Partial<DesktopPreferences>) => void;
+  onSwitchUiMode?: (mode: UiMode) => void;
   onSaveCustomTheme: (entry: CustomThemeEntry) => void;
   onDeleteCustomTheme?: (id: string) => void;
   onLockKeystore: () => void;
@@ -60,6 +61,7 @@ export function SettingsModal({
   initialTab = "profile",
   onRefreshDevices,
   onUpdatePrefs,
+  onSwitchUiMode,
   onSaveCustomTheme,
   onDeleteCustomTheme,
   onLockKeystore,
@@ -206,6 +208,7 @@ export function SettingsModal({
                 prefs={prefs}
                 customThemes={customThemes}
                 onUpdatePrefs={onUpdatePrefs}
+                onSwitchUiMode={onSwitchUiMode}
                 onSaveCustomTheme={onSaveCustomTheme}
                 onDeleteCustomTheme={onDeleteCustomTheme}
               />

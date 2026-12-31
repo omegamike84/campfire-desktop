@@ -90,10 +90,80 @@ export interface NativeAudioEngineStatusDto {
   notes: string[];
 }
 
+export interface NativeAudioDeviceDto {
+  id: string;
+  label: string;
+  is_default: boolean;
+}
+
+export interface NativeAudioDeviceListDto {
+  inputs: NativeAudioDeviceDto[];
+  outputs: NativeAudioDeviceDto[];
+}
+
+export interface NativeAudioParticipantDto {
+  identity: string;
+  name: string;
+  is_local: boolean;
+  muted: boolean;
+  speaking: boolean;
+  has_video: boolean;
+  has_screen_share: boolean;
+}
+
+export type NativeAudioEventDto =
+  | { type: "participant_snapshot"; participants: NativeAudioParticipantDto[] }
+  | { type: "active_speakers"; identities: string[] }
+  | { type: "e2ee_state"; participant_identity: string; state: string }
+  | { type: "mic_state"; enabled: boolean; speaking: boolean }
+  | { type: "disconnected"; reason: string }
+  | { type: "warning"; message: string }
+  | { type: "error"; message: string };
+
+export interface NativeIceServerDto {
+  urls: string[];
+  username?: string;
+  credential?: string;
+}
+
+export interface NativeAudioConnectParams {
+  livekit_url: string;
+  token: string;
+  mek_b64: string;
+  server_url?: string;
+  start_mic_enabled?: boolean;
+  ptt_mode?: boolean;
+  ptt_release_delay_ms?: number;
+  input_device?: string;
+  output_device?: string;
+  echo_cancellation?: boolean;
+  noise_suppression?: boolean;
+  auto_gain_control?: boolean;
+  relay_only?: boolean;
+  relay_ice_servers?: NativeIceServerDto[];
+}
+
+export interface NativeAudioConnectResultDto {
+  connected: boolean;
+  e2ee_enabled: boolean;
+  mic_enabled: boolean;
+  local_identity: string;
+  local_name: string;
+  backend: string;
+  session_id: string;
+  warnings: string[];
+}
+
 export function getNativeAudioEngineStatus(
   invokeFn: InvokeFn = invoke,
 ): Promise<NativeAudioEngineStatusDto> {
   return invokeFn<NativeAudioEngineStatusDto>("media_native_audio_status");
+}
+
+export function listNativeAudioDevices(
+  invokeFn: InvokeFn = invoke,
+): Promise<NativeAudioDeviceListDto> {
+  return invokeFn<NativeAudioDeviceListDto>("media_native_audio_list_devices");
 }
 
 export function configureNativeAudioPtt(
@@ -105,6 +175,62 @@ export function configureNativeAudioPtt(
     pttMode,
     releaseDelayMs,
   });
+}
+
+export function setNativeAudioMic(
+  enabled: boolean,
+  invokeFn: InvokeFn = invoke,
+): Promise<void> {
+  return invokeFn<void>("media_native_audio_set_mic", { enabled });
+}
+
+export function setNativeAudioDeafened(
+  deafened: boolean,
+  invokeFn: InvokeFn = invoke,
+): Promise<void> {
+  return invokeFn<void>("media_native_audio_set_deafened", { deafened });
+}
+
+export function setNativeAudioParticipantGain(
+  participantId: string,
+  gain: number,
+  muted: boolean,
+  invokeFn: InvokeFn = invoke,
+): Promise<void> {
+  return invokeFn<void>("media_native_audio_set_participant_gain", {
+    participantId,
+    gain,
+    muted,
+  });
+}
+
+export function setNativeAudioProcessing(
+  opts: { echoCancellation: boolean; noiseSuppression: boolean; autoGainControl: boolean },
+  invokeFn: InvokeFn = invoke,
+): Promise<void> {
+  return invokeFn<void>("media_native_audio_set_processing", {
+    echoCancellation: opts.echoCancellation,
+    noiseSuppression: opts.noiseSuppression,
+    autoGainControl: opts.autoGainControl,
+  });
+}
+
+export function setNativeAudioInputDevice(
+  device: string | null,
+  invokeFn: InvokeFn = invoke,
+): Promise<string | null> {
+  return invokeFn<string | null>("media_native_audio_set_input_device", { device });
+}
+
+export function setNativeAudioOutputDevice(
+  device: string | null,
+  invokeFn: InvokeFn = invoke,
+): Promise<string | null> {
+  return invokeFn<string | null>("media_native_audio_set_output_device", { device });
+}
+
+export function disconnectNativeAudio(invokeFn: InvokeFn = invoke): Promise<void> {
+  return invokeFn<void>("media_native_audio_disconnect");
 }
 
 export function selectAudioTransportBackend(

@@ -1,18 +1,45 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import type { CachedMessage, MediaState } from "../types";
+import type { CachedMessage, HistoryPageMeta, MediaState } from "../types";
 import { sanitizeSingleLineText } from "../utils/chatFormat";
+import { buildBoundedPopoutSyncPayload } from "../utils/pagerMode";
 
 export function convKey(accountKey: string, channelId: string): string {
   return `${accountKey}::${channelId}`;
 }
 
-export function emitPopoutSync(accountKey: string, channelId: string, messages: CachedMessage[]): void {
-  const tail = messages.slice(-120);
+export interface PopoutSyncContext {
+  currentUserId?: string;
+  currentUsername?: string;
+  canEditMessages?: boolean;
+  hasMore?: boolean;
+  loadingOlder?: boolean;
+  customEmojis?: ReadonlyMap<string, string>;
+  previewUrls?: ReadonlyMap<string, string>;
+}
+
+export function emitPopoutSync(
+  accountKey: string,
+  channelId: string,
+  messages: CachedMessage[],
+  ctx?: PopoutSyncContext,
+): void {
+  const payload = buildBoundedPopoutSyncPayload({
+    accountKey,
+    channelId,
+    messages,
+    currentUserId: ctx?.currentUserId,
+    currentUsername: ctx?.currentUsername,
+    canEditMessages: ctx?.canEditMessages,
+    hasMore: ctx?.hasMore,
+    loadingOlder: ctx?.loadingOlder,
+    customEmojis: ctx?.customEmojis,
+    previewUrls: ctx?.previewUrls,
+  });
   void invoke("popout_emit_sync", {
     accountKey,
     channelId,
-    payload: { accountKey, channelId, messages: tail },
+    payload,
   }).catch(() => {});
 }
 
@@ -34,13 +61,29 @@ export function emitStreamPopoutSync(payload: {
   }).catch(() => {});
 }
 
+export interface PopoutSyncExtras {
+  historyMetaByConv: Map<string, HistoryPageMeta>;
+  previewUrls: Map<string, string>;
+  customEmojisByAcc: Map<string, Map<string, string>>;
+  resolveAccountMeta?: (accountKey: string, channelId: string) => {
+    currentUserId?: string;
+    currentUsername?: string;
+    canEditMessages?: boolean;
+  };
+}
+
 export function usePopoutController(
   messagesByConv: Map<string, CachedMessage[]>,
   mediaState: MediaState,
+  extras?: PopoutSyncExtras,
 ) {
   const messagesByConvRef = useRef<Map<string, CachedMessage[]>>(messagesByConv);
   const mediaStateRef = useRef<MediaState>(mediaState);
+  const extrasRef = useRef<PopoutSyncExtras | undefined>(extras);
+  extrasRef.current = extras;
   const pendingPopoutSyncRef = useRef<Set<string>>(new Set());
+  const openChatPopoutsRef = useRef<Map<string, string>>(new Map()); // convKey -> label? or Set
+  const openChatPopoutKeysRef = useRef<Set<string>>(new Set());
   const activeStreamPopoutsRef = useRef<
     Map<string, { accountKey: string; channelId: string; identity: string; name: string; label?: string }>
   >(new Map());
@@ -69,7 +112,15 @@ export function usePopoutController(
         .then(({ listen }) =>
           listen<string>("popout-window-closed", (ev) => {
             const label = String(ev.payload ?? "");
-            if (label) dropByMatch((e) => e.label === label);
+            if (label) {
+              dropByMatch((e) => e.label === label);
+              for (const [ck, mappedLabel] of [...openChatPopoutsRef.current.entries()]) {
+                if (mappedLabel === label) {
+                  openChatPopoutsRef.current.delete(ck);
+                  openChatPopoutKeysRef.current.delete(ck);
+                }
+              }
+            }
           }),
         )
         .then((fn) => {
@@ -99,21 +150,63 @@ export function usePopoutController(
     };
   }, []);
 
+  const buildSyncCtx = useCallback((accountKey: string, channelId: string): PopoutSyncContext => {
+    const ex = extrasRef.current;
+    const meta = ex?.resolveAccountMeta?.(accountKey, channelId);
+    const hm = ex?.historyMetaByConv.get(convKey(accountKey, channelId));
+    return {
+      currentUserId: meta?.currentUserId,
+      currentUsername: meta?.currentUsername,
+      canEditMessages: meta?.canEditMessages,
+      hasMore: hm?.hasMore,
+      loadingOlder: hm?.loadingOlder,
+      customEmojis: ex?.customEmojisByAcc.get(accountKey),
+      previewUrls: ex?.previewUrls,
+    };
+  }, []);
+
+  const emitChatPopoutSync = useCallback(
+    (accountKey: string, channelId: string, messages?: CachedMessage[]) => {
+      const k = convKey(accountKey, channelId);
+      const list = messages ?? messagesByConvRef.current.get(k) ?? [];
+      emitPopoutSync(accountKey, channelId, list, buildSyncCtx(accountKey, channelId));
+    },
+    [buildSyncCtx],
+  );
+
+  const registerOpenChatPopout = useCallback((accountKey: string, channelId: string, label?: string) => {
+    const k = convKey(accountKey, channelId);
+    openChatPopoutKeysRef.current.add(k);
+    if (label) {
+      openChatPopoutsRef.current.set(k, label);
+    }
+  }, []);
+
   const queuePopoutSync = useCallback((accountKey: string, channelId: string) => {
     pendingPopoutSyncRef.current.add(convKey(accountKey, channelId));
   }, []);
 
   useEffect(() => {
     messagesByConvRef.current = messagesByConv;
-    if (pendingPopoutSyncRef.current.size === 0) return;
-    const keys = [...pendingPopoutSyncRef.current];
+    const keysToEmit = new Set<string>(pendingPopoutSyncRef.current);
     pendingPopoutSyncRef.current.clear();
-    for (const k of keys) {
+    for (const k of openChatPopoutKeysRef.current) {
+      keysToEmit.add(k);
+    }
+    for (const k of keysToEmit) {
       const sep = k.indexOf("::");
       if (sep <= 0) continue;
-      emitPopoutSync(k.slice(0, sep), k.slice(sep + 2), messagesByConv.get(k) ?? []);
+      const ak = k.slice(0, sep);
+      const cid = k.slice(sep + 2);
+      emitPopoutSync(ak, cid, messagesByConv.get(k) ?? [], buildSyncCtx(ak, cid));
     }
-  }, [messagesByConv]);
+  }, [
+    messagesByConv,
+    extras?.previewUrls,
+    extras?.historyMetaByConv,
+    extras?.customEmojisByAcc,
+    buildSyncCtx,
+  ]);
 
   useEffect(() => {
     const prev = mediaStateRef.current;
@@ -155,8 +248,12 @@ export function usePopoutController(
     messagesByConvRef,
     mediaStateRef,
     activeStreamPopoutsRef,
+    openChatPopoutsRef,
+    openChatPopoutKeysRef,
     streamPopoutIdentities,
     setStreamPopoutIdentities,
     queuePopoutSync,
+    emitChatPopoutSync,
+    registerOpenChatPopout,
   };
 }

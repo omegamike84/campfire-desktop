@@ -70,8 +70,38 @@ fn main() {
         .manage(windows::WindowLayoutState::default())
         .manage(campfire_tauri_core::store::PopoutScopeState::default())
         .setup(|app| {
+            let hint_path = app
+                .path()
+                .app_data_dir()
+                .ok()
+                .map(|d| d.join("window_layout.json"));
+            let persisted = hint_path
+                .as_deref()
+                .and_then(windows::load_window_layout);
+            let args: Vec<String> = std::env::args().collect();
+            let (startup_mode, cli_override) =
+                windows::parse_startup_ui_mode(&args, persisted.as_ref().map(|p| p.ui_mode));
+            let layout = persisted.unwrap_or_default();
+            let (init_bounds, (min_w, min_h)) =
+                windows::initial_bounds_for_mode(&layout, startup_mode);
+            let layout_state = app.state::<windows::WindowLayoutState>();
+            layout_state.init_from_startup(hint_path, layout, startup_mode, cli_override);
+
             if let Some(main_cfg) = app.config().app.windows.first() {
-                let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), main_cfg)?;
+                let mut cfg = main_cfg.clone();
+                cfg.width = init_bounds.width;
+                cfg.height = init_bounds.height;
+                cfg.min_width = Some(min_w);
+                cfg.min_height = Some(min_h);
+                if startup_mode == windows::UiMode::Pager {
+                    cfg.url = tauri::WebviewUrl::App("index.html?uiMode=pager".into());
+                }
+                let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &cfg)?
+                    .inner_size(init_bounds.width, init_bounds.height)
+                    .min_inner_size(min_w, min_h);
+                if let (Some(x), Some(y)) = (init_bounds.x, init_bounds.y) {
+                    builder = builder.position(x, y);
+                }
                 webview_guard::apply_webview_guards(builder).build()?;
             }
             let store_state = app.state::<StoreState>();
@@ -83,7 +113,7 @@ fn main() {
                 eprintln!("Campfire Desktop store init error: {err}");
             }
             let tray_state = app.state::<TrayState>();
-            tray::init_tray(app.handle(), &tray_state);
+            tray::init_tray(app.handle(), &tray_state, startup_mode);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -131,7 +161,15 @@ fn main() {
                 return;
             }
             if matches!(event, WindowEvent::Destroyed) {
+                window
+                    .app_handle()
+                    .state::<windows::WindowLayoutState>()
+                    .persist_now();
                 window.app_handle().state::<ProxyState>().stop_all();
+                window
+                    .app_handle()
+                    .state::<native_audio::NativeAudioEngineState>()
+                    .stop_all();
                 window
                     .app_handle()
                     .state::<media::NativeMediaState>()
@@ -147,6 +185,10 @@ fn main() {
                     .clear_all();
                 window.app_handle().state::<KeyHandleRegistry>().clear_all();
             } else if let WindowEvent::CloseRequested { api, .. } = event {
+                window
+                    .app_handle()
+                    .state::<windows::WindowLayoutState>()
+                    .persist_now();
                 let tray_state = window.app_handle().state::<TrayState>();
                 if tray_state.available.load(Ordering::Relaxed)
                     && tray_state.close_to_tray.load(Ordering::Relaxed)
@@ -158,6 +200,10 @@ fn main() {
                     window.app_handle().state::<ProxyState>().stop_all();
                     window
                         .app_handle()
+                        .state::<native_audio::NativeAudioEngineState>()
+                        .stop_all();
+                    window
+                        .app_handle()
                         .state::<media::NativeMediaState>()
                         .stop_all();
                     window
@@ -167,7 +213,26 @@ fn main() {
                 }
             } else if matches!(event, WindowEvent::Focused(true)) {
                 let _ = window.app_handle().emit_to("main", "main-window-visibility", true);
+            } else if matches!(event, WindowEvent::Moved(_)) {
+                if let Some(win) = window.app_handle().get_webview_window("main") {
+                    if !win.is_minimized().unwrap_or(false) && !win.is_maximized().unwrap_or(false) {
+                        window
+                            .app_handle()
+                            .state::<windows::WindowLayoutState>()
+                            .record_bounds_for_current_mode(windows::read_logical_bounds(&win));
+                    }
+                }
             } else if matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(false)) {
+                if matches!(event, WindowEvent::Resized(_)) {
+                    if let Some(win) = window.app_handle().get_webview_window("main") {
+                        if !win.is_minimized().unwrap_or(false) && !win.is_maximized().unwrap_or(false) {
+                            window
+                                .app_handle()
+                                .state::<windows::WindowLayoutState>()
+                                .record_bounds_for_current_mode(windows::read_logical_bounds(&win));
+                        }
+                    }
+                }
                 let tray_state = window.app_handle().state::<TrayState>();
                 if tray_state.available.load(Ordering::Relaxed)
                     && tray_state.minimize_to_tray.load(Ordering::Relaxed)
@@ -295,9 +360,17 @@ fn main() {
             windows::open_popout_window,
             windows::popout_request_sync,
             windows::popout_send_message,
+            windows::popout_edit_message,
+            windows::popout_delete_message,
+            windows::popout_load_older,
+            windows::popout_request_attachment_preview,
+            windows::popout_save_attachment,
+            windows::popout_pick_and_send_file,
+            windows::popout_trigger_action,
             windows::popout_emit_sync,
             windows::popout_emit_stream_sync,
             windows::windows_close_all_popouts,
+            windows::get_startup_ui_mode,
             windows::set_main_window_layout_mode,
             // LAN LiveKit WSS Loopback Proxy
             proxy::proxy_start_wss,
@@ -312,10 +385,19 @@ fn main() {
             media::media_start_app_audio_capture_channel,
             media::media_stop_app_audio_capture,
             media::media_list_capture_sources,
-            // Native Rust Audio Engine Foundation (SFrame v1, direct PTT gate, DSP/mixer)
+            // Native Rust Audio Engine (LiveKit + SFrame v1, direct PTT gate, DSP/mixer)
             native_audio::media_native_audio_status,
             native_audio::media_native_audio_configure_ptt,
             native_audio::media_native_audio_set_participant_gain,
+            native_audio::media_native_audio_list_devices,
+            native_audio::media_native_audio_connect,
+            native_audio::media_native_audio_disconnect,
+            native_audio::media_native_audio_update_sframe_key,
+            native_audio::media_native_audio_set_mic,
+            native_audio::media_native_audio_set_deafened,
+            native_audio::media_native_audio_set_processing,
+            native_audio::media_native_audio_set_input_device,
+            native_audio::media_native_audio_set_output_device,
             // Cross-Platform Launch at Startup
             autostart::autostart_is_enabled,
             autostart::autostart_set_enabled,

@@ -77,6 +77,7 @@ export function useMediaController(params: {
           media.joinVideoChannel(acc, channelId, title, {
             inputMode: prefsRef.current.input_mode,
             preferredDevices: preferredDevicesFromPrefs(),
+            preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio),
           }),
         )
         .then(() => {
@@ -112,6 +113,7 @@ export function useMediaController(params: {
           media.ringDmCall(acc, dmId, title, callType, {
             inputMode: prefsRef.current.input_mode,
             preferredDevices: preferredDevicesFromPrefs(),
+            preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio),
           }),
         )
         .then(() => {
@@ -149,6 +151,7 @@ export function useMediaController(params: {
           media.acceptDmCall(acc, inc.dmId, inc.callId, inc.callerName, asVideo, {
             inputMode: prefsRef.current.input_mode,
             preferredDevices: preferredDevicesFromPrefs(),
+            preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio),
           }),
         )
         .then(() => {

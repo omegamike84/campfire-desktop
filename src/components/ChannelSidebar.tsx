@@ -6,6 +6,7 @@ import type { ConversationRef, DisplayPresence, MediaState, MetaContact, RemoteA
 import { sanitizeSingleLineText } from "../utils/chatFormat";
 import { isConversationRowActive, isMediaChannelRowActive } from "../utils/channelSelection";
 import { VoiceDock } from "./VoiceDock";
+import { formatTrustTierLabel, partitionPendingFriends } from "./sidebarHelpers";
 import {
   IconFlame,
   IconGamepad,
@@ -48,6 +49,8 @@ interface ChannelSidebarProps {
   onOpenMetaContact: () => void;
   onSelectMetaContact?: (contact: MetaContact) => void;
   onAcceptFriend: (accountKey: string, peerUserId: string) => void;
+  onDeclineFriend?: (accountKey: string, peerUserId: string) => void;
+  onBlockFriendSpam?: (accountKey: string, peerUserId: string) => void;
   onSendFriendRequest: (accountKey: string, handle: string) => Promise<void>;
   onToggleSpark: (accountKey: string, channelId: string, active: boolean) => void;
   onOpenAdmin: () => void;
@@ -121,6 +124,8 @@ export function ChannelSidebar({
   onOpenMetaContact,
   onSelectMetaContact,
   onAcceptFriend,
+  onDeclineFriend,
+  onBlockFriendSpam,
   onSendFriendRequest,
   onToggleSpark,
   onOpenAdmin,
@@ -149,14 +154,10 @@ export function ChannelSidebar({
   const renderHome = () => {
     const onlineFriends: Array<{ acc: AccountRuntimeState; f: AccountRuntimeState["friends"][number]; pres: DisplayPresence }> = [];
     const offlineFriends: Array<{ acc: AccountRuntimeState; f: AccountRuntimeState["friends"][number]; pres: DisplayPresence }> = [];
-    const pendingFriends: Array<{ acc: AccountRuntimeState; f: AccountRuntimeState["friends"][number] }> = [];
+    const { pendingFriends, filteredRequests } = partitionPendingFriends(accounts);
 
     for (const acc of accounts) {
       for (const f of acc.friends) {
-        if (f.status === "pending_received" || f.status === "pending") {
-          pendingFriends.push({ acc, f });
-          continue;
-        }
         if (f.status !== "accepted" && f.status !== "friends" && f.status) continue;
         const pres = presenceOf(f.presence, Boolean(f.peer_domain && f.peer_domain !== acc.payload.home_domain));
         if (pres === "offline") {
@@ -255,6 +256,64 @@ export function ChannelSidebar({
                 </div>
               ))}
             </>
+          )}
+
+          {filteredRequests.length > 0 && (
+            <details className="sidebar-filtered-requests" style={{ margin: "6px 4px", fontSize: "0.84em" }}>
+              <summary className="sidebar-section-header" style={{ cursor: "pointer" }}>
+                <span>Filtered Requests ({filteredRequests.length})</span>
+              </summary>
+              <div className="muted" style={{ fontSize: "0.75em", padding: "2px 6px 6px" }}>
+                Muted cold requests from unpeered servers. Remote avatars are not fetched until accepted.
+              </div>
+              {filteredRequests.map(({ acc, f }) => (
+                <div
+                  key={`q:${acc.accountKey}:${f.peer_user_id ?? f.id}`}
+                  className="nav-row"
+                  style={{ flexDirection: "column", alignItems: "stretch", gap: "4px", opacity: 0.9 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
+                    <span className="avatar sm">{userInitials(f.display_name || f.peer_handle)}</span>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="nav-row-label">{sanitizeSingleLineText(f.peer_handle)}</div>
+                      <div className="muted" style={{ fontSize: "0.72em" }}>
+                        {formatTrustTierLabel(f.intro_trust_tier)}
+                      </div>
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn sm primary"
+                      disabled={!f.peer_user_id}
+                      onClick={() => f.peer_user_id && onAcceptFriend(acc.accountKey, f.peer_user_id)}
+                    >
+                      Accept
+                    </button>
+                    {onDeclineFriend && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={!f.peer_user_id}
+                        onClick={() => f.peer_user_id && onDeclineFriend(acc.accountKey, f.peer_user_id)}
+                      >
+                        Decline
+                      </button>
+                    )}
+                    {onBlockFriendSpam && (
+                      <button
+                        type="button"
+                        className="btn sm danger"
+                        disabled={!f.peer_user_id}
+                        onClick={() => f.peer_user_id && onBlockFriendSpam(acc.accountKey, f.peer_user_id)}
+                      >
+                        Block &amp; Flag Spam
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </details>
           )}
 
           {metaContacts.length > 0 && (

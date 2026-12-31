@@ -300,3 +300,65 @@ export function IconGamepad({ size, className }: IconProps) {
     </svg>
   );
 }
+
+export function IconCompactLayout({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M9 4v16" />
+      <path d="M16 9l-3 3 3 3" />
+    </svg>
+  );
+}
+
+export function IconFullLayout({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M9 4v16" />
+      <path d="M13 9l3 3-3 3" />
+    </svg>
+  );
+}
+
+export function IconCheck({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="m5 12 5 5L20 7" />
+    </svg>
+  );
+}
+
+export function IconChevronDown({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="m6 9 6 6 6-6" />
+    </svg>
+  );
+}
+
+export function IconChevronRight({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="m9 6 6 6-6 6" />
+    </svg>
+  );
+}
+
+export function IconEdit({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+    </svg>
+  );
+}
+
+export function IconReply({ size, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="m9 14-5-5 5-5" />
+      <path d="M4 9h10a6 6 0 0 1 6 6v4" />
+    </svg>
+  );
+}

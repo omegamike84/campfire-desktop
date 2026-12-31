@@ -610,7 +610,7 @@ export function VoiceTab({
                 </span>
                 <span className="nav-tag">Audio: {nativeAudioStatus.audio_backend}</span>
                 <span className="nav-tag">
-                  Call Transport: {nativeAudioStatus.ready_for_calls ? "Native" : "JS Fallback"}
+                  Call Transport: {nativeAudioStatus.ready_for_calls ? "Native (LiveKit Rust)" : "JS Fallback"}
                 </span>
               </div>
               {nativeAudioStatus.notes?.map((note, idx) => (

@@ -176,6 +176,9 @@ export async function storeLoadPreferences(): Promise<DesktopPreferences> {
       ...parsed,
       ui_scale: upgradedScale,
       ui_scale_v2: true,
+      ui_mode: parsed.ui_mode === "pager" ? "pager" : "desktop",
+      pager_double_click_action:
+        parsed.pager_double_click_action === "expand_desktop" ? "expand_desktop" : "pop_out",
     };
     if (needsScaleUpgrade) {
       void storeSavePreferences(merged).catch(() => {});

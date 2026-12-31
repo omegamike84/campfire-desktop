@@ -37,6 +37,7 @@ import {
   type MetaContact,
   type RemoteActivity,
   type SearchHit,
+  type UiMode,
 } from "../types";
 import { ArchiveImportModal } from "./ArchiveImportModal";
 import { FingerprintModal } from "./FingerprintModal";
@@ -75,6 +76,7 @@ interface AppModalsProps {
   customThemes: Record<string, CustomThemeEntry>;
   setCustomThemes: (fn: (prev: Record<string, CustomThemeEntry>) => Record<string, CustomThemeEntry>) => void;
   updatePrefs: (patch: Partial<DesktopPreferences>) => void;
+  onSwitchUiMode?: (mode: UiMode) => void;
   accounts: AccountRuntimeState[];
   setAccounts: (next: AccountRuntimeState[]) => void;
   activeAccount: AccountRuntimeState | undefined;
@@ -127,6 +129,20 @@ interface AppModalsProps {
   setManageGroupDm: (v: { accountKey: string; dm: DmThread } | null) => void;
   showMetaContact: boolean;
   setShowMetaContact: (v: boolean) => void;
+  metaContactSeed?: {
+    accountKey: string;
+    peerUserId: string;
+    handle: string;
+    displayName: string;
+  } | null;
+  setMetaContactSeed?: (
+    v: {
+      accountKey: string;
+      peerUserId: string;
+      handle: string;
+      displayName: string;
+    } | null,
+  ) => void;
   showPollModal: boolean;
   setShowPollModal: (v: boolean) => void;
   showArchiveModal: boolean;
@@ -150,7 +166,7 @@ interface AppModalsProps {
 
 export function AppModals(p: AppModalsProps) {
   const {
-    prefs, prefsRef, customThemes, setCustomThemes, updatePrefs, accounts, setAccounts,
+    prefs, prefsRef, customThemes, setCustomThemes, updatePrefs, onSwitchUiMode, accounts, setAccounts,
     activeAccount, sidebarAccount, activeConv, setActiveConv, activeConvRef, setActiveView,
     userRole, mediaDevices, hotkeyStatus, refreshMediaDevices, managerRef, mediaRef,
     mediaStateRef, steamRef, attachmentCacheRef, avatarCacheRef, emojiCacheRef, serverIconsRef,
@@ -159,7 +175,7 @@ export function AppModals(p: AppModalsProps) {
     setMetaContacts, setTraces, setSearchHits, setMembers, setRemoteActivities, setShowMediaStage,
     setMediaState, setKeystore, showSettings, setShowSettings, showAdmin, setShowAdmin,
     setShowOnboarding, showGroupDm, setShowGroupDm, manageGroupDm, setManageGroupDm,
-    showMetaContact, setShowMetaContact, showPollModal, setShowPollModal, showArchiveModal,
+    showMetaContact, setShowMetaContact, metaContactSeed, setMetaContactSeed, showPollModal, setShowPollModal, showArchiveModal,
     setShowArchiveModal, lightbox, setLightbox, fpModal, setFpModal, incomingCall,
     setIncomingCall, handleAcceptIncomingCall, handleDeclineIncomingCall, handleAccountDeleted,
     openServerFingerprint, refreshServerIcon, reloadMessagesFromServer, queuePopoutSync,
@@ -273,6 +289,7 @@ export function AppModals(p: AppModalsProps) {
             currentSteamActivity: steamRef.current?.getLastActivity() ?? null,
             onRefreshDevices: refreshMediaDevices,
             onUpdatePrefs: updatePrefs,
+            onSwitchUiMode,
             onSaveCustomTheme: (entry: CustomThemeEntry) => {
               setCustomThemes((prev) => {
                 const next = { ...prev, [entry.id]: entry };
@@ -466,17 +483,20 @@ export function AppModals(p: AppModalsProps) {
       )}
 
       {showMetaContact && (() => {
-        let seedFriend: { accountKey: string; peerUserId: string; handle: string; displayName: string } | null = null;
-        for (const a of accounts) {
-          const f = a.friends.find((fr) => fr.status === "accepted" && fr.peer_user_id);
-          if (f && f.peer_user_id) {
-            seedFriend = {
-              accountKey: a.accountKey,
-              peerUserId: f.peer_user_id,
-              handle: f.peer_handle,
-              displayName: f.display_name || f.peer_handle,
-            };
-            break;
+        let seedFriend: { accountKey: string; peerUserId: string; handle: string; displayName: string } | null =
+          metaContactSeed ?? null;
+        if (!seedFriend) {
+          for (const a of accounts) {
+            const f = a.friends.find((fr) => fr.status === "accepted" && fr.peer_user_id);
+            if (f && f.peer_user_id) {
+              seedFriend = {
+                accountKey: a.accountKey,
+                peerUserId: f.peer_user_id,
+                handle: f.peer_handle,
+                displayName: f.display_name || f.peer_handle,
+              };
+              break;
+            }
           }
         }
         if (!seedFriend) return null;
@@ -488,9 +508,13 @@ export function AppModals(p: AppModalsProps) {
               void storeUpsertMetaContact(contact).then(async () => {
                 setMetaContacts(await storeListMetaContacts());
                 setShowMetaContact(false);
+                setMetaContactSeed?.(null);
               });
             }}
-            onClose={() => setShowMetaContact(false)}
+            onClose={() => {
+              setShowMetaContact(false);
+              setMetaContactSeed?.(null);
+            }}
           />
         );
       })()}

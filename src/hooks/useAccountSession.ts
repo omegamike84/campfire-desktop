@@ -46,7 +46,29 @@ import {
   type RemoteActivity,
 } from "../types";
 import { sanitizeSingleLineText } from "../utils/chatFormat";
-import { convKey, emitPopoutSync, emitStreamPopoutSync } from "./usePopoutController";
+import { convKey, emitStreamPopoutSync } from "./usePopoutController";
+
+export interface PopoutPickedFilePayload {
+  token: string;
+  filename: string;
+  size_bytes: number;
+  mime_guess?: string;
+  header_b64?: string;
+}
+
+export interface PopoutEventHandlers {
+  onPopoutReady: (accountKey: string, channelId: string) => void;
+  onPopoutSend: (accountKey: string, channelId: string, text: string, replyToId?: string | null) => Promise<void>;
+  onPopoutEdit: (accountKey: string, channelId: string, messageId: string, text: string) => Promise<void>;
+  onPopoutDelete: (accountKey: string, channelId: string, messageId: string) => Promise<void>;
+  onPopoutLoadOlder: (accountKey: string, channelId: string) => Promise<void>;
+  onPopoutRequestPreview: (accountKey: string, channelId: string, attachmentId: string) => void;
+  onPopoutSaveAttachment: (accountKey: string, channelId: string, attachmentId: string, saveToken: string) => Promise<void>;
+  onPopoutFilePicked: (accountKey: string, channelId: string, mode: "encrypted" | "p2p", picked: PopoutPickedFilePayload) => Promise<void>;
+  onPopoutAction: (accountKey: string, channelId: string, kind: string, action: string) => void;
+  onToggleUiModeRequested?: () => void;
+  onLoadedPrefsUiMode?: (persistedMode: "desktop" | "pager") => void;
+}
 
 function peerKey(accountKey: string, userId: string): string {
   return `${accountKey}::${userId}`;
@@ -72,6 +94,7 @@ export interface UseAccountSessionParams {
   incomingCallRef: MutableRef<IncomingCallInfo | null>;
   messagesByConvRef: MutableRef<Map<string, CachedMessage[]>>;
   reloadMessagesRef: MutableRef<((ak: string, cid: string) => Promise<void>) | null>;
+  popoutHandlersRef?: MutableRef<PopoutEventHandlers>;
   activeStreamPopoutsRef: MutableRef<
     Map<string, { accountKey: string; channelId: string; identity: string; name: string }>
   >;
@@ -119,6 +142,7 @@ export function useAccountSession(p: UseAccountSessionParams): void {
     incomingCallRef,
     messagesByConvRef,
     reloadMessagesRef,
+    popoutHandlersRef,
     activeStreamPopoutsRef,
     lockedCleanlyRef,
     setAccounts,
@@ -168,8 +192,13 @@ export function useAccountSession(p: UseAccountSessionParams): void {
     const hotkey = new HotkeyService({
       onPttMicChange: (enabled, pressed) => {
         setMediaState((cur) => ({ ...cur, pttPressed: pressed }));
-        if (mediaRef.current?.getState().status === "connected") {
-          void mediaRef.current.setMicEnabled(enabled).catch(() => {});
+        const mediaCur = mediaRef.current;
+        if (mediaCur?.getState().status === "connected") {
+          if (mediaCur.isNativeAudioActive()) {
+            mediaCur.syncNativePttPressed(pressed);
+          } else {
+            void mediaCur.setMicEnabled(enabled).catch(() => {});
+          }
         }
       },
       onMuteToggle: () => {
@@ -513,7 +542,15 @@ export function useAccountSession(p: UseAccountSessionParams): void {
 
     let unlistenPopoutReady: (() => void) | undefined;
     let unlistenPopoutSend: (() => void) | undefined;
+    let unlistenPopoutEdit: (() => void) | undefined;
+    let unlistenPopoutDelete: (() => void) | undefined;
+    let unlistenPopoutLoadOlder: (() => void) | undefined;
+    let unlistenPopoutPreview: (() => void) | undefined;
+    let unlistenPopoutSave: (() => void) | undefined;
+    let unlistenPopoutFile: (() => void) | undefined;
+    let unlistenPopoutAction: (() => void) | undefined;
     let unlistenTrayPresence: (() => void) | undefined;
+    let unlistenUiModeToggle: (() => void) | undefined;
 
     void listen<{
       accountKey: string;
@@ -548,20 +585,131 @@ export function useAccountSession(p: UseAccountSessionParams): void {
         }
         return;
       }
-      const k = convKey(ev.payload.accountKey, ev.payload.channelId);
-      emitPopoutSync(ev.payload.accountKey, ev.payload.channelId, messagesByConvRef.current.get(k) ?? []);
+      if (popoutHandlersRef?.current) {
+        popoutHandlersRef.current.onPopoutReady(ev.payload.accountKey, ev.payload.channelId);
+      }
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenPopoutReady = fn;
     });
 
-    void listen<{ accountKey: string; channelId: string; text: string }>("popout-send-verified", (ev) => {
-      void handleSendTo(ev.payload.accountKey, ev.payload.channelId, ev.payload.text).catch((err) => {
-        showToast(err instanceof Error ? err.message : String(err));
-      });
-    }).then((fn) => {
+    void listen<{ accountKey: string; channelId: string; text: string; replyToId?: string | null }>(
+      "popout-send-verified",
+      (ev) => {
+        const p = ev.payload;
+        const call = popoutHandlersRef?.current
+          ? popoutHandlersRef.current.onPopoutSend(p.accountKey, p.channelId, p.text, p.replyToId)
+          : handleSendTo(p.accountKey, p.channelId, p.text);
+        void call.catch((err) => {
+          showToast(err instanceof Error ? err.message : String(err));
+        });
+      },
+    ).then((fn) => {
       if (cancelled) fn();
       else unlistenPopoutSend = fn;
+    });
+
+    void listen<{ accountKey: string; channelId: string; messageId: string; text: string }>(
+      "popout-edit-verified",
+      (ev) => {
+        const p = ev.payload;
+        void popoutHandlersRef?.current
+          ?.onPopoutEdit(p.accountKey, p.channelId, p.messageId, p.text)
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      },
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenPopoutEdit = fn;
+    });
+
+    void listen<{ accountKey: string; channelId: string; messageId: string }>(
+      "popout-delete-verified",
+      (ev) => {
+        const p = ev.payload;
+        void popoutHandlersRef?.current
+          ?.onPopoutDelete(p.accountKey, p.channelId, p.messageId)
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      },
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenPopoutDelete = fn;
+    });
+
+    void listen<{ accountKey: string; channelId: string }>(
+      "popout-load-older-verified",
+      (ev) => {
+        void popoutHandlersRef?.current
+          ?.onPopoutLoadOlder(ev.payload.accountKey, ev.payload.channelId)
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      },
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenPopoutLoadOlder = fn;
+    });
+
+    void listen<{ accountKey: string; channelId: string; attachmentId: string }>(
+      "popout-preview-request-verified",
+      (ev) => {
+        popoutHandlersRef?.current?.onPopoutRequestPreview(
+          ev.payload.accountKey,
+          ev.payload.channelId,
+          ev.payload.attachmentId,
+        );
+      },
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenPopoutPreview = fn;
+    });
+
+    void listen<{ accountKey: string; channelId: string; attachmentId: string; saveToken: string }>(
+      "popout-save-attachment-verified",
+      (ev) => {
+        void popoutHandlersRef?.current
+          ?.onPopoutSaveAttachment(
+            ev.payload.accountKey,
+            ev.payload.channelId,
+            ev.payload.attachmentId,
+            ev.payload.saveToken,
+          )
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      },
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenPopoutSave = fn;
+    });
+
+    void listen<{
+      accountKey: string;
+      channelId: string;
+      mode: "encrypted" | "p2p";
+      picked: PopoutPickedFilePayload;
+    }>("popout-file-picked-verified", (ev) => {
+      void popoutHandlersRef?.current
+        ?.onPopoutFilePicked(
+          ev.payload.accountKey,
+          ev.payload.channelId,
+          ev.payload.mode,
+          ev.payload.picked,
+        )
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenPopoutFile = fn;
+    });
+
+    void listen<{ accountKey: string; channelId: string; kind: string; action: string }>(
+      "popout-action-verified",
+      (ev) => {
+        popoutHandlersRef?.current?.onPopoutAction(
+          ev.payload.accountKey,
+          ev.payload.channelId,
+          ev.payload.kind,
+          ev.payload.action,
+        );
+      },
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenPopoutAction = fn;
     });
 
     void listen<PresenceStatus>("tray-presence", (ev) => {
@@ -570,6 +718,13 @@ export function useAccountSession(p: UseAccountSessionParams): void {
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenTrayPresence = fn;
+    });
+
+    void listen("ui-mode-toggle-requested", () => {
+      popoutHandlersRef?.current?.onToggleUiModeRequested?.();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenUiModeToggle = fn;
     });
 
     void (async () => {
@@ -628,6 +783,7 @@ export function useAccountSession(p: UseAccountSessionParams): void {
       setPrefs(loadedPrefs);
       prefsRef.current = loadedPrefs;
       setInspectorOpen(loadedPrefs.show_inspector);
+      popoutHandlersRef?.current?.onLoadedPrefsUiMode?.(loadedPrefs.ui_mode);
       // Opt-in startup update check (strictly off by default — zero phone-home unless user opted in).
       if (loadedPrefs.auto_check_updates === true) {
         void (async () => {
@@ -676,7 +832,15 @@ export function useAccountSession(p: UseAccountSessionParams): void {
       unsubMedia();
       unlistenPopoutReady?.();
       unlistenPopoutSend?.();
+      unlistenPopoutEdit?.();
+      unlistenPopoutDelete?.();
+      unlistenPopoutLoadOlder?.();
+      unlistenPopoutPreview?.();
+      unlistenPopoutSave?.();
+      unlistenPopoutFile?.();
+      unlistenPopoutAction?.();
       unlistenTrayPresence?.();
+      unlistenUiModeToggle?.();
       for (const entry of activeStreamPopoutsRef.current.values()) {
         emitStreamPopoutSync({
           accountKey: entry.accountKey,

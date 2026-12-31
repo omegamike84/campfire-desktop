@@ -27,6 +27,7 @@ import {
   REACHABILITY_OPTIONS,
   copyTextToClipboard,
   deriveAuthSecret,
+  deriveDiscoverabilityLabel,
   downloadTextFile,
   formatBackupCodesText,
   formatShortTimestamp,
@@ -128,6 +129,7 @@ export function SecurityTab({
 
   // Reachability & contact cards
   const [reachability, setReachability] = useState<ReachabilityTier>("friends_only");
+  const [quarantineUnpeered, setQuarantineUnpeered] = useState(true);
   const [reachBusy, setReachBusy] = useState(false);
   const [cards, setCards] = useState<ContactCard[]>([]);
   const [cardLabel, setCardLabel] = useState("");
@@ -219,6 +221,11 @@ export function SecurityTab({
           tier === "contact_card_only"
         ) {
           setReachability(tier);
+        }
+        const qVal = (meRes.value as { quarantine_unpeered_requests?: boolean })
+          .quarantine_unpeered_requests;
+        if (typeof qVal === "boolean") {
+          setQuarantineUnpeered(qVal);
         }
       }
       if (acc.client.sigKeypair) {
@@ -594,12 +601,14 @@ export function SecurityTab({
   };
 
   // --- Reachability & Contact Cards ---
-  const handleReachabilityChange = async (tier: ReachabilityTier) => {
+  const handleReachabilityChange = async (tier: ReachabilityTier, nextQuarantine?: boolean) => {
     if (!account) return;
     setReachBusy(true);
+    const qFlag = nextQuarantine !== undefined ? nextQuarantine : quarantineUnpeered;
     try {
-      await account.client.setReachability(tier);
+      await account.client.setReachability(tier, { quarantineUnpeeredRequests: qFlag });
       setReachability(tier);
+      setQuarantineUnpeered(qFlag);
       report("Direct message reachability updated.");
     } catch (err) {
       report(friendlySettingsError(err, "Could not update reachability settings."), "danger");
@@ -1281,6 +1290,23 @@ export function SecurityTab({
               <span className="muted" style={{ fontSize: "0.75em" }}>
                 {REACHABILITY_OPTIONS.find((o) => o.value === reachability)?.description}
               </span>
+              <span className="muted" style={{ fontSize: "0.73em" }}>
+                {deriveDiscoverabilityLabel(reachability)}
+              </span>
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.84em" }}>
+              <input
+                type="checkbox"
+                checked={quarantineUnpeered}
+                disabled={reachBusy}
+                onChange={(e) =>
+                  void handleReachabilityChange(
+                    reachability,
+                    (e.target as HTMLInputElement).checked,
+                  )
+                }
+              />
+              Quarantine cold requests from unpeered servers (suppresses notifications &amp; avatar fetches)
             </label>
 
             <form className="settings-grid" onSubmit={(e) => void handleCreateCard(e)}>

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { b64Decode } from "@campfire/sdk/browser";
 import type { DmThread, HearthStatus, PresenceStatus } from "@campfire/sdk/browser";
 import type { AccountManager, AccountRuntimeState } from "./services/accountManager";
 import { AvatarCache } from "./services/avatarCache";
@@ -18,10 +19,20 @@ import type { LiveKitJsMediaTransport } from "./services/mediaTransport";
 import type { P2pTransferManager } from "./services/p2pTransfer";
 import type { SteamPresenceService } from "./services/steamPresence";
 import {
+  storeDeleteCachedMessage,
+  storeDeleteMetaContact,
+  storeListMessages,
+  storeListMetaContacts,
   storeSearchMessages,
   storeSetupPassphrase,
   storeUnlockPassphrase,
+  storeUpsertMessages,
 } from "./sdk/storeClient";
+import {
+  pickFileForUpload,
+  readApprovedImageBytes,
+  releaseApprovedFileToken,
+} from "./sdk/tauriAdapters";
 import {
   DEFAULT_PREFERENCES,
   INITIAL_MEDIA_STATE,
@@ -34,29 +45,39 @@ import {
   type IncomingCallInfo,
   type InspectorTab,
   type MediaState,
+  type MessageBodyData,
   type MetaContact,
   type RemoteActivity,
   type RetentionMode,
   type SearchHit,
   type SlashCommandItem,
+  type UiMode,
 } from "./types";
 import { AppModals, type FingerprintModalState } from "./components/AppModals";
 import { ChannelSidebar } from "./components/ChannelSidebar";
 import { ChatView, type P2pOfferState } from "./components/ChatView";
+import { ContextMenu, type ContextMenuItem } from "./components/ContextMenu";
 import { InspectorDrawer } from "./components/InspectorDrawer";
 import { MediaStage } from "./components/MediaStage";
 import { OnboardingModal } from "./components/OnboardingModal";
+import { PagerModeView } from "./components/PagerModeView";
 import { ServerRail } from "./components/ServerRail";
 import { UnlockScreen } from "./components/UnlockScreen";
 import { VoiceDock } from "./components/VoiceDock";
 import { IconFlame } from "./components/Icons";
 import { useAccountLifecycle } from "./hooks/useAccountLifecycle";
-import { useAccountSession } from "./hooks/useAccountSession";
+import { useAccountSession, type PopoutEventHandlers, type PopoutPickedFilePayload } from "./hooks/useAccountSession";
 import { useChatActions } from "./hooks/useChatActions";
 import { useConversationController, type MemberEntry } from "./hooks/useConversationController";
 import { useMediaController } from "./hooks/useMediaController";
 import { convKey, emitStreamPopoutSync, usePopoutController } from "./hooks/usePopoutController";
 import { sanitizeSingleLineText } from "./utils/chatFormat";
+import {
+  isUiModeToggleShortcut,
+  resolveInitialUiMode,
+  shouldCollapseMediaStageOnModeSwitch,
+  toggleUiMode,
+} from "./utils/pagerMode";
 
 function peerKey(accountKey: string, userId: string): string {
   return `${accountKey}::${userId}`;
@@ -159,10 +180,50 @@ export function App() {
   const [manageGroupDm, setManageGroupDm] = useState<{ accountKey: string; dm: DmThread } | null>(null);
   const [focusMessageId, setFocusMessageId] = useState<string | null>(null);
   const [showMetaContact, setShowMetaContact] = useState(false);
+  const [metaContactSeed, setMetaContactSeed] = useState<{
+    accountKey: string;
+    peerUserId: string;
+    handle: string;
+    displayName: string;
+  } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    items: ContextMenuItem[];
+  } | null>(null);
+  const [uiMode, setUiMode] = useState<UiMode>(() =>
+    resolveInitialUiMode(typeof window !== "undefined" ? window.location.search : ""),
+  );
+  const uiModeRef = useRef<UiMode>(uiMode);
+  uiModeRef.current = uiMode;
+  const popoutHandlersRef = useRef<PopoutEventHandlers>({
+    onPopoutReady: () => {},
+    onPopoutSend: async () => {},
+    onPopoutEdit: async () => {},
+    onPopoutDelete: async () => {},
+    onPopoutLoadOlder: async () => {},
+    onPopoutRequestPreview: () => {},
+    onPopoutSaveAttachment: async () => {},
+    onPopoutFilePicked: async () => {},
+    onPopoutAction: () => {},
+  });
+  const historyMetaByConvRef = useRef<Map<string, HistoryPageMeta>>(historyMetaByConv);
+  historyMetaByConvRef.current = historyMetaByConv;
   const [showPollModal, setShowPollModal] = useState(false);
   const [showArchiveModal, setShowArchiveModal] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; meta: AttachmentMeta } | null>(null);
   const [fpModal, setFpModal] = useState<FingerprintModalState | null>(null);
+
+  const resolvePopoutAccountMeta = useCallback((accountKey: string, channelId: string) => {
+    const manager = managerRef.current;
+    const acc = manager?.getAccount(accountKey);
+    if (!manager || !acc) return {};
+    return {
+      currentUserId: acc.payload.user_id,
+      currentUsername: acc.payload.username,
+      canEditMessages: !manager.shouldSendDeniableDm(accountKey, channelId),
+    };
+  }, []);
 
   const {
     messagesByConvRef,
@@ -171,7 +232,14 @@ export function App() {
     streamPopoutIdentities,
     setStreamPopoutIdentities,
     queuePopoutSync,
-  } = usePopoutController(messagesByConv, mediaState);
+    emitChatPopoutSync,
+    registerOpenChatPopout,
+  } = usePopoutController(messagesByConv, mediaState, {
+    historyMetaByConv,
+    previewUrls,
+    customEmojisByAcc,
+    resolveAccountMeta: resolvePopoutAccountMeta,
+  });
 
   useEffect(() => {
     activeConvRef.current = activeConv;
@@ -343,6 +411,7 @@ export function App() {
     incomingCallRef,
     messagesByConvRef,
     reloadMessagesRef,
+    popoutHandlersRef,
     activeStreamPopoutsRef,
     lockedCleanlyRef,
     setAccounts,
@@ -476,6 +545,365 @@ export function App() {
     showToast,
   });
 
+  const switchUiMode = useCallback(
+    (nextMode: UiMode, opts?: { persist?: boolean }) => {
+      setUiMode(nextMode);
+      uiModeRef.current = nextMode;
+      if (shouldCollapseMediaStageOnModeSwitch(nextMode)) {
+        setShowMediaStage(false);
+        setSidebarOpen(false);
+      }
+      if (opts?.persist !== false) {
+        updatePrefs({ ui_mode: nextMode });
+      }
+      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        void invoke("set_main_window_layout_mode", { mode: nextMode }).catch(() => {});
+      }
+    },
+    [updatePrefs],
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || !isUiModeToggleShortcut(e)) return;
+      e.preventDefault();
+      switchUiMode(toggleUiMode(uiModeRef.current));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [switchUiMode]);
+
+  const buildConvRef = useCallback(
+    (accountKey: string, channelId: string): ConversationRef | null => {
+      const acc = managerRef.current?.getAccount(accountKey);
+      if (!acc) return null;
+      const dm = acc.dms.find((d) => d.channel_id === channelId);
+      if (dm) {
+        const peerDomain = dm.peer_handle?.includes("@") ? dm.peer_handle.split("@")[1]?.toLowerCase() : "";
+        const isFederated =
+          (dm.peer_trust_tier !== undefined && dm.peer_trust_tier !== "local") ||
+          Boolean(peerDomain && acc.payload.home_domain && peerDomain !== acc.payload.home_domain.toLowerCase());
+        return {
+          accountKey,
+          channelId,
+          kind: dm.is_group ? "group_dm" : "dm",
+          title: dm.peer_display_name || dm.peer_handle || "Direct Message",
+          serverName: acc.payload.server_name,
+          peerUserId: dm.peer_id ?? undefined,
+          peerHandle: dm.peer_handle ?? undefined,
+          isFederated,
+          disappearingSeconds: dm.disappearing_ttl_seconds ?? undefined,
+        };
+      }
+      const ch = acc.channels.find((c) => c.id === channelId);
+      if (ch) {
+        return {
+          accountKey,
+          channelId,
+          kind: "channel",
+          title: ch.type === "text" || !ch.type ? `#${ch.name}` : ch.name,
+          serverName: acc.payload.server_name,
+          channelKind: ch.type,
+          isArchived: Boolean(ch.is_archived),
+        };
+      }
+      return null;
+    },
+    [],
+  );
+
+  const openPopoutForConv = useCallback(
+    (conv: ConversationRef) => {
+      const popoutId = `chat-${shortPopoutHash([conv.accountKey, conv.channelId])}`;
+      registerOpenChatPopout(conv.accountKey, conv.channelId, `popout-${popoutId}`);
+      void invoke("open_popout_window", {
+        popoutId,
+        title: sanitizeSingleLineText(conv.title) || "Chat",
+        accountKey: conv.accountKey,
+        channelId: conv.channelId,
+        kind: conv.kind,
+      }).catch((err) => showToast(String(err)));
+    },
+    [registerOpenChatPopout, showToast],
+  );
+
+  const expandConversationInDesktop = useCallback(
+    (conv: ConversationRef) => {
+      setActiveConv(conv);
+      setActiveView(conv.kind === "channel" ? conv.accountKey : "home");
+      setShowMediaStage(false);
+      switchUiMode("desktop");
+    },
+    [switchUiMode],
+  );
+
+  const sendPickedFileInConv = useCallback(
+    async (
+      accountKey: string,
+      channelId: string,
+      mode: "encrypted" | "p2p",
+      dto: PopoutPickedFilePayload,
+    ) => {
+      const manager = managerRef.current;
+      const acc = manager?.getAccount(accountKey);
+      if (!manager || !acc) {
+        await releaseApprovedFileToken(dto.token);
+        throw new Error("Account is not connected.");
+      }
+      let handedToP2p = false;
+      try {
+        const dm = acc.dms.find((d) => d.channel_id === channelId);
+        const cap = acc.payload.max_upload_bytes ?? 25 * 1024 * 1024;
+        if (mode === "p2p" || dto.size_bytes > cap) {
+          if (dm && !dm.is_group && dm.peer_id && p2pRef.current) {
+            const { epoch } = await manager.ensureChannelCek(accountKey, channelId, { isDm: true });
+            handedToP2p = true;
+            await p2pRef.current.sendFileDirectFromToken(acc, dm.dm_id, dm.peer_id, epoch, dto);
+            showToast(`Started direct P2P transfer: ${dto.filename}`);
+            return;
+          }
+          showToast(
+            mode === "p2p"
+              ? "Direct P2P file transfer is only available in 1:1 DMs."
+              : `File "${dto.filename}" exceeds the server upload cap.`,
+          );
+          return;
+        }
+        let headerMime: string | null = null;
+        if (dto.header_b64) {
+          try {
+            headerMime = isAllowedImageMagic(b64Decode(dto.header_b64));
+          } catch {
+            headerMime = null;
+          }
+        }
+        const res =
+          headerMime && dto.size_bytes <= cap
+            ? await (async () => {
+                const rawBytes = await readApprovedImageBytes(dto.token, cap);
+                const imgFile = new File([rawBytes.slice()], dto.filename, {
+                  type: headerMime || dto.mime_guess || "application/octet-stream",
+                });
+                return attachmentCacheRef.current.uploadEncryptedAttachment(acc, channelId, imgFile);
+              })()
+            : await attachmentCacheRef.current.uploadEncryptedAttachmentFromToken(acc, channelId, {
+                token: dto.token,
+                filename: dto.filename,
+                size_bytes: dto.size_bytes,
+                mime_guess: dto.mime_guess || "application/octet-stream",
+                header_b64: dto.header_b64 || "",
+              });
+        if (res.suggestP2p) {
+          showToast(`File "${dto.filename}" exceeds the server upload cap.`);
+          return;
+        }
+        if (res.meta) {
+          await handleSendTo(accountKey, channelId, "", null, [res.meta]);
+          showToast(`Sent encrypted file: ${res.meta.filename}`);
+        }
+      } finally {
+        if (!handedToP2p) {
+          await releaseApprovedFileToken(dto.token);
+        }
+      }
+    },
+    [handleSendTo, showToast],
+  );
+
+  const pickAndSendFileInConv = useCallback(
+    async (accountKey: string, channelId: string, p2p: boolean) => {
+      const picked = await pickFileForUpload(256 * 1024 * 1024);
+      if (!picked) return;
+      await sendPickedFileInConv(accountKey, channelId, p2p ? "p2p" : "encrypted", picked);
+    },
+    [sendPickedFileInConv],
+  );
+
+  const editMessageInConv = useCallback(
+    async (accountKey: string, channelId: string, messageId: string, newText: string) => {
+      const manager = managerRef.current;
+      const acc = manager?.getAccount(accountKey);
+      if (!manager || !acc) throw new Error("Account is not connected.");
+      if (manager.shouldSendDeniableDm(accountKey, channelId)) {
+        throw new Error("Editing is disabled in deniable direct message mode.");
+      }
+      const k = convKey(accountKey, channelId);
+      const target = (messagesByConvRef.current.get(k) ?? []).find((m) => m.message_id === messageId);
+      if (!target) throw new Error("Message not found.");
+      const edited = await acc.client.editMessage(channelId, messageId, newText, target.epoch, {
+        deniable: false,
+      });
+      let prevBody: MessageBodyData = { body: newText };
+      try {
+        prevBody = { ...(JSON.parse(target.body_json) as MessageBodyData), body: newText };
+      } catch {
+        // keep default
+      }
+      const updated: CachedMessage = {
+        ...target,
+        edited_at: String(edited.edited_at ?? new Date().toISOString()),
+        body_json: JSON.stringify(prevBody),
+        search_text: newText,
+      };
+      await storeUpsertMessages([updated]);
+      setMessagesByConv((prev) => {
+        const next = new Map(prev);
+        next.set(k, (next.get(k) ?? []).map((m) => (m.message_id === messageId ? updated : m)));
+        return next;
+      });
+      queuePopoutSync(accountKey, channelId);
+    },
+    [messagesByConvRef, queuePopoutSync],
+  );
+
+  const deleteMessageInConv = useCallback(
+    async (accountKey: string, channelId: string, messageId: string) => {
+      const acc = managerRef.current?.getAccount(accountKey);
+      if (!acc) throw new Error("Account is not connected.");
+      await acc.client.deleteMessage(channelId, messageId);
+      await storeDeleteCachedMessage(accountKey, channelId, messageId);
+      const k = convKey(accountKey, channelId);
+      setMessagesByConv((prev) => {
+        const next = new Map(prev);
+        next.set(k, (next.get(k) ?? []).filter((m) => m.message_id !== messageId));
+        return next;
+      });
+      queuePopoutSync(accountKey, channelId);
+    },
+    [queuePopoutSync],
+  );
+
+  const findAttachmentMetaInConv = useCallback(
+    (accountKey: string, channelId: string, attachmentId: string): AttachmentMeta | null => {
+      const list = messagesByConvRef.current.get(convKey(accountKey, channelId)) ?? [];
+      for (const m of list) {
+        try {
+          const parsed = JSON.parse(m.body_json) as MessageBodyData;
+          const hit = parsed.attachments?.find((a) => a.attachment_id === attachmentId);
+          if (hit) return hit;
+        } catch {
+          // ignore
+        }
+      }
+      return null;
+    },
+    [messagesByConvRef],
+  );
+
+  popoutHandlersRef.current = {
+    onPopoutReady: (accountKey, channelId) => {
+      const k = convKey(accountKey, channelId);
+      const popoutId = `chat-${shortPopoutHash([accountKey, channelId])}`;
+      registerOpenChatPopout(accountKey, channelId, `popout-${popoutId}`);
+      const existing = messagesByConvRef.current.get(k);
+      if (existing && existing.length > 0) {
+        emitChatPopoutSync(accountKey, channelId, existing);
+      } else {
+        void storeListMessages(accountKey, channelId, 120)
+          .then((rows) => {
+            if (rows.length > 0) {
+              setMessagesByConv((prev) => {
+                const next = new Map(prev);
+                if (!(next.get(k)?.length)) next.set(k, rows);
+                return next;
+              });
+              emitChatPopoutSync(accountKey, channelId, rows);
+            } else {
+              emitChatPopoutSync(accountKey, channelId, []);
+            }
+          })
+          .catch(() => emitChatPopoutSync(accountKey, channelId, []));
+      }
+      void reloadMessagesFromServer(accountKey, channelId).catch(() => {});
+    },
+    onPopoutSend: async (accountKey, channelId, text, replyToId) => {
+      await handleSendTo(accountKey, channelId, text, replyToId ?? null);
+    },
+    onPopoutEdit: async (accountKey, channelId, messageId, text) => {
+      await editMessageInConv(accountKey, channelId, messageId, text);
+    },
+    onPopoutDelete: async (accountKey, channelId, messageId) => {
+      await deleteMessageInConv(accountKey, channelId, messageId);
+    },
+    onPopoutLoadOlder: async (accountKey, channelId) => {
+      const k = convKey(accountKey, channelId);
+      const meta = historyMetaByConvRef.current.get(k);
+      setHistoryMetaByConv((prev) => {
+        const cur = prev.get(k);
+        return cur ? new Map(prev).set(k, { ...cur, loadingOlder: true }) : prev;
+      });
+      await reloadMessagesFromServer(accountKey, channelId, {
+        id: meta?.nextBeforeId,
+        createdAt: meta?.nextBeforeCreatedAt,
+      });
+    },
+    onPopoutRequestPreview: (accountKey, channelId, attachmentId) => {
+      const acc = managerRef.current?.getAccount(accountKey);
+      if (!acc) return;
+      const meta = findAttachmentMetaInConv(accountKey, channelId, attachmentId);
+      if (!meta) return;
+      void attachmentCacheRef.current
+        .fetchPreview(acc, channelId, meta)
+        .then((url) => {
+          if (url) {
+            setPreviewUrls((prev) => new Map(prev).set(meta.attachment_id, url));
+          }
+        })
+        .catch(() => {});
+    },
+    onPopoutSaveAttachment: async (accountKey, channelId, attachmentId, saveToken) => {
+      const acc = managerRef.current?.getAccount(accountKey);
+      if (!acc) throw new Error("Account is not connected.");
+      const meta = findAttachmentMetaInConv(accountKey, channelId, attachmentId);
+      if (!meta) throw new Error("Attachment not found in conversation.");
+      await attachmentCacheRef.current.downloadAndSave(acc, channelId, meta, saveToken);
+    },
+    onPopoutFilePicked: async (accountKey, channelId, mode, picked) => {
+      await sendPickedFileInConv(accountKey, channelId, mode, picked);
+    },
+    onPopoutAction: (accountKey, channelId, kind, action) => {
+      const conv = buildConvRef(accountKey, channelId);
+      const title = conv?.title || "Chat";
+      if (action === "start_audio_call") {
+        handleStartDmCall(accountKey, channelId, title, "audio");
+      } else if (action === "start_video_call") {
+        if (kind === "channel") {
+          handleJoinVideoChannel(accountKey, channelId, title);
+        } else {
+          handleStartDmCall(accountKey, channelId, title, "video");
+        }
+      } else if (action === "verify_fingerprint") {
+        if (conv?.peerUserId) {
+          void openPeerFingerprint(accountKey, conv.peerUserId, title, channelId);
+        } else {
+          void openServerFingerprint(accountKey);
+        }
+      } else if (action === "expand_desktop" && conv) {
+        expandConversationInDesktop(conv);
+      }
+    },
+    onToggleUiModeRequested: () => {
+      switchUiMode(toggleUiMode(uiModeRef.current));
+    },
+    onLoadedPrefsUiMode: (persistedMode) => {
+      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        void invoke<{ ui_mode: UiMode; cli_override: boolean }>("get_startup_ui_mode")
+          .then((info) => {
+            if (info?.cli_override) {
+              setUiMode(info.ui_mode);
+              uiModeRef.current = info.ui_mode;
+              return;
+            }
+            const next = resolveInitialUiMode(window.location.search, persistedMode, info);
+            if (next !== uiModeRef.current) {
+              switchUiMode(next, { persist: false });
+            }
+          })
+          .catch(() => {});
+      }
+    },
+  };
+
   if (!keystore) {
     return (
       <div className="unlock-screen">
@@ -494,7 +922,178 @@ export function App() {
     );
   }
 
-  return (
+  const mainView =
+    uiMode === "pager" ? (
+      <PagerModeView
+        accounts={accounts}
+        metaContacts={metaContacts}
+        avatarUrls={avatarUrls}
+        remoteActivities={remoteActivities}
+        mediaState={mediaState}
+        p2pStates={p2pStates}
+        prefs={prefs}
+        activeConv={activeConv}
+        onUpdatePrefs={updatePrefs}
+        onSwitchToDesktop={() => switchUiMode("desktop")}
+        onGlobalPresence={(status) => {
+          updatePrefs({ global_presence: status });
+          void managerRef.current?.setGlobalPresence(status, prefsRef.current.sync_global_presence);
+        }}
+        onSetAccountEnabled={(ak, enabled) => {
+          void managerRef.current
+            ?.setAccountEnabled(ak, enabled)
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        }}
+        onSetAccountPresenceOverride={(ak, status) => {
+          void managerRef.current
+            ?.setAccountPresenceOverride(ak, status)
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        }}
+        onOpenServerFingerprint={(ak) => void openServerFingerprint(ak)}
+        onOpenAdminForAccount={(ak) => {
+          setActiveView(ak);
+          setShowAdmin(true);
+        }}
+        onOpenAddAccount={() => setShowOnboarding(true)}
+        onOpenSettings={() => setShowSettings(true)}
+        onOpenNewGroupDm={() => {
+          setManageGroupDm(null);
+          setShowGroupDm(true);
+        }}
+        onOpenConversation={(conv, behavior) => {
+          if (behavior === "pop_out") {
+            openPopoutForConv(conv);
+          } else {
+            expandConversationInDesktop(conv);
+          }
+        }}
+        onEnsureDmAndOpen={(ak, peerUid, displayName, peerHandle, metaContactId, isFederated, behavior) => {
+          const acc = managerRef.current?.getAccount(ak);
+          if (!acc) return;
+          void acc.client
+            .createDm({ peerUserId: peerUid })
+            .then(async (dm) => {
+              await managerRef.current?.refreshDirectoryState(ak);
+              const ref: ConversationRef = {
+                accountKey: ak,
+                channelId: dm.channel_id,
+                kind: "dm",
+                title: displayName,
+                serverName: acc.payload.server_name,
+                peerUserId: peerUid,
+                peerHandle,
+                metaContactId,
+                isFederated,
+              };
+              if (behavior === "pop_out") {
+                openPopoutForConv(ref);
+              } else {
+                expandConversationInDesktop(ref);
+              }
+            })
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        }}
+        onContextMenu={(x, y, items) => setContextMenu({ x, y, items })}
+        onStartCall={(ak, cid, video, title) =>
+          handleStartDmCall(ak, cid, title, video ? "video" : "audio")
+        }
+        onJoinVideoChannel={(ak, cid, title) => {
+          handleJoinVideoChannel(ak, cid, title);
+          switchUiMode("desktop");
+        }}
+        onSendFile={(ak, cid, p2p) => {
+          void pickAndSendFileInConv(ak, cid, p2p).catch((err) =>
+            showToast(err instanceof Error ? err.message : String(err)),
+          );
+        }}
+        onVerifyFingerprint={(ak, peerUid, peerName, cid) => {
+          void openPeerFingerprint(ak, peerUid, peerName, cid);
+        }}
+        onMergeMetaContact={(seed) => {
+          setMetaContactSeed(seed);
+          setShowMetaContact(true);
+        }}
+        onSplitMetaContact={(metaId) => {
+          void storeDeleteMetaContact(metaId)
+            .then(async () => {
+              setMetaContacts(await storeListMetaContacts());
+              showToast("Meta-contact split.");
+            })
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        }}
+        onAddFriend={async (ak, handle) => {
+          const acc = managerRef.current?.getAccount(ak);
+          if (!acc) return;
+          await acc.client.sendFriendRequest(handle);
+          await managerRef.current?.refreshDirectoryState(ak);
+          showToast(
+            handle.trim().toLowerCase().startsWith("campfire://contact/")
+              ? "Friend request sent via PQ Contact Card"
+              : `Friend request sent to ${handle}`,
+          );
+        }}
+        onAcceptFriend={(ak, uid) => {
+          const acc = managerRef.current?.getAccount(ak);
+          if (!acc) return;
+          void acc.client
+            .acceptFriendRequest(uid)
+            .then(() => managerRef.current?.refreshDirectoryState(ak))
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        }}
+        onRemoveFriend={(ak, uid) => {
+          const acc = managerRef.current?.getAccount(ak);
+          if (!acc) return;
+          void acc.client
+            .removeFriend(uid)
+            .then(() => managerRef.current?.refreshDirectoryState(ak))
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        }}
+        onBlockUser={(ak, uid, opts) => {
+          const acc = managerRef.current?.getAccount(ak);
+          if (!acc) return;
+          void acc.client
+            .blockUser(uid, opts)
+            .then(() => {
+              showToast(opts?.reportSpam ? "Blocked sender and flagged domain as spam." : "Blocked user.");
+              return managerRef.current?.refreshDirectoryState(ak);
+            })
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        }}
+        onToggleMute={(ak, cid, muted) => {
+          void managerRef.current
+            ?.updateReadStateLocal(ak, cid, 0, muted)
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        }}
+        onMarkRead={(ak, cid) => {
+          const list = messagesByConvRef.current.get(convKey(ak, cid));
+          const lastId = list?.[list.length - 1]?.message_id ?? null;
+          void managerRef.current?.markConversationRead(ak, cid, lastId);
+        }}
+        onLeaveGroupDm={(ak, dmId) => {
+          const acc = managerRef.current?.getAccount(ak);
+          if (!acc?.payload.user_id) return;
+          void acc.client
+            .removeGroupDmMember(dmId, acc.payload.user_id)
+            .then(() => managerRef.current?.refreshDirectoryState(ak))
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        }}
+        onAcceptP2p={(transferId) => {
+          void p2pRef.current?.acceptOffer(transferId).catch((err) => {
+            showToast(err instanceof Error ? err.message : String(err));
+          });
+        }}
+        onCancelP2p={(transferId) => p2pRef.current?.cancel(transferId)}
+        onFocusMediaStage={() => {
+          setShowMediaStage(true);
+          switchUiMode("desktop");
+        }}
+        onToggleMediaMic={handleToggleMediaMic}
+        onToggleMediaDeafen={handleToggleMediaDeafen}
+        onToggleMediaCam={handleToggleMediaCam}
+        onToggleMediaScreenShare={handleToggleMediaScreenShare}
+        onDisconnectMedia={handleDisconnectMedia}
+      />
+    ) : (
     <div className={`desktop-shell${inspectorOpen ? "" : " no-inspector"}`}>
       <div
         className={`mobile-scrim${sidebarOpen ? " open" : ""}`}
@@ -518,6 +1117,7 @@ export function App() {
           if (acc) void fetchHearthStatus(acc).then(setHearthStatus);
         }}
         onAddServer={() => setShowOnboarding(true)}
+        onSwitchToPagerMode={() => switchUiMode("pager")}
         onOpenSettings={() => setShowSettings(true)}
       />
 
@@ -606,6 +1206,25 @@ export function App() {
           void acc.client
             .acceptFriendRequest(uid)
             .then(() => managerRef.current?.refreshDirectoryState(ak))
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        }}
+        onDeclineFriend={(ak, uid) => {
+          const acc = managerRef.current?.getAccount(ak);
+          if (!acc) return;
+          void acc.client
+            .removeFriend(uid)
+            .then(() => managerRef.current?.refreshDirectoryState(ak))
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        }}
+        onBlockFriendSpam={(ak, uid) => {
+          const acc = managerRef.current?.getAccount(ak);
+          if (!acc) return;
+          void acc.client
+            .blockUser(uid, { reportSpam: true })
+            .then(() => {
+              showToast("Blocked sender and flagged domain as spam.");
+              return managerRef.current?.refreshDirectoryState(ak);
+            })
             .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
         }}
         onSendFriendRequest={async (ak, handle) => {
@@ -858,15 +1477,7 @@ export function App() {
               handleStartDmCall(activeConv.accountKey, activeConv.channelId, activeConv.title, "video");
             }
           }}
-          onPopout={() => {
-            void invoke("open_popout_window", {
-              popoutId: `chat-${shortPopoutHash([activeConv.accountKey, activeConv.channelId])}`,
-              title: sanitizeSingleLineText(activeConv.title) || "Chat",
-              accountKey: activeConv.accountKey,
-              channelId: activeConv.channelId,
-              kind: activeConv.kind,
-            }).catch((err) => showToast(String(err)));
-          }}
+          onPopout={() => openPopoutForConv(activeConv)}
         />
       ) : (
         <section className="chat-pane">
@@ -959,21 +1570,6 @@ export function App() {
         }}
       />
 
-      {showOnboarding && managerRef.current && (
-        <OnboardingModal
-          manager={managerRef.current}
-          canClose={accounts.length > 0}
-          onSuccess={(msg) => {
-            setShowOnboarding(false);
-            const list = managerRef.current?.getAccounts() ?? [];
-            setAccounts(list);
-            if (list.length > 0) setActiveView(list[list.length - 1].accountKey);
-            showToast(msg);
-          }}
-          onClose={() => setShowOnboarding(false)}
-        />
-      )}
-
       {!showMediaStage &&
         (mediaState.status === "connecting" ||
           mediaState.status === "connected" ||
@@ -989,6 +1585,27 @@ export function App() {
           onDisconnect={handleDisconnectMedia}
         />
       )}
+    </div>
+    );
+
+  return (
+    <>
+      {mainView}
+
+      {showOnboarding && managerRef.current && (
+        <OnboardingModal
+          manager={managerRef.current}
+          canClose={accounts.length > 0}
+          onSuccess={(msg) => {
+            setShowOnboarding(false);
+            const list = managerRef.current?.getAccounts() ?? [];
+            setAccounts(list);
+            if (list.length > 0) setActiveView(list[list.length - 1].accountKey);
+            showToast(msg);
+          }}
+          onClose={() => setShowOnboarding(false)}
+        />
+      )}
 
       <AppModals
         prefs={prefs}
@@ -996,6 +1613,7 @@ export function App() {
         customThemes={customThemes}
         setCustomThemes={setCustomThemes}
         updatePrefs={updatePrefs}
+        onSwitchUiMode={(mode) => switchUiMode(mode)}
         accounts={accounts}
         setAccounts={setAccounts}
         activeAccount={activeAccount}
@@ -1046,6 +1664,8 @@ export function App() {
         setManageGroupDm={setManageGroupDm}
         showMetaContact={showMetaContact}
         setShowMetaContact={setShowMetaContact}
+        metaContactSeed={metaContactSeed}
+        setMetaContactSeed={setMetaContactSeed}
         showPollModal={showPollModal}
         setShowPollModal={setShowPollModal}
         showArchiveModal={showArchiveModal}
@@ -1067,11 +1687,20 @@ export function App() {
         showToast={showToast}
       />
 
+      {contextMenu && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          items={contextMenu.items}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
+
       {toast && (
         <div className="toast-bar" role="status" aria-live="polite">
           {toast}
         </div>
       )}
-    </div>
+    </>
   );
 }

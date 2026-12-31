@@ -16,13 +16,14 @@ import {
   type ThemePalette,
   type ThemeToken,
 } from "../../themes";
-import type { DesktopPreferences } from "../../types";
+import type { DesktopPreferences, PagerDoubleClickAction, UiMode } from "../../types";
 import { formatThemeError, validateThemeDraft } from "./settingsHelpers";
 
 interface AppearanceTabProps {
   prefs: DesktopPreferences;
   customThemes: Record<string, CustomThemeEntry>;
   onUpdatePrefs: (patch: Partial<DesktopPreferences>) => void;
+  onSwitchUiMode?: (mode: UiMode) => void;
   onSaveCustomTheme: (entry: CustomThemeEntry) => void;
   onDeleteCustomTheme?: (id: string) => void;
 }
@@ -47,6 +48,7 @@ export function AppearanceTab({
   prefs,
   customThemes,
   onUpdatePrefs,
+  onSwitchUiMode,
   onSaveCustomTheme,
   onDeleteCustomTheme,
 }: AppearanceTabProps) {
@@ -127,6 +129,57 @@ export function AppearanceTab({
 
   return (
     <div className="stack" style={{ gap: "14px" }}>
+      <div className="settings-section">
+        <span className="settings-section-title">Window Layout &amp; Pager Mode</span>
+        <div className="settings-grid">
+          <div className="field">
+            <span className="field-label">Interface Mode (Ctrl+Shift+P)</span>
+            <div className="segmented" role="group" aria-label="Interface mode">
+              <button
+                type="button"
+                className={`seg${prefs.ui_mode !== "pager" ? " active" : ""}`}
+                onClick={() =>
+                  onSwitchUiMode ? onSwitchUiMode("desktop") : onUpdatePrefs({ ui_mode: "desktop" })
+                }
+              >
+                Desktop (3-Pane)
+              </button>
+              <button
+                type="button"
+                className={`seg${prefs.ui_mode === "pager" ? " active" : ""}`}
+                onClick={() =>
+                  onSwitchUiMode ? onSwitchUiMode("pager") : onUpdatePrefs({ ui_mode: "pager" })
+                }
+              >
+                Pager (Buddy List)
+              </button>
+            </div>
+          </div>
+
+          <label className="field">
+            <span className="field-label">Pager Double-Click / Enter Action</span>
+            <select
+              className="select"
+              aria-label="Pager double-click action"
+              value={prefs.pager_double_click_action || "pop_out"}
+              onChange={(e) =>
+                onUpdatePrefs({
+                  pager_double_click_action: (e.target as HTMLSelectElement)
+                    .value as PagerDoubleClickAction,
+                })
+              }
+            >
+              <option value="pop_out">Open scoped pop-out chat window</option>
+              <option value="expand_desktop">Expand into Desktop Mode</option>
+            </select>
+          </label>
+        </div>
+        <span className="muted" style={{ fontSize: "0.78em" }}>
+          Switching between Desktop and Pager Mode never drops active calls, WebSockets, or P2P transfers.
+          Launch with <code>--pager</code> to start directly in compact buddy-list mode.
+        </span>
+      </div>
+
       <div className="settings-section">
         <span className="settings-section-title">Theme &amp; Display Size</span>
         <div className="settings-grid">

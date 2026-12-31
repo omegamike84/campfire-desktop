@@ -1,6 +1,19 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import type { CampfirePortableClient, Channel, PortalBinding } from "@campfire/sdk/browser";
-import { formatAdminError, formatDateTime } from "./adminHelpers";
+import {
+  FEDERATION_POSTURES,
+  deriveFederationPosture,
+  formatAdminError,
+  formatDateTime,
+  postureToSettingsPatch,
+  type FederationPostureId,
+} from "./adminHelpers";
+export {
+  FEDERATION_POSTURES,
+  deriveFederationPosture,
+  postureToSettingsPatch,
+  type FederationPostureId,
+};
 import {
   AdminBanner,
   AdminEmptyState,
@@ -27,6 +40,19 @@ interface DomainRuleRow {
   domain: string;
   rule: string;
   reason: string | null;
+  expires_at?: string | null;
+}
+
+interface SpamSignalRow {
+  origin_domain: string;
+  unique_reporters_24h: number;
+  total_signals: number;
+  latest_signal_at: string;
+  issuer_nexus_id: string | null;
+  issuer_nexus_url: string | null;
+  is_blocked: boolean;
+  block_expires_at: string | null;
+  block_reason: string | null;
 }
 
 interface OutboxRow {
@@ -95,8 +121,22 @@ export function AdminFederationTab({ client, channels, onConfirm, onToast }: Adm
   const [fedEnabled, setFedEnabled] = useState(true);
   const [dmPolicy, setDmPolicy] = useState("peered_only");
   const [allowContactCardDms, setAllowContactCardDms] = useState(false);
+  const [defaultDiscoverability, setDefaultDiscoverability] = useState<
+    "leases_only" | "constellation" | "anyone"
+  >("leases_only");
+  const [allowNexusFallback, setAllowNexusFallback] = useState(false);
+  const [minDomainAgeHours, setMinDomainAgeHours] = useState("0");
+  const [introPowBits, setIntroPowBits] = useState("0");
+  const [introPowMode, setIntroPowMode] = useState<"fixed" | "auto">("fixed");
+  const [coldOriginLimit, setColdOriginLimit] = useState("15");
+  const [coldSenderLimit, setColdSenderLimit] = useState("4");
+  const [maxPendingOrigin, setMaxPendingOrigin] = useState("25");
+  const [spamThreshold, setSpamThreshold] = useState("3");
+  const [spamCooldownDays, setSpamCooldownDays] = useState("7");
+  const [posture, setPosture] = useState<FederationPostureId>("peered_cards");
   const [peers, setPeers] = useState<PeerRow[]>([]);
   const [rules, setRules] = useState<DomainRuleRow[]>([]);
+  const [spamSignals, setSpamSignals] = useState<SpamSignalRow[]>([]);
   const [outbox, setOutbox] = useState<OutboxRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -133,17 +173,40 @@ export function AdminFederationTab({ client, channels, onConfirm, onToast }: Adm
     setLoading(true);
     setError(null);
     try {
-      const [settingsRes, peersRes, rulesRes, outboxRes] = await Promise.all([
+      const [settingsRes, peersRes, rulesRes, outboxRes, spamRes] = await Promise.all([
         client.getAdminFederationSettings(),
         client.listAdminFederationPeers(),
         client.listFederationDomainRules(),
         client.listFederationOutbox(),
+        client.listFederationSpamSignals().catch(() => []),
       ]);
-      setFedEnabled(Boolean(settingsRes.federation_enabled));
-      setDmPolicy(String(settingsRes.dm_federation_policy ?? "peered_only"));
+      const nextEnabled = Boolean(settingsRes.federation_enabled);
+      const nextPolicy = String(settingsRes.dm_federation_policy ?? "peered_only");
+      const nextDisc = String(settingsRes.default_federation_discoverability ?? "leases_only");
+      setFedEnabled(nextEnabled);
+      setDmPolicy(nextPolicy);
       setAllowContactCardDms(Boolean(settingsRes.allow_contact_card_dms));
+      setDefaultDiscoverability(
+        nextDisc === "anyone" || nextDisc === "constellation" ? nextDisc : "leases_only",
+      );
+      setAllowNexusFallback(Boolean(settingsRes.allow_nexus_domain_fallback));
+      setMinDomainAgeHours(String(settingsRes.min_constellation_domain_age_hours ?? 0));
+      setIntroPowBits(String(settingsRes.s2s_intro_pow_difficulty_bits ?? 0));
+      setIntroPowMode(settingsRes.s2s_intro_pow_mode === "auto" ? "auto" : "fixed");
+      setColdOriginLimit(String(settingsRes.s2s_cold_intro_origin_limit_per_hour ?? 15));
+      setColdSenderLimit(String(settingsRes.s2s_cold_intro_sender_limit_per_hour ?? 4));
+      setMaxPendingOrigin(String(settingsRes.max_pending_inbound_requests_per_origin ?? 25));
+      setSpamThreshold(String(settingsRes.spam_circuit_breaker_unique_users ?? 3));
+      setSpamCooldownDays(String(settingsRes.spam_circuit_breaker_cooldown_days ?? 7));
+      setPosture(
+        deriveFederationPosture({
+          federation_enabled: nextEnabled,
+          dm_federation_policy: nextPolicy,
+        }),
+      );
       setPeers(Array.isArray(peersRes) ? (peersRes as PeerRow[]) : []);
       setRules(Array.isArray(rulesRes) ? (rulesRes as DomainRuleRow[]) : []);
+      setSpamSignals(Array.isArray(spamRes) ? (spamRes as SpamSignalRow[]) : []);
       setOutbox(Array.isArray(outboxRes) ? (outboxRes as OutboxRow[]) : []);
     } catch (err) {
       setError(formatAdminError(err));
@@ -180,17 +243,45 @@ export function AdminFederationTab({ client, channels, onConfirm, onToast }: Adm
     };
   }, [client, selectedChannelId]);
 
+  const handleSelectPosture = (next: FederationPostureId) => {
+    const preset = postureToSettingsPatch(next);
+    setPosture(next);
+    setFedEnabled(preset.federation_enabled);
+    setDmPolicy(preset.dm_federation_policy);
+    setAllowContactCardDms(preset.allow_contact_card_dms);
+    setDefaultDiscoverability(preset.default_federation_discoverability);
+  };
+
   const handleSaveSettings = async (e: Event) => {
     e.preventDefault();
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      await client.updateAdminFederationSettings({
+      const parsedBits = Number(introPowBits) || 0;
+      const updated = await client.updateAdminFederationSettings({
         federation_enabled: fedEnabled,
         dm_federation_policy: dmPolicy,
         allow_contact_card_dms: allowContactCardDms,
+        default_federation_discoverability: defaultDiscoverability,
+        allow_nexus_domain_fallback: allowNexusFallback,
+        min_constellation_domain_age_hours: Math.max(0, Math.min(720, Number(minDomainAgeHours) || 0)),
+        s2s_intro_pow_difficulty_bits: parsedBits === 0 ? 0 : Math.max(16, Math.min(24, parsedBits)),
+        s2s_intro_pow_mode: introPowMode,
+        s2s_cold_intro_origin_limit_per_hour: Math.max(1, Math.min(1000, Number(coldOriginLimit) || 15)),
+        s2s_cold_intro_sender_limit_per_hour: Math.max(1, Math.min(200, Number(coldSenderLimit) || 4)),
+        max_pending_inbound_requests_per_origin: Math.max(1, Math.min(1000, Number(maxPendingOrigin) || 25)),
+        spam_circuit_breaker_unique_users: Math.max(0, Math.min(100, Number(spamThreshold) || 0)),
+        spam_circuit_breaker_cooldown_days: Math.max(1, Math.min(365, Number(spamCooldownDays) || 7)),
       });
+      if (updated && typeof updated === "object") {
+        setPosture(
+          deriveFederationPosture({
+            federation_enabled: Boolean(updated.federation_enabled ?? fedEnabled),
+            dm_federation_policy: String(updated.dm_federation_policy ?? dmPolicy),
+          }),
+        );
+      }
       const msg = "Federation policy saved.";
       setNotice(msg);
       onToast?.(msg);
@@ -426,8 +517,8 @@ export function AdminFederationTab({ client, channels, onConfirm, onToast }: Adm
       {notice && <AdminBanner kind="success" message={notice} onDismiss={() => setNotice(null)} />}
 
       <AdminSection
-        title="Federation Policy"
-        subtitle="Control whether this server connects with other Campfire communities."
+        title="Federation Posture"
+        subtitle="Choose how this server accepts new cross-server introductions. Existing mutual friends keep persistent pair leases across policy changes."
         action={
           <button type="button" className="btn sm" onClick={() => void loadAll()} disabled={loading}>
             Refresh
@@ -435,43 +526,239 @@ export function AdminFederationTab({ client, channels, onConfirm, onToast }: Adm
         }
       >
         <form onSubmit={handleSaveSettings} style={inlineListStyle}>
-          <div style={{ display: "flex", gap: "16px", alignItems: "center", flexWrap: "wrap" }}>
-            <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.9em" }}>
-              <input
-                type="checkbox"
-                checked={fedEnabled}
-                onChange={(e) => setFedEnabled((e.target as HTMLInputElement).checked)}
-              />
-              Enable server-to-server federation
-            </label>
-            <div className="field" style={{ minWidth: "220px" }}>
-              <label className="field-label" htmlFor="fed-dm-policy">
-                Direct message policy
-              </label>
-              <select
-                id="fed-dm-policy"
-                value={dmPolicy}
-                onChange={(e) => setDmPolicy((e.target as HTMLSelectElement).value)}
-              >
-                <option value="local_only">Disabled (local members only)</option>
-                <option value="peered_only">Approved peers only</option>
-                <option value="constellation">Constellation mesh &amp; approved peers</option>
-                <option value="open">Open to any verified server</option>
-              </select>
+          <div
+            role="radiogroup"
+            aria-label="Server federation posture"
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+              gap: "10px",
+            }}
+          >
+            {FEDERATION_POSTURES.map((opt) => {
+              const active = posture === opt.id;
+              return (
+                <label
+                  key={opt.id}
+                  className={active ? "card active" : "card"}
+                  style={{
+                    display: "grid",
+                    gap: "4px",
+                    padding: "10px 12px",
+                    cursor: "pointer",
+                    borderWidth: "1px",
+                    borderStyle: "solid",
+                    borderColor: active ? "var(--cf-accent, var(--accent))" : "var(--cf-border, var(--border))",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                    <input
+                      type="radio"
+                      name="federation-posture"
+                      value={opt.id}
+                      checked={active}
+                      onChange={() => handleSelectPosture(opt.id)}
+                    />
+                    <strong style={{ fontSize: "0.9em" }}>{opt.label}</strong>
+                    {opt.badge && (
+                      <span className="pill" style={{ fontSize: "0.7em" }}>
+                        {opt.badge}
+                      </span>
+                    )}
+                  </div>
+                  <span className="muted" style={{ fontSize: "0.78em", lineHeight: 1.35 }}>
+                    {opt.description}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+
+          <details style={{ marginTop: "6px" }}>
+            <summary style={{ cursor: "pointer", fontSize: "0.86em", fontWeight: 600 }}>
+              Advanced Policy Overrides
+            </summary>
+            <div style={{ display: "grid", gap: "10px", paddingTop: "10px" }}>
+              <div style={{ display: "flex", gap: "16px", alignItems: "center", flexWrap: "wrap" }}>
+                <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.9em" }}>
+                  <input
+                    type="checkbox"
+                    checked={fedEnabled}
+                    onChange={(e) => {
+                      const next = (e.target as HTMLInputElement).checked;
+                      setFedEnabled(next);
+                      setPosture(
+                        deriveFederationPosture({
+                          federation_enabled: next,
+                          dm_federation_policy: dmPolicy,
+                        }),
+                      );
+                    }}
+                  />
+                  Enable server-to-server federation
+                </label>
+                <div className="field" style={{ minWidth: "220px" }}>
+                  <label className="field-label" htmlFor="fed-dm-policy">
+                    Direct message policy
+                  </label>
+                  <select
+                    id="fed-dm-policy"
+                    value={dmPolicy}
+                    onChange={(e) => {
+                      const next = (e.target as HTMLSelectElement).value;
+                      setDmPolicy(next);
+                      setPosture(
+                        deriveFederationPosture({
+                          federation_enabled: fedEnabled,
+                          dm_federation_policy: next,
+                        }),
+                      );
+                    }}
+                  >
+                    <option value="local_only">Disabled (local members only)</option>
+                    <option value="peered_only">Approved peers only</option>
+                    <option value="constellation">Constellation mesh &amp; approved peers</option>
+                    <option value="open">Open to any verified server</option>
+                  </select>
+                </div>
+                <div className="field" style={{ minWidth: "220px" }}>
+                  <label className="field-label" htmlFor="fed-default-disc">
+                    Server discoverability ceiling
+                  </label>
+                  <select
+                    id="fed-default-disc"
+                    value={defaultDiscoverability}
+                    onChange={(e) =>
+                      setDefaultDiscoverability(
+                        (e.target as HTMLSelectElement).value as
+                          | "leases_only"
+                          | "constellation"
+                          | "anyone",
+                      )
+                    }
+                  >
+                    <option value="leases_only">Leases &amp; peers only</option>
+                    <option value="constellation">Constellation hubs</option>
+                    <option value="anyone">Anyone (open)</option>
+                  </select>
+                </div>
+              </div>
+              <div style={{ display: "grid", gap: "2px" }}>
+                <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.86em" }}>
+                  <input
+                    type="checkbox"
+                    checked={allowContactCardDms}
+                    onChange={(e) => setAllowContactCardDms((e.target as HTMLInputElement).checked)}
+                  />
+                  Allow PQ Contact Card introductions
+                </label>
+                <span className="muted" style={{ fontSize: "0.78em" }}>
+                  Automatically enabled under Constellation and Open postures. Required only when
+                  using Approved peers only with single-use Contact Card links.
+                </span>
+              </div>
+              <div style={{ display: "grid", gap: "2px" }}>
+                <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.86em" }}>
+                  <input
+                    type="checkbox"
+                    checked={allowNexusFallback}
+                    onChange={(e) => setAllowNexusFallback((e.target as HTMLInputElement).checked)}
+                  />
+                  Allow Nexus /resolve fallback for DNS domains
+                </label>
+                <span className="muted" style={{ fontSize: "0.78em" }}>
+                  Off by default to prevent leaking failed domain lookups to Constellation hubs.
+                  Community ID migrations always resolve via Nexus regardless of this toggle.
+                </span>
+              </div>
+              <div className="settings-grid" style={{ marginTop: "6px" }}>
+                <label className="field">
+                  <span className="field-label">Min Constellation domain age (hours)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={720}
+                    value={minDomainAgeHours}
+                    onInput={(e) => setMinDomainAgeHours((e.target as HTMLInputElement).value)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">Intro PoW difficulty (0 or 16–24 bits)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={24}
+                    value={introPowBits}
+                    onInput={(e) => setIntroPowBits((e.target as HTMLInputElement).value)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">Intro PoW mode</span>
+                  <select
+                    value={introPowMode}
+                    onChange={(e) =>
+                      setIntroPowMode((e.target as HTMLSelectElement).value === "auto" ? "auto" : "fixed")
+                    }
+                  >
+                    <option value="fixed">Fixed</option>
+                    <option value="auto">Auto (under high load)</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span className="field-label">Cold intros / origin / hour</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000}
+                    value={coldOriginLimit}
+                    onInput={(e) => setColdOriginLimit((e.target as HTMLInputElement).value)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">Cold intros / sender / hour</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={coldSenderLimit}
+                    onInput={(e) => setColdSenderLimit((e.target as HTMLInputElement).value)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">Max pending inbound / origin</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000}
+                    value={maxPendingOrigin}
+                    onInput={(e) => setMaxPendingOrigin((e.target as HTMLInputElement).value)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">Spam circuit breaker (unique users / 24h)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={spamThreshold}
+                    onInput={(e) => setSpamThreshold((e.target as HTMLInputElement).value)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">Circuit breaker cooldown (days)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={365}
+                    value={spamCooldownDays}
+                    onInput={(e) => setSpamCooldownDays((e.target as HTMLInputElement).value)}
+                  />
+                </label>
+              </div>
             </div>
-            <div style={{ display: "grid", gap: "2px" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.86em" }}>
-                <input
-                  type="checkbox"
-                  checked={allowContactCardDms}
-                  onChange={(e) => setAllowContactCardDms((e.target as HTMLInputElement).checked)}
-                />
-                Allow zero-supernode PQ Contact Card DMs
-              </label>
-              <span className="muted" style={{ fontSize: "0.78em" }}>
-                Lets redeemed PQ Contact Card intro tokens create pair-scoped DM leases without any Constellation supernode.
-              </span>
-            </div>
+          </details>
+
+          <div style={{ display: "flex", justifyContent: "flex-end" }}>
             <button type="submit" className="btn primary sm" disabled={busy}>
               Save policy
             </button>
@@ -678,9 +965,67 @@ export function AdminFederationTab({ client, channels, onConfirm, onToast }: Adm
                   </span>{" "}
                   <strong>{r.domain}</strong>
                   {r.reason && <span className="muted"> — {r.reason}</span>}
+                  {r.expires_at && (
+                    <span className="muted" style={{ fontSize: "0.78em" }}>
+                      {" "}· expires {formatDateTime(r.expires_at)}
+                    </span>
+                  )}
                 </div>
                 <button type="button" className="btn danger sm" onClick={() => void handleDeleteRule(r.domain)}>
                   Delete
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </AdminSection>
+
+      <AdminSection
+        title="Flagged Spam Domains"
+        subtitle="Domains flagged via 1-click Block & Flag Spam. Submit abuse reports directly to the issuing Nexus hub."
+      >
+        {spamSignals.length === 0 ? (
+          <AdminEmptyState text="No domains have been flagged for spam." />
+        ) : (
+          <div style={inlineListStyle}>
+            {spamSignals.map((sig) => (
+              <div key={sig.origin_domain} style={tableRowStyle}>
+                <div style={{ flex: 1, minWidth: "200px" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                    <strong>{sig.origin_domain}</strong>
+                    <span className={`trust-pill ${sig.is_blocked ? "danger" : "warning"}`}>
+                      {sig.is_blocked ? "Auto-blocked" : `${sig.unique_reporters_24h} flags (24h)`}
+                    </span>
+                  </div>
+                  <div className="muted" style={{ fontSize: "0.79em" }}>
+                    {sig.total_signals} total flag(s)
+                    {sig.issuer_nexus_url ? ` · Nexus: ${sig.issuer_nexus_url}` : ""}
+                    {sig.block_expires_at ? ` · Cooldown until ${formatDateTime(sig.block_expires_at)}` : ""}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn sm danger"
+                  disabled={busy}
+                  onClick={() => {
+                    setBusy(true);
+                    setError(null);
+                    setNotice(null);
+                    void client
+                      .reportSpamDomainToNexus(sig.origin_domain, {
+                        reason: "spam",
+                        nexus_url: sig.issuer_nexus_url ?? undefined,
+                      })
+                      .then((res) => {
+                        const msg = `Submitted abuse report for ${sig.origin_domain} to ${res.nexus_url ?? "Nexus"}.`;
+                        setNotice(msg);
+                        onToast?.(msg);
+                      })
+                      .catch((err) => setError(formatAdminError(err)))
+                      .finally(() => setBusy(false));
+                  }}
+                >
+                  Submit Abuse Report to Issuing Nexus
                 </button>
               </div>
             ))}

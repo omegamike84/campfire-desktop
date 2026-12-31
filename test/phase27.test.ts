@@ -15,7 +15,9 @@ import {
   type LoopbackAudioContext,
   type LoopbackWorkletNode,
   type NativeAudioEngineStatusDto,
+  type NativeAudioEventDto,
 } from "../src/services/nativeMediaBridge.ts";
+import { LiveKitJsMediaTransport } from "../src/services/mediaTransport.ts";
 import { DEFAULT_PREFERENCES } from "../src/types.ts";
 
 function buildCfapFrame(
@@ -342,4 +344,217 @@ test("selectAudioTransportBackend defaults safely to livekit-js and respects opt
     selectAudioTransportBackend({ preferNativeAudio: true, hasVideo: false }, readyStatus),
     "native-audio",
   );
+});
+
+test("Desktop LiveKitJsMediaTransport routes audio-only calls through native engine and hands off on camera", async () => {
+  const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  let channelRef: { onmessage: (msg: NativeAudioEventDto) => void } | null = null;
+  let lkLoadedCount = 0;
+  let jsConnectOpts: Record<string, unknown> | null = null;
+
+  const readyStatus: NativeAudioEngineStatusDto = {
+    ready_for_calls: true,
+    sframe_supported: true,
+    direct_ptt_gate: true,
+    dsp_supported: true,
+    transport_backend: "livekit-rust-sframe-v1",
+    audio_backend: "pipewire",
+    detected_libraries: [],
+    notes: [],
+  };
+
+  const transport = new LiveKitJsMediaTransport({
+    invokeFn: async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+      calls.push({ cmd, args });
+      if (cmd === "media_native_audio_connect") {
+        return {
+          connected: true,
+          e2ee_enabled: true,
+          mic_enabled: true,
+          local_identity: "alice",
+          local_name: "Alice",
+          backend: "livekit-rust-sframe-v1",
+          session_id: "sess-1",
+          warnings: [],
+        } as T;
+      }
+      return undefined as T;
+    },
+    createChannel: <T>() => {
+      const ch = { onmessage: (_msg: T) => {} };
+      channelRef = ch as unknown as { onmessage: (msg: NativeAudioEventDto) => void };
+      return ch;
+    },
+    getNativeAudioStatus: async () => readyStatus,
+    createWorker: () => ({ addEventListener() {}, terminate() {} }) as unknown as Worker,
+    lkLoader: async () => {
+      lkLoadedCount += 1;
+      return {
+        isE2EESupported: () => true,
+        ExternalE2EEKeyProvider: class {
+          async setKey() {}
+        },
+        Room: class {
+          localParticipant = {
+            identity: "alice",
+            name: "Alice",
+            trackPublications: new Map(),
+            async setMicrophoneEnabled() {},
+            async setCameraEnabled() {},
+            async publishTrack() {},
+            async unpublishTrack() {},
+          };
+          remoteParticipants = new Map();
+          on() {}
+          async setE2EEEnabled() {}
+          async connect(url: string, _tok: string, opts?: Record<string, unknown>) {
+            jsConnectOpts = { url, ...(opts ?? {}) };
+          }
+          async disconnect() {}
+          async switchActiveDevice() {}
+        },
+        RoomEvent: {
+          ParticipantConnected: "pc",
+          ParticipantDisconnected: "pd",
+          TrackSubscribed: "ts",
+          TrackUnsubscribed: "tu",
+          Disconnected: "disc",
+        },
+      };
+    },
+    audioOutputOps: {
+      listOutputs: async () => [],
+      applyOutput: async () => {},
+    },
+  });
+
+  const mek = new Uint8Array(32).fill(0x42);
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Hearth",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://lk.example.org/rtc",
+    token: "header.payload.signature",
+    mek,
+    startWithVideo: false,
+    preferNativeAudio: true,
+    relayOnly: true,
+    relayIceServers: [{ urls: ["stun:stun.example.org:3478", "turn:turn.example.org:3478"], username: "u", credential: "p" }],
+  });
+
+  assert.equal(lkLoadedCount, 0, "native audio must bypass WebView livekit-client");
+  assert.equal(transport.isNativeAudioActive(), true);
+  assert.equal(transport.getState().status, "connected");
+  assert.equal(transport.getState().e2eeActive, true);
+  assert.equal(mek.every((b) => b === 0), true, "caller MEK should be zeroized");
+
+  const connectCall = calls.find((c) => c.cmd === "media_native_audio_connect");
+  assert.ok(connectCall);
+  const relayList = (connectCall.args?.params as { relay_ice_servers: Array<{ urls: string[] }> }).relay_ice_servers;
+  assert.deepEqual(relayList.map((r) => r.urls), [["turn:turn.example.org:3478"]]);
+
+  // Process channel events
+  assert.ok(channelRef);
+  channelRef!.onmessage({
+    type: "participant_snapshot",
+    participants: [
+      { identity: "alice", name: "Alice", is_local: true, muted: false, speaking: false, has_video: false, has_screen_share: false },
+      { identity: "bob", name: "Bob", is_local: false, muted: false, speaking: false, has_video: false, has_screen_share: false },
+    ],
+  });
+  assert.equal(transport.getState().participants.length, 2);
+
+  channelRef!.onmessage({ type: "active_speakers", identities: ["bob"] });
+  assert.equal(transport.getSpeakingIds().has("bob"), true);
+
+  channelRef!.onmessage({ type: "mic_state", enabled: false, speaking: false });
+  assert.equal(transport.getState().micEnabled, false);
+
+  // Route controls to native commands
+  await transport.setMicEnabled(true);
+  transport.setDeafened(true);
+  transport.setParticipantVolume("bob", 1.5);
+  transport.setParticipantMuted("bob", true);
+  await transport.switchInputDevice("mic-1", "USB Mic");
+  await transport.switchOutputDevice("spk-1", "Headphones");
+  const rotatedMek = new Uint8Array(32).fill(0x99);
+  await transport.updateSFrameKey(rotatedMek);
+  assert.equal(rotatedMek.every((b) => b === 0), true);
+
+  // Verify PTT sync updates UI state without sending media_native_audio_set_mic
+  const setMicCountBeforePtt = calls.filter((c) => c.cmd === "media_native_audio_set_mic").length;
+  transport.syncNativePttPressed(false);
+  assert.equal(transport.getState().micEnabled, false);
+  assert.equal(
+    calls.filter((c) => c.cmd === "media_native_audio_set_mic").length,
+    setMicCountBeforePtt,
+  );
+
+  for (const expectedCmd of [
+    "media_native_audio_set_mic",
+    "media_native_audio_set_deafened",
+    "media_native_audio_set_participant_gain",
+    "media_native_audio_set_input_device",
+    "media_native_audio_set_output_device",
+    "media_native_audio_update_sframe_key",
+  ]) {
+    assert.ok(calls.some((c) => c.cmd === expectedCmd), `missing IPC call ${expectedCmd}`);
+  }
+
+  // Enabling camera hands off cleanly from native audio to WebView JS livekit-client.
+  await transport.setCamEnabled(true);
+  assert.equal(transport.isNativeAudioActive(), false);
+  assert.equal(lkLoadedCount, 1);
+  assert.ok(jsConnectOpts);
+  assert.ok(calls.some((c) => c.cmd === "media_native_audio_disconnect"));
+
+  await transport.disconnect();
+});
+
+test("Desktop LiveKitJsMediaTransport fails closed when relayOnly has no TURN server in native-audio mode", async () => {
+  let connectInvoked = false;
+  const readyStatus: NativeAudioEngineStatusDto = {
+    ready_for_calls: true,
+    sframe_supported: true,
+    direct_ptt_gate: true,
+    dsp_supported: true,
+    transport_backend: "livekit-rust-sframe-v1",
+    audio_backend: "pipewire",
+    detected_libraries: [],
+    notes: [],
+  };
+  const transport = new LiveKitJsMediaTransport({
+    invokeFn: async <T>(cmd: string): Promise<T> => {
+      if (cmd === "media_native_audio_connect") connectInvoked = true;
+      return undefined as T;
+    },
+    getNativeAudioStatus: async () => readyStatus,
+    lkLoader: async () => {
+      throw new Error("lkLoader must not be called");
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      transport.connect({
+        mode: "dm_call",
+        accountKey: "acc1",
+        channelId: "dm1",
+        dmId: "dm1",
+        callId: "c1",
+        title: "Bob",
+        serverUrl: "https://example.org",
+        livekitUrl: "wss://lk.example.org/rtc",
+        token: "header.payload.signature",
+        mek: new Uint8Array(32).fill(7),
+        startWithVideo: false,
+        preferNativeAudio: true,
+        relayOnly: true,
+        relayIceServers: [{ urls: ["stun:stun.example.org:3478"] }],
+      }),
+    /TURN\/TURNS/,
+  );
+  assert.equal(connectInvoked, false);
 });

@@ -2,7 +2,7 @@
 
 Open-source (`Apache-2.0`), full 3-pane multi-account native desktop client for **Campfire**. Built with **Tauri v2**, **Preact**, **Pure-Rust Post-Quantum Cryptography (`campfire-tauri-core`)**, and **`@campfire/sdk/browser`**.
 
-- **Current Milestone:** Phase 20 Complete (PQXDH Handshake, Zero-RAM Streaming IPC, Multi-Hub Constellation Admin UI, and Zero-IP-Disclosure Relayed Calls)
+- **Current Milestone:** Phase 30 Complete (Unified Desktop + Toggleable Pager Mode, Single `desktop.db` Vault, Enriched Scoped Pop-Outs, and `campfire-pager` Retirement)
 - **Protocol:** `campfire-server/PROTOCOL.md` v0.25
 - **PQC Suite:** `mlkem768-mldsa65-aes256gcm-v1`
 
@@ -16,11 +16,12 @@ End users require zero `liboqs`, OpenSSL 3.5+, Godot, Python, or Node.js runtime
 - **Opaque Key Handles (V2 Security Boundary):** Stores private keys only in Rust memory (`KeyHandleRegistry` / `CFKHv1` opaque handles). The WebView JavaScript layer never receives raw private key bytes.
 - **Zero-RAM Disk-Streamed Transfers:** Picks, hashes (`fs_hash_approved_file_sha384`), reads (`fs_read_approved_chunk`), uploads (`pickFileForUpload` -> `sendFileDirectFromToken`), and downloads encrypted attachments straight from disk through `fs_stream` without loading large files into RAM.
 - **Multi-Account Encrypted Vault:** Seals account credentials in bundled SQLite (`rusqlite/bundled`) and the OS keychain (`libsecret`, Windows Credential Manager, or macOS Keychain).
-- **Full 3-Pane Messaging and Media:** Supports multi-server rails, virtualized feeds, `OffscreenCanvas` popout windows, Hearth Sparks, Traces, Booths, Tabletop OS `.cfcart` cartridges, LiveKit SFrame voice/video, and screen sharing.
+- **Full 3-Pane Messaging, Pager Mode, and Media:** Supports multi-server rails, a 1-click toggleable **Pager Mode** (`Ctrl+Shift+P` / `Cmd+Shift+P`, system tray toggle, or `--pager` startup flag) that shrinks the main window to a compact buddy list (`min 360×480`, default `400×640`) with zero dropped WebSockets or calls, virtualized feeds, enriched Rust-scoped pop-out chat windows (calls, replies, edits, deletes, custom emojis, encrypted attachments, and P2P transfers), Hearth Sparks, Traces, Booths, Tabletop OS `.cfcart` cartridges, LiveKit SFrame voice/video, and screen sharing.
+- **Unified Single Vault (`desktop.db`):** Consolidates the retired standalone `campfire-pager` into `campfire-desktop` so users maintain a single `desktop.db` vault, `device_id`, and `PQXDH + SPQR` ratchet store across both Desktop and Pager views.
 - **Post-Quantum DMs and Privacy:** Supports two-sided `PQXDH + SPQR` 1:1 ratchets, `PQ-TreeKEM v2` group channels, Deniable DMs, Delete-on-Delivery, Reachability policies, and PQ Contact Cards.
 - **Constellation Hubs and Relayed Calls:** Includes an Owner/Admin Federation and Multi-Nexus Constellation UI (up to 5 hubs) and supports zero-IP-disclosure relayed 1:1 federated calls with TURN-only `rtcConfig`.
 - **Verified Auto-Updater:** Downloads release archives in Rust and verifies SHA-256 checksums and Hybrid PQ signatures (`updater_download_and_verify_release`) before installation.
-- **9 Built-In Themes + System (Auto):** Matches `campfire-client`, `campfire-web`, and `campfire-pager` semantic tokens with custom theme JSON import and export.
+- **9 Built-In Themes + System (Auto):** Matches `campfire-client` and `campfire-web` semantic tokens (including compact **Pager Dark** / **Pager Light** themes) with custom theme JSON import and export.
 
 ---
 
@@ -82,6 +83,12 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 
 ```bash
 npm run tauri dev
+```
+
+To launch directly in compact buddy-list **Pager Mode**:
+
+```bash
+campfire-desktop --pager
 ```
 
 Run the automated startup smoke check:
