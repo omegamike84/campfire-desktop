@@ -64,6 +64,7 @@ fn main() {
         .manage(AutostartState::new(AutostartConfig::desktop()))
         .manage(HotkeyState::default())
         .manage(media::NativeMediaState::default())
+        .manage(audio::AudioOutputRouterState::default())
         .manage(TrayState::default())
         .manage(windows::WindowLayoutState::default())
         .manage(campfire_tauri_core::store::PopoutScopeState::default())
@@ -134,6 +135,10 @@ fn main() {
                     .app_handle()
                     .state::<media::NativeMediaState>()
                     .stop_all();
+                window
+                    .app_handle()
+                    .state::<audio::AudioOutputRouterState>()
+                    .stop();
                 window.app_handle().state::<P2pStreamState>().clear_all();
                 window
                     .app_handle()
@@ -154,6 +159,10 @@ fn main() {
                         .app_handle()
                         .state::<media::NativeMediaState>()
                         .stop_all();
+                    window
+                        .app_handle()
+                        .state::<audio::AudioOutputRouterState>()
+                        .stop();
                 }
             } else if matches!(event, WindowEvent::Focused(true)) {
                 let _ = window.app_handle().emit_to("main", "main-window-visibility", true);

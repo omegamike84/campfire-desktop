@@ -118,8 +118,29 @@ export function PopoutApp() {
       let bc: BroadcastChannel | null = null;
       let frameSeq = 0;
       let lastDrawnSeq = 0;
+      const postVisibility = (focused: boolean) => {
+        try {
+          bc?.postMessage({
+            type: "popout-visibility",
+            accountKey,
+            channelId,
+            streamerIdentity,
+            focused,
+          });
+        } catch {
+          // ignore
+        }
+      };
+      const onFocus = () => postVisibility(document.visibilityState === "visible");
+      const onBlur = () => postVisibility(false);
+      const onVisibilityChange = () =>
+        postVisibility(document.visibilityState === "visible" && document.hasFocus());
       if (typeof BroadcastChannel !== "undefined") {
         bc = new BroadcastChannel(STREAM_POPOUT_CHANNEL);
+        postVisibility(document.visibilityState === "visible" && document.hasFocus());
+        window.addEventListener("focus", onFocus);
+        window.addEventListener("blur", onBlur);
+        document.addEventListener("visibilitychange", onVisibilityChange);
         bc.onmessage = (ev: MessageEvent<StreamBroadcastFrame>) => {
           const msg = ev.data;
           if (!msg || msg.type !== "frame") return;
@@ -208,6 +229,10 @@ export function PopoutApp() {
       });
       return () => {
         cancelled = true;
+        window.removeEventListener("focus", onFocus);
+        window.removeEventListener("blur", onBlur);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+        postVisibility(false);
         try {
           bc?.postMessage({
             type: "stream_popout_closed",

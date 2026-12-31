@@ -1749,6 +1749,7 @@ test("MediaTransport passes singlePeerConnection: false, preserves real connect 
   assert.deepEqual(capturedOpts?.publishDefaults, {
     simulcast: false,
     backupCodec: false,
+    videoCodec: "vp8",
     dtx: false,
     red: false,
   });
@@ -1837,6 +1838,7 @@ test("LiveKitJsMediaTransport keeps local videoTrack across transient reconnecti
   assert.deepEqual(capturedOpts?.publishDefaults, {
     simulcast: false,
     backupCodec: false,
+    videoCodec: "vp8",
     dtx: false,
     red: false,
   });

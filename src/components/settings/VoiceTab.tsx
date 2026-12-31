@@ -527,33 +527,53 @@ export function VoiceTab({
         )}
 
         {nativeCaps && (
-          <div
-            className="row-start"
-            style={{ gap: "8px", fontSize: "0.78em", flexWrap: "wrap" }}
-            aria-label="Native media bridge capabilities"
-          >
-            <span className="muted" style={{ fontWeight: 600 }}>
-              Native Media Bridge:
-            </span>
-            <span
-              className={`trust-pill ${nativeCaps.native_livekit_available ? "verified" : "archived"}`}
-              title={
-                nativeCaps.native_livekit_available
-                  ? (nativeCaps.native_livekit_path ?? "Native LiveKit FFI loaded")
-                  : (nativeCaps.native_livekit_error ?? "Using WebRTC JS fallback")
-              }
+          <div className="stack" style={{ gap: "6px" }}>
+            <div
+              className="row-start"
+              style={{ gap: "8px", fontSize: "0.78em", flexWrap: "wrap" }}
+              aria-label="Native media bridge capabilities"
             >
-              {nativeCaps.native_livekit_available ? "LiveKit FFI Ready" : "LiveKit FFI Unavailable"}
-            </span>
-            <span className="nav-tag">
-              App Audio:{" "}
-              {nativeCaps.app_audio_loopback_supported
-                ? nativeCaps.app_audio_backend || "Supported"
-                : "Unavailable"}
-            </span>
-            <span className="nav-tag">
-              Capture: {nativeCaps.capture_backend || "browser"}
-            </span>
+              <span className="muted" style={{ fontWeight: 600 }}>
+                Native Media Bridge:
+              </span>
+              <span
+                className={`trust-pill ${nativeCaps.native_livekit_available ? "verified" : "archived"}`}
+                title={
+                  nativeCaps.native_livekit_available
+                    ? (nativeCaps.native_livekit_path ?? "Native LiveKit FFI loaded")
+                    : (nativeCaps.native_livekit_error ?? "Using WebRTC JS fallback")
+                }
+              >
+                {nativeCaps.native_livekit_available ? "LiveKit FFI Ready" : "LiveKit FFI Unavailable"}
+              </span>
+              <span className="nav-tag">
+                App Audio:{" "}
+                {nativeCaps.app_audio_loopback_supported
+                  ? nativeCaps.app_audio_backend || "Supported"
+                  : "Unavailable"}
+              </span>
+              <span className="nav-tag">
+                Capture: {nativeCaps.capture_backend || "browser"}
+              </span>
+              {nativeCaps.preferred_video_codec && (
+                <span className="nav-tag">
+                  Codec: {nativeCaps.preferred_video_codec.toUpperCase()}
+                </span>
+              )}
+            </div>
+            {nativeCaps.capture_diagnostics && nativeCaps.capture_diagnostics.length > 0 && (
+              <div
+                className="stack"
+                style={{ gap: "4px", fontSize: "0.76em" }}
+                aria-label="Capture stack diagnostics"
+              >
+                {nativeCaps.capture_diagnostics.map((diag, idx) => (
+                  <div key={idx} className="muted" style={{ color: "var(--warning, var(--text-muted))" }}>
+                    • {diag}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>

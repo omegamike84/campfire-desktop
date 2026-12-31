@@ -62,10 +62,20 @@ interface MediaStageProps {
   onCloseStage?: () => void;
 }
 
-const STREAM_POPOUT_CHANNEL = "campfire-desktop-stream-popout-v1";
-const STREAM_POPOUT_MAX_WIDTH = 960;
-const STREAM_POPOUT_MAX_BYTES = 512 * 1024;
-const STREAM_POPOUT_INTERVAL_MS = 50; // 20 FPS async non-overlapping capture
+import {
+  STREAM_POPOUT_CHANNEL,
+  STREAM_POPOUT_FOCUSED_INTERVAL_MS,
+  STREAM_POPOUT_MAX_BYTES,
+  STREAM_POPOUT_MAX_WIDTH,
+  STREAM_POPOUT_UNFOCUSED_INTERVAL_MS,
+  computeStreamPopoutIntervalMs,
+} from "../utils/streamPopout";
+
+export {
+  STREAM_POPOUT_FOCUSED_INTERVAL_MS,
+  STREAM_POPOUT_UNFOCUSED_INTERVAL_MS,
+  computeStreamPopoutIntervalMs,
+};
 
 function formatMediaStatus(status: MediaState["status"]): string {
   switch (status) {
@@ -285,7 +295,8 @@ export function MediaStage({
   const popoutStateRef = useRef(state);
   popoutStateRef.current = state;
 
-  // Capture async non-overlapping JPEG Blobs for stream pop-outs (20 FPS over BroadcastChannel).
+  // Capture frames via requestVideoFrameCallback (fallback rAF) and encode JPEG Blobs in a
+  // dedicated OffscreenCanvas worker (with adaptive 50ms focused / 165ms unfocused throttling).
   useEffect(() => {
     if (streamPopoutIdentities.length === 0) return;
     const bc =
@@ -295,9 +306,94 @@ export function MediaStage({
     if (!bc && !onPopoutFrame) return;
 
     let cancelled = false;
-    let encoding = false;
+    const focusMap = new Map<string, boolean>();
+    const inFlight = new Map<string, boolean>();
+    const lastCaptureMs = new Map<string, number>();
+    const videoCallbacks = new Map<string, { video: HTMLVideoElement; id: number; kind: "rvfc" | "raf" }>();
+    let seqCounter = 0;
 
-    const encodeBlobAsync = async (video: HTMLVideoElement, w: number, h: number): Promise<Blob | null> => {
+    const isAnyPopoutFocused = (): boolean => {
+      if (focusMap.size === 0) return true;
+      for (const focused of focusMap.values()) {
+        if (focused) return true;
+      }
+      return false;
+    };
+
+    const deliverBlob = async (id: string, blob: Blob) => {
+      if (!blob || cancelled || blob.size > STREAM_POPOUT_MAX_BYTES) return;
+      const curState = popoutStateRef.current;
+      const tile = curState.participants.find((p) => p.identity === id && p.screenSharing);
+      if (!tile) return;
+      if (bc && curState.accountKey && curState.channelId) {
+        bc.postMessage({
+          type: "frame",
+          accountKey: curState.accountKey,
+          channelId: curState.channelId,
+          streamerIdentity: id,
+          streamerName: tile.name,
+          e2eeActive: curState.e2eeActive,
+          active: true,
+          blob,
+        });
+      } else if (onPopoutFrame) {
+        const reader = new FileReader();
+        const dataUrl = await new Promise<string | null>((resolve) => {
+          reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
+          reader.onerror = () => resolve(null);
+          reader.readAsDataURL(blob);
+        });
+        if (dataUrl && !cancelled && dataUrl.length <= STREAM_POPOUT_MAX_BYTES) {
+          onPopoutFrame(id, tile.name, dataUrl);
+        }
+      }
+    };
+
+    if (bc) {
+      bc.onmessage = (ev: MessageEvent<{ type?: string; streamerIdentity?: string; focused?: boolean }>) => {
+        const msg = ev.data;
+        if (!msg || typeof msg.type !== "string") return;
+        const key = msg.streamerIdentity || "__default__";
+        if (msg.type === "popout-visibility") {
+          focusMap.set(key, Boolean(msg.focused));
+        } else if (msg.type === "stream_popout_closed") {
+          focusMap.delete(key);
+        }
+      };
+    }
+
+    let encoderWorker: Worker | null = null;
+    if (
+      typeof Worker !== "undefined" &&
+      typeof createImageBitmap === "function" &&
+      typeof OffscreenCanvas !== "undefined"
+    ) {
+      try {
+        encoderWorker = new Worker(
+          new URL("../workers/streamPopoutEncoder.worker.ts", import.meta.url),
+          { type: "module" },
+        );
+        encoderWorker.onmessage = (ev: MessageEvent<{ seq: number; identity: string; blob: Blob | null }>) => {
+          const { identity, blob } = ev.data ?? {};
+          if (identity) inFlight.set(identity, false);
+          if (!blob || !identity || cancelled) return;
+          void deliverBlob(identity, blob);
+        };
+        encoderWorker.onerror = () => {
+          inFlight.clear();
+          try {
+            encoderWorker?.terminate();
+          } catch {
+            // ignore
+          }
+          encoderWorker = null;
+        };
+      } catch {
+        encoderWorker = null;
+      }
+    }
+
+    const encodeBlobFallbackAsync = async (video: HTMLVideoElement, w: number, h: number): Promise<Blob | null> => {
       if (typeof OffscreenCanvas !== "undefined") {
         let off = offscreenRef.current;
         if (!off || off.width !== w || off.height !== h) {
@@ -324,58 +420,109 @@ export function MediaStage({
       );
     };
 
-    const timer = window.setInterval(() => {
-      if (encoding || cancelled) return;
-      encoding = true;
-      void (async () => {
-        try {
-          const curState = popoutStateRef.current;
-          for (const id of streamPopoutIdentities) {
-            if (cancelled) break;
-            const video = screenVideosRef.current.get(id);
-            const tile = curState.participants.find((p) => p.identity === id && p.screenSharing);
-            if (!video || !tile || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
-              continue;
+    const captureIdentityFrame = (id: string) => {
+      if (cancelled || inFlight.get(id)) return;
+      const now = performance.now();
+      const intervalMs = computeStreamPopoutIntervalMs(isAnyPopoutFocused());
+      const prev = lastCaptureMs.get(id) ?? 0;
+      if (now - prev < intervalMs) return;
+
+      const curState = popoutStateRef.current;
+      const video = screenVideosRef.current.get(id);
+      const tile = curState.participants.find((p) => p.identity === id && p.screenSharing);
+      if (!video || !tile || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+        return;
+      }
+      const scale = Math.min(1, STREAM_POPOUT_MAX_WIDTH / video.videoWidth);
+      const w = Math.max(1, Math.round(video.videoWidth * scale));
+      const h = Math.max(1, Math.round(video.videoHeight * scale));
+      lastCaptureMs.set(id, now);
+      inFlight.set(id, true);
+
+      if (encoderWorker && typeof createImageBitmap === "function") {
+        void createImageBitmap(video)
+          .then((bitmap) => {
+            if (cancelled || !encoderWorker) {
+              bitmap.close();
+              inFlight.set(id, false);
+              return;
             }
-            const scale = Math.min(1, STREAM_POPOUT_MAX_WIDTH / video.videoWidth);
-            const w = Math.max(1, Math.round(video.videoWidth * scale));
-            const h = Math.max(1, Math.round(video.videoHeight * scale));
-            const blob = await encodeBlobAsync(video, w, h);
-            if (!blob || cancelled || blob.size > STREAM_POPOUT_MAX_BYTES) continue;
-            if (bc && curState.accountKey && curState.channelId) {
-              bc.postMessage({
-                type: "frame",
-                accountKey: curState.accountKey,
-                channelId: curState.channelId,
-                streamerIdentity: id,
-                streamerName: tile.name,
-                e2eeActive: curState.e2eeActive,
-                active: true,
-                blob,
-              });
-            } else if (onPopoutFrame) {
-              const reader = new FileReader();
-              const dataUrl = await new Promise<string | null>((resolve) => {
-                reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
-                reader.onerror = () => resolve(null);
-                reader.readAsDataURL(blob);
-              });
-              if (dataUrl && !cancelled && dataUrl.length <= STREAM_POPOUT_MAX_BYTES) {
-                onPopoutFrame(id, tile.name, dataUrl);
-              }
-            }
-          }
-        } catch {
-          // ignore transient/tainted frame error
-        } finally {
-          encoding = false;
+            const seq = ++seqCounter;
+            encoderWorker.postMessage({ seq, identity: id, bitmap, width: w, height: h, quality: 0.72 }, [bitmap]);
+          })
+          .catch(() => {
+            inFlight.set(id, false);
+          });
+      } else {
+        void encodeBlobFallbackAsync(video, w, h)
+          .then(async (blob) => {
+            if (blob) await deliverBlob(id, blob);
+          })
+          .catch(() => {})
+          .finally(() => {
+            inFlight.set(id, false);
+          });
+      }
+    };
+
+    const scheduleForIdentity = (id: string) => {
+      if (cancelled) return;
+      const video = screenVideosRef.current.get(id) as
+        | (HTMLVideoElement & {
+            requestVideoFrameCallback?: (cb: () => void) => number;
+            cancelVideoFrameCallback?: (handle: number) => void;
+          })
+        | undefined;
+      const existing = videoCallbacks.get(id);
+      if (existing) {
+        if (existing.kind === "rvfc") {
+          (existing.video as HTMLVideoElement & { cancelVideoFrameCallback?: (h: number) => void })
+            .cancelVideoFrameCallback?.(existing.id);
+        } else {
+          window.cancelAnimationFrame(existing.id);
         }
-      })();
-    }, STREAM_POPOUT_INTERVAL_MS);
+        videoCallbacks.delete(id);
+      }
+      if (video && typeof video.requestVideoFrameCallback === "function") {
+        const handle = video.requestVideoFrameCallback(() => {
+          captureIdentityFrame(id);
+          scheduleForIdentity(id);
+        });
+        videoCallbacks.set(id, { video, id: handle, kind: "rvfc" });
+      } else {
+        const handle = window.requestAnimationFrame(() => {
+          captureIdentityFrame(id);
+          scheduleForIdentity(id);
+        });
+        videoCallbacks.set(id, {
+          video: video ?? ({} as HTMLVideoElement),
+          id: handle,
+          kind: "raf",
+        });
+      }
+    };
+
+    for (const id of streamPopoutIdentities) {
+      scheduleForIdentity(id);
+    }
 
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      for (const entry of videoCallbacks.values()) {
+        if (entry.kind === "rvfc") {
+          (entry.video as HTMLVideoElement & { cancelVideoFrameCallback?: (h: number) => void })
+            .cancelVideoFrameCallback?.(entry.id);
+        } else {
+          window.cancelAnimationFrame(entry.id);
+        }
+      }
+      videoCallbacks.clear();
+      try {
+        encoderWorker?.terminate();
+      } catch {
+        // ignore
+      }
+      encoderWorker = null;
       bc?.close();
     };
   }, [onPopoutFrame, streamPopoutIdentities]);
@@ -474,6 +621,38 @@ export function MediaStage({
             >
               <IconPopout size={13} />
             </button>
+            {typeof document !== "undefined" &&
+              Boolean((document as Document & { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled) && (
+                <button
+                  type="button"
+                  className="media-tile-btn"
+                  aria-label={`Picture-in-Picture ${tile.name}'s stream`}
+                  title="Toggle native Picture-in-Picture"
+                  onClick={() => {
+                    const videoEl = screenVideosRef.current.get(tile.identity) as
+                      | (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> })
+                      | undefined;
+                    const docPip = document as Document & {
+                      pictureInPictureElement?: Element | null;
+                      exitPictureInPicture?: () => Promise<void>;
+                    };
+                    if (!videoEl) return;
+                    void (async () => {
+                      try {
+                        if (docPip.pictureInPictureElement === videoEl) {
+                          await docPip.exitPictureInPicture?.();
+                        } else {
+                          await videoEl.requestPictureInPicture?.();
+                        }
+                      } catch {
+                        // ignore unsupported or denied PiP requests
+                      }
+                    })();
+                  }}
+                >
+                  PiP
+                </button>
+              )}
             {tile.isLocal ? (
               <button
                 type="button"

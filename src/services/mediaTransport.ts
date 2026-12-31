@@ -18,6 +18,29 @@ export interface ScreenShareOptions {
   preset?: "720p30" | "1080p60";
   includeAudio?: boolean;
   appAudioTargetId?: string;
+  contentHint?: "detail" | "motion";
+}
+
+export function selectPreferredVideoCodec(
+  platform: string,
+  availableCodecs?: readonly string[],
+): "h264" | "vp8" {
+  const normPlatform = (platform || "").trim().toLowerCase();
+  const normalized = (availableCodecs ?? [])
+    .map((c) => c.trim().toLowerCase())
+    .filter((c): c is "h264" | "vp8" => c === "h264" || c === "vp8");
+  const hasList = normalized.length > 0;
+  const preferH264 = normPlatform === "windows" || normPlatform === "macos";
+  if (preferH264) {
+    if (hasList && !normalized.includes("h264") && normalized.includes("vp8")) {
+      return "vp8";
+    }
+    return "h264";
+  }
+  if (hasList && !normalized.includes("vp8") && normalized.includes("h264")) {
+    return "h264";
+  }
+  return "vp8";
 }
 
 export interface AppAudioLoopbackLike {
@@ -379,7 +402,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private screenEndedHandler: (() => void) | null = null;
   private screenStreamRegistered = false;
   private preferredOutput = "Default";
-  private outputRouteTimer: ReturnType<typeof setTimeout> | null = null;
+  private preferredVideoCodec: "h264" | "vp8" = "vp8";
   private state: MediaState = defaultState();
   private listeners = new Set<(state: MediaState) => void>();
 
@@ -526,19 +549,11 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     }
   }
 
-  private scheduleOutputRoute(labelOrId?: string): void {
+  private applyOutputRouteOnce(labelOrId?: string): void {
     const target = labelOrId ?? this.preferredOutput;
     this.applySinkId(target);
     if (!target || target === "Default") return;
     void this.audioOutputOps.applyOutput(target);
-    if (this.outputRouteTimer !== null) {
-      clearTimeout(this.outputRouteTimer);
-    }
-    this.outputRouteTimer = setTimeout(() => {
-      this.outputRouteTimer = null;
-      this.applySinkId(this.preferredOutput);
-      void this.audioOutputOps.applyOutput(this.preferredOutput);
-    }, 450);
   }
 
   private ensureSharedAudioContext(): AudioContext | null {
@@ -1113,6 +1128,8 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       }
       const platform = (await this.getPlatformFn()).toLowerCase();
       const enableModernWebRtc = platform === "windows" || platform === "macos";
+      const preferredVideoCodec = selectPreferredVideoCodec(platform);
+      this.preferredVideoCodec = preferredVideoCodec;
       const roomOpts: Record<string, unknown> = {
         // Keep adaptiveStream: false everywhere (MediaStage binds srcObject directly,
         // not remoteVideoTrack.attach(), so adaptiveStream disables remote video).
@@ -1126,6 +1143,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         publishDefaults: {
           simulcast: enableModernWebRtc,
           backupCodec: false,
+          videoCodec: preferredVideoCodec,
           dtx: enableModernWebRtc,
           red: false,
         },
@@ -1156,7 +1174,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       room.on(ev.TrackSubscribed, (track: LiveKitLikeTrack) => {
         this.syncParticipants();
         if (track?.kind === "audio" && this.preferredOutput !== "Default") {
-          this.scheduleOutputRoute(this.preferredOutput);
+          this.applySinkId(this.preferredOutput);
         }
       });
       room.on(ev.TrackUnsubscribed, () => this.syncParticipants());
@@ -1258,7 +1276,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         await applyMatch("videoinput", params.preferredDevices.video);
       }
       if (this.preferredOutput !== "Default") {
-        this.scheduleOutputRoute(this.preferredOutput);
+        this.applyOutputRouteOnce(this.preferredOutput);
       }
 
       const captureWarnings: string[] = [];
@@ -1939,12 +1957,20 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     this.screenAudioTrack = audioTrack;
     this.appAudioLoopback = newLoopback;
 
+    const contentHint = options.contentHint ?? (preset === "1080p60" ? "motion" : "detail");
+    try {
+      (videoTrack as MediaStreamTrack & { contentHint?: string }).contentHint = contentHint;
+    } catch {
+      // contentHint may be read-only in some WebViews
+    }
     const screenSource = this.lk?.Track?.Source?.ScreenShare ?? "screen_share";
     const screenAudioSource = this.lk?.Track?.Source?.ScreenShareAudio ?? "screen_share_audio";
     try {
       await this.room.localParticipant.publishTrack(videoTrack, {
         source: screenSource,
         simulcast: false,
+        videoCodec: this.preferredVideoCodec,
+        degradationPreference: "maintain-resolution",
         screenShareEncoding: {
           maxBitrate: preset === "1080p60" ? 4_500_000 : 2_500_000,
           maxFramerate: preset === "1080p60" ? 60 : 30,
@@ -2193,10 +2219,6 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private async cleanupResources(): Promise<void> {
     this.stopPreviewVideoTrack();
     this.lastLocalVideoTrack = null;
-    if (this.outputRouteTimer !== null) {
-      clearTimeout(this.outputRouteTimer);
-      this.outputRouteTimer = null;
-    }
     if (this.appAudioLoopback) {
       const lb = this.appAudioLoopback;
       this.appAudioLoopback = null;

@@ -17,6 +17,9 @@ export interface NativeMediaCapabilitiesDto {
   app_audio_backend: string;
   capture_backend: string;
   platform: string;
+  preferred_video_codec?: string;
+  available_video_codecs?: string[];
+  capture_diagnostics?: string[];
 }
 
 export interface AudioAppDto {
