@@ -668,6 +668,12 @@ export function App() {
           onSetLocalMute={(id, muted) => mediaRef.current?.setParticipantMuted(id, muted)}
           onSetScreenWatched={(id, watched) => mediaRef.current?.setScreenWatched(id, watched)}
           onSetSpotlight={(id) => mediaRef.current?.setSpotlight(id)}
+          onVisibleCameraTilesChange={(visible) =>
+            mediaRef.current?.setVisibleCameraTiles(visible)
+          }
+          subscribeSpeaking={(listener) =>
+            mediaRef.current ? mediaRef.current.onSpeakingChange(listener) : () => {}
+          }
           onPopoutStream={(tile) => {
             if (!mediaState.accountKey || !mediaState.channelId) return;
             const ak = mediaState.accountKey;

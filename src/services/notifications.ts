@@ -8,6 +8,13 @@ import type { DesktopPreferences } from "../types";
 
 export type NotifyKind = "dm" | "mention" | "channel" | "friend_request" | "call";
 
+export function shouldHideNotificationPreviews(
+  prefsHide: boolean,
+  lockState: string | boolean,
+): boolean {
+  return prefsHide || lockState === true || lockState === "locked";
+}
+
 export async function maybeNotify(
   prefs: DesktopPreferences,
   kind: NotifyKind,
@@ -30,11 +37,11 @@ export async function maybeNotify(
     }
     if (!granted) return;
 
-    const lockState = await invoke<string | boolean>("is_screen_locked").catch(() => "unknown");
-    const hidePreviews =
-      prefs.hide_notification_previews ||
-      lockState === true ||
-      lockState !== "unlocked";
+    let hidePreviews = prefs.hide_notification_previews;
+    if (!hidePreviews) {
+      const lockState = await invoke<string | boolean>("is_screen_locked").catch(() => "unknown");
+      hidePreviews = shouldHideNotificationPreviews(false, lockState);
+    }
 
     const preview = hidePreviews
       ? kind === "call"

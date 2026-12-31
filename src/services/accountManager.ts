@@ -121,11 +121,92 @@ export class AccountManager {
   private reconnectAttempts = new Map<string, number>();
   private connectedOnce = new Set<string>();
   private refreshTimers = new Map<string, number>();
+  private lastWsFrameAt = new Map<string, number>();
+  private wakeProbeTimers = new Map<string, number>();
+  private lifecycleAttached = false;
   private pingTimer: number | null = null;
   private listeners = new Set<(ev: ManagerEvent) => void>();
   private globalPresence: PresenceStatus = "online";
   private syncGlobalPresence = true;
   private disposed = false;
+
+  private readonly handleNetworkOrResume = (): void => {
+    if (this.disposed) return;
+    const probeStartedAt = Date.now();
+    for (const [accountKey, acc] of this.accounts.entries()) {
+      if (!acc.enabled || acc.connection === "auth_required") continue;
+      if (acc.connection === "reconnecting") {
+        const prev = this.reconnectTimers.get(accountKey);
+        if (prev !== undefined) {
+          window.clearTimeout(prev);
+          this.reconnectTimers.delete(accountKey);
+        }
+        void this.startAccountSession(accountKey);
+        continue;
+      }
+      if (acc.connection === "connected") {
+        try {
+          acc.client.sendWsPing();
+        } catch {
+          this.forceReconnectDeadSocket(accountKey);
+          continue;
+        }
+        const prevProbe = this.wakeProbeTimers.get(accountKey);
+        if (prevProbe !== undefined) window.clearTimeout(prevProbe);
+        const timer = window.setTimeout(() => {
+          this.wakeProbeTimers.delete(accountKey);
+          const cur = this.accounts.get(accountKey);
+          if (!cur || !cur.enabled || cur.connection !== "connected" || this.disposed) return;
+          if ((this.lastWsFrameAt.get(accountKey) ?? 0) < probeStartedAt) {
+            this.forceReconnectDeadSocket(accountKey);
+          }
+        }, 5_000);
+        this.wakeProbeTimers.set(accountKey, timer);
+      }
+    }
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") {
+      this.handleNetworkOrResume();
+    }
+  };
+
+  private attachLifecycleListeners(): void {
+    if (this.lifecycleAttached) return;
+    this.lifecycleAttached = true;
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("online", this.handleNetworkOrResume);
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    }
+  }
+
+  private detachLifecycleListeners(): void {
+    if (!this.lifecycleAttached) return;
+    this.lifecycleAttached = false;
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("online", this.handleNetworkOrResume);
+    }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    }
+  }
+
+  private forceReconnectDeadSocket(accountKey: string): void {
+    const ws = this.wsMap.get(accountKey);
+    if (ws) {
+      try {
+        ws.close(1006, "pong_timeout");
+      } catch {
+        this.wsMap.delete(accountKey);
+        this.scheduleReconnect(accountKey);
+      }
+      return;
+    }
+    this.scheduleReconnect(accountKey);
+  }
 
   onEvent(listener: (ev: ManagerEvent) => void): () => void {
     this.listeners.add(listener);
@@ -451,14 +532,21 @@ export class AccountManager {
   }
 
   private startPingLoop(): void {
+    this.attachLifecycleListeners();
     if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
     this.pingTimer = window.setInterval(() => {
-      for (const acc of this.accounts.values()) {
+      const now = Date.now();
+      for (const [accountKey, acc] of this.accounts.entries()) {
         if (acc.connection === "connected") {
+          const last = this.lastWsFrameAt.get(accountKey) ?? 0;
+          if (last > 0 && now - last > 65_000) {
+            this.forceReconnectDeadSocket(accountKey);
+            continue;
+          }
           try {
             acc.client.sendWsPing();
           } catch {
-            // socket may be closing
+            this.forceReconnectDeadSocket(accountKey);
           }
         }
       }
@@ -476,6 +564,12 @@ export class AccountManager {
       window.clearTimeout(rft);
       this.refreshTimers.delete(accountKey);
     }
+    const wpt = this.wakeProbeTimers.get(accountKey);
+    if (wpt !== undefined) {
+      window.clearTimeout(wpt);
+      this.wakeProbeTimers.delete(accountKey);
+    }
+    this.lastWsFrameAt.delete(accountKey);
     const ws = this.wsMap.get(accountKey);
     if (ws) {
       try {
@@ -959,6 +1053,7 @@ export class AccountManager {
 
     const ws = acc.client.connectWs(
       (event) => {
+        this.lastWsFrameAt.set(accountKey, Date.now());
         const p = (event?.payload && typeof event.payload === "object" ? event.payload : event) as Record<string, any>;
         const cid = String(p?.channel_id ?? "");
         const evType = String(event?.type ?? "");
@@ -1040,6 +1135,7 @@ export class AccountManager {
     const payload = (frame.payload && typeof frame.payload === "object" ? frame.payload : frame) as Record<string, any>;
 
     if (type === "auth_ok") {
+      this.lastWsFrameAt.set(accountKey, Date.now());
       const isReconnect = this.connectedOnce.has(accountKey);
       this.connectedOnce.add(accountKey);
       this.reconnectAttempts.set(accountKey, 0);
@@ -1055,6 +1151,10 @@ export class AccountManager {
       }
       this.emit({ type: "session_ready", accountKey, isReconnect });
       this.emit({ type: "accounts_changed" });
+      return;
+    }
+
+    if (type === "pong") {
       return;
     }
 
@@ -1683,10 +1783,16 @@ export class AccountManager {
 
   dispose(): void {
     this.disposed = true;
+    this.detachLifecycleListeners();
     if (this.pingTimer !== null) {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    for (const timer of this.wakeProbeTimers.values()) {
+      window.clearTimeout(timer);
+    }
+    this.wakeProbeTimers.clear();
+    this.lastWsFrameAt.clear();
     for (const key of [...this.accounts.keys()]) {
       this.stopAccountTimersAndWs(key);
       const acc = this.accounts.get(key);

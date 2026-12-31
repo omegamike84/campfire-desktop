@@ -88,6 +88,9 @@ export interface MediaTransport {
   setScreenWatched(identity: string, watched: boolean): void;
   setDeafened(deafened: boolean): void;
   setSpotlight(identity: string | null): void;
+  setVisibleCameraTiles?(visible: Map<string, { width: number; height: number }> | Set<string> | null): void;
+  getSpeakingIds?(): Set<string>;
+  onSpeakingChange?(listener: (ids: Set<string>) => void): () => void;
   setInputMode(mode: InputMode): void;
   switchInputDevice(deviceId: string, label?: string): Promise<void>;
   switchOutputDevice(deviceId: string, label?: string): Promise<void>;
@@ -122,6 +125,7 @@ export interface LiveKitLikePublication {
   isMuted?: boolean;
   isSubscribed?: boolean;
   setSubscribed?: (subscribed: boolean) => void;
+  setVideoDimensions?: (dims: { width: number; height: number }) => void;
 }
 
 export interface LiveKitLikeParticipant {
@@ -174,6 +178,7 @@ export interface LiveKitTransportDeps {
   createAudioElement?: () => HTMLAudioElement | null;
   createAppAudioLoopback?: () => AppAudioLoopbackLike;
   stopAppAudioCapture?: () => Promise<void>;
+  getPlatform?: () => Promise<string>;
 }
 
 interface RemoteAudioPipeline {
@@ -181,6 +186,7 @@ interface RemoteAudioPipeline {
   source: MediaStreamAudioSourceNode | null;
   gain: GainNode | null;
   el: HTMLAudioElement | null;
+  anchorEl: HTMLAudioElement | null;
 }
 
 const DEFAULT_PROXY_OPS: ProxyOps = {
@@ -353,6 +359,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private readonly createAudioElementFn: () => HTMLAudioElement | null;
   private readonly createAppAudioLoopbackFn: () => AppAudioLoopbackLike;
   private readonly stopAppAudioCaptureFn: () => Promise<void>;
+  private readonly getPlatformFn: () => Promise<string>;
 
   private lk: LiveKitLikeModule | null = null;
   private room: LiveKitLikeRoom | null = null;
@@ -377,6 +384,10 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private listeners = new Set<(state: MediaState) => void>();
 
   private speakingIds = new Set<string>();
+  private speakingListeners = new Set<(ids: Set<string>) => void>();
+  private speakingRafId: number | null = null;
+  private visibleCameraIdentities: Set<string> | null = null;
+  private visibleCameraSizes = new Map<string, { width: number; height: number }>();
   private participantVolumes = new Map<string, number>();
   private participantLocalMuted = new Map<string, boolean>();
   private screenWatchedMap = new Map<string, boolean>();
@@ -431,9 +442,13 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (!Ctor) return null;
         try {
-          return new Ctor();
+          return new Ctor({ latencyHint: "interactive", sampleRate: 48000 });
         } catch {
-          return null;
+          try {
+            return new Ctor();
+          } catch {
+            return null;
+          }
         }
       });
     this.createAudioElementFn =
@@ -454,6 +469,19 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         } catch {
           // ignore
         }
+      });
+    this.getPlatformFn =
+      deps.getPlatform ??
+      (async () => {
+        if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+          try {
+            const caps = await invoke<{ platform?: string }>("media_native_capabilities");
+            return String(caps?.platform || "linux").toLowerCase();
+          } catch {
+            return "linux";
+          }
+        }
+        return "linux";
       });
   }
 
@@ -489,9 +517,11 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       // setSinkId may be unsupported on some runtimes
     }
     for (const pipe of this.audioPipelines.values()) {
-      const elAny = pipe.el as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
-      if (elAny && typeof elAny.setSinkId === "function") {
-        void elAny.setSinkId(sinkId).catch(() => {});
+      for (const el of [pipe.el, pipe.anchorEl]) {
+        const elAny = el as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+        if (elAny && typeof elAny.setSinkId === "function") {
+          void elAny.setSinkId(sinkId).catch(() => {});
+        }
       }
     }
   }
@@ -575,11 +605,32 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         source.connect(gain);
         gain.connect(ctx.destination);
         void ctx.resume?.().catch(() => {});
+        let anchorEl: HTMLAudioElement | null = null;
+        try {
+          const candidate = this.createAudioElementFn();
+          if (candidate) {
+            candidate.srcObject = stream;
+            candidate.muted = true;
+            candidate.volume = 0;
+            const anchorAny = candidate as HTMLAudioElement & {
+              setSinkId?: (id: string) => Promise<void>;
+            };
+            if (typeof anchorAny.setSinkId === "function") {
+              const sinkId = this.preferredOutput === "Default" ? "" : this.preferredOutput;
+              void anchorAny.setSinkId(sinkId).catch(() => {});
+            }
+            void candidate.play?.().catch(() => {});
+            anchorEl = candidate;
+          }
+        } catch {
+          anchorEl = null;
+        }
         this.audioPipelines.set(key, {
           trackId: track.id,
           source,
           gain,
           el: null,
+          anchorEl,
         });
         return true;
       } catch {
@@ -603,6 +654,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           source: null,
           gain: null,
           el,
+          anchorEl: null,
         });
         return true;
       } catch {
@@ -657,11 +709,104 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         // ignore
       }
     }
+    if (pipe.anchorEl) {
+      try {
+        pipe.anchorEl.pause?.();
+        pipe.anchorEl.srcObject = null;
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private teardownParticipantAudio(identity: string): void {
     this.teardownAudioPipeline(`${identity}:mic`);
     this.teardownAudioPipeline(`${identity}:screen`);
+  }
+
+  private shouldSubscribeCamera(identity: string): boolean {
+    if (this.visibleCameraIdentities === null) return true;
+    if (this.state.spotlightIdentity === identity) return true;
+    return this.visibleCameraIdentities.has(identity);
+  }
+
+  private syncCameraSubscriptions(): void {
+    if (!this.room) return;
+    for (const p of this.room.remoteParticipants.values()) {
+      const shouldSub = this.shouldSubscribeCamera(p.identity);
+      const dims = this.visibleCameraSizes.get(p.identity);
+      for (const pub of p.trackPublications.values()) {
+        if (pub.kind === "video" && isCameraSource(pub.source, this.lk)) {
+          if (typeof pub.setSubscribed === "function" && pub.isSubscribed !== shouldSub) {
+            try {
+              pub.setSubscribed(shouldSub);
+            } catch {
+              // ignore
+            }
+          }
+          if (shouldSub && dims && dims.width > 0 && dims.height > 0) {
+            try {
+              pub.setVideoDimensions?.(dims);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    }
+  }
+
+  setVisibleCameraTiles(
+    visible: Map<string, { width: number; height: number }> | Set<string> | null,
+  ): void {
+    if (visible === null) {
+      this.visibleCameraIdentities = null;
+      this.visibleCameraSizes.clear();
+    } else if (visible instanceof Map) {
+      this.visibleCameraIdentities = new Set(visible.keys());
+      this.visibleCameraSizes = new Map(visible);
+    } else {
+      this.visibleCameraIdentities = new Set(visible);
+      this.visibleCameraSizes.clear();
+    }
+    this.syncCameraSubscriptions();
+  }
+
+  getSpeakingIds(): Set<string> {
+    return new Set(this.speakingIds);
+  }
+
+  onSpeakingChange(listener: (ids: Set<string>) => void): () => void {
+    this.speakingListeners.add(listener);
+    listener(new Set(this.speakingIds));
+    return () => this.speakingListeners.delete(listener);
+  }
+
+  private flushSpeakingUpdate(): void {
+    this.speakingRafId = null;
+    for (const tile of this.state.participants) {
+      tile.isSpeaking = this.speakingIds.has(tile.identity);
+    }
+    const snap = new Set(this.speakingIds);
+    for (const fn of this.speakingListeners) {
+      fn(snap);
+    }
+  }
+
+  private scheduleSpeakingEmit(): void {
+    if (typeof requestAnimationFrame === "function") {
+      if (this.speakingRafId !== null) return;
+      this.speakingRafId = requestAnimationFrame(() => this.flushSpeakingUpdate());
+      return;
+    }
+    this.flushSpeakingUpdate();
+  }
+
+  private cancelPendingSpeakingEmit(): void {
+    if (this.speakingRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.speakingRafId);
+    }
+    this.speakingRafId = null;
   }
 
   private syncParticipants(): void {
@@ -695,7 +840,20 @@ export class LiveKitJsMediaTransport implements MediaTransport {
               screenTrack = mst;
             }
           } else if (isCameraSource(pub.source, this.lk)) {
-            if (!isLocal) setSubIfChanged(pub, true);
+            if (!isLocal) {
+              const shouldSub = this.shouldSubscribeCamera(p.identity);
+              setSubIfChanged(pub, shouldSub);
+              if (shouldSub) {
+                const dims = this.visibleCameraSizes.get(p.identity);
+                if (dims && dims.width > 0 && dims.height > 0) {
+                  try {
+                    pub.setVideoDimensions?.(dims);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+            }
             if (mst) videoTrack = mst;
           }
         } else if (pub.kind === "audio" && !isLocal) {
@@ -953,22 +1111,22 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           iceServers: turnOnly,
         };
       }
+      const platform = (await this.getPlatformFn()).toLowerCase();
+      const enableModernWebRtc = platform === "windows" || platform === "macos";
       const roomOpts: Record<string, unknown> = {
-        // Keep media and publish state stable under Linux WebKitGTK (GStreamer webrtcbin)
-        // with SFrame E2EE: adaptiveStream pauses remote tracks without track.attach(),
-        // dynacast halts local RTP when alone, and simulcast/backupCodec/dtx/red trigger
-        // SFU ConnectionQuality.LOST -> full reconnect -> track.restartTrack() every ~30s.
+        // Keep adaptiveStream: false everywhere (MediaStage binds srcObject directly,
+        // not remoteVideoTrack.attach(), so adaptiveStream disables remote video).
+        // Keep singlePeerConnection: false for Tauri CSP / WSS proxy compatibility.
+        // Enable dtx, dynacast, and camera simulcast on Windows/macOS while keeping
+        // Linux WebKitGTK (GStreamer webrtcbin) on conservative settings.
         adaptiveStream: false,
-        dynacast: false,
+        dynacast: enableModernWebRtc,
         autoSubscribe: false,
-        // Use the standard dual-PC /rtc signaling path rather than /rtc/v1
-        // offer-with-join, which fails fallback under Tauri CSP / WSS proxy
-        // and triggers negotiation bugs on Linux WebKitGTK (GStreamer webrtcbin).
         singlePeerConnection: false,
         publishDefaults: {
-          simulcast: false,
+          simulcast: enableModernWebRtc,
           backupCodec: false,
-          dtx: false,
+          dtx: enableModernWebRtc,
           red: false,
         },
         e2ee: { keyProvider, worker },
@@ -1010,10 +1168,21 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       room.on(ev.LocalTrackUnpublished, () => this.syncParticipants());
       if (ev.ActiveSpeakersChanged) {
         room.on(ev.ActiveSpeakersChanged, (speakers: LiveKitLikeParticipant[]) => {
-          this.speakingIds = new Set(
+          const next = new Set(
             Array.isArray(speakers) ? speakers.map((s) => s.identity).filter(Boolean) : [],
           );
-          this.syncParticipants();
+          let changed = next.size !== this.speakingIds.size;
+          if (!changed) {
+            for (const id of next) {
+              if (!this.speakingIds.has(id)) {
+                changed = true;
+                break;
+              }
+            }
+          }
+          if (!changed) return;
+          this.speakingIds = next;
+          this.scheduleSpeakingEmit();
         });
       }
       if (ev.EncryptionError) {
@@ -1428,7 +1597,10 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     this.activeParams = null;
     this.activeRoomApi = null;
     this.screenStreamRegistered = false;
+    this.cancelPendingSpeakingEmit();
     this.speakingIds.clear();
+    this.visibleCameraIdentities = null;
+    this.visibleCameraSizes.clear();
     this.screenWatchedMap.clear();
 
     if (prevParams?.mode === "channel" || isE2eeBlocked) {
@@ -1482,7 +1654,10 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     this.activeParams = null;
     this.activeRoomApi = null;
     this.screenStreamRegistered = false;
+    this.cancelPendingSpeakingEmit();
     this.speakingIds.clear();
+    this.visibleCameraIdentities = null;
+    this.visibleCameraSizes.clear();
     this.screenWatchedMap.clear();
     this.state = { ...defaultState(), inputMode: this.state.inputMode };
     if (emitIdle) {
@@ -1914,6 +2089,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
 
   setSpotlight(identity: string | null): void {
     this.state.spotlightIdentity = identity;
+    this.syncCameraSubscriptions();
     this.emit();
   }
 

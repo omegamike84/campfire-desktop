@@ -50,6 +50,10 @@ interface MediaStageProps {
   onSetScreenWatched: (identity: string, watched: boolean) => void;
   onSetSpotlight: (identity: string | null) => void;
   onPopoutStream: (tile: ParticipantTile) => void;
+  onVisibleCameraTilesChange?: (
+    visible: Map<string, { width: number; height: number }> | null,
+  ) => void;
+  subscribeSpeaking?: (listener: (ids: Set<string>) => void) => () => void;
   onRefreshDevices: () => void;
   onSelectInputDevice: (deviceId: string, label: string) => void;
   onSelectOutputDevice: (deviceId: string, label: string) => void;
@@ -142,6 +146,8 @@ export function MediaStage({
   onSetScreenWatched,
   onSetSpotlight,
   onPopoutStream,
+  onVisibleCameraTilesChange,
+  subscribeSpeaking,
   onRefreshDevices,
   onSelectInputDevice,
   onSelectOutputDevice,
@@ -162,8 +168,64 @@ export function MediaStage({
     () => getPreferredAppAudioTargetId() ?? "",
   );
   const screenVideosRef = useRef<Map<string, HTMLVideoElement>>(new Map());
+  const tileElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const visibleTilesRef = useRef<Map<string, { width: number; height: number }>>(new Map());
+  const observerRef = useRef<IntersectionObserver | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenRef = useRef<OffscreenCanvas | null>(null);
+  const onVisibleTilesLatest = useRef(onVisibleCameraTilesChange);
+  onVisibleTilesLatest.current = onVisibleCameraTilesChange;
+
+  useEffect(() => {
+    if (!subscribeSpeaking) return;
+    return subscribeSpeaking((ids) => {
+      for (const [identity, el] of tileElementsRef.current.entries()) {
+        el.classList.toggle("speaking", ids.has(identity));
+      }
+    });
+  }, [subscribeSpeaking]);
+
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined" || !onVisibleTilesLatest.current) {
+      return;
+    }
+    const visibleMap = visibleTilesRef.current;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        let changed = false;
+        for (const entry of entries) {
+          const el = entry.target as HTMLElement;
+          const identity = el.dataset.participantIdentity;
+          if (!identity) continue;
+          if (entry.isIntersecting) {
+            const w = Math.round(entry.boundingClientRect.width || el.clientWidth || 0);
+            const h = Math.round(entry.boundingClientRect.height || el.clientHeight || 0);
+            const prev = visibleMap.get(identity);
+            if (!prev || prev.width !== w || prev.height !== h) {
+              visibleMap.set(identity, { width: w, height: h });
+              changed = true;
+            }
+          } else if (visibleMap.delete(identity)) {
+            changed = true;
+          }
+        }
+        if (changed) {
+          onVisibleTilesLatest.current?.(new Map(visibleMap));
+        }
+      },
+      { threshold: 0.05 },
+    );
+    observerRef.current = obs;
+    for (const el of tileElementsRef.current.values()) {
+      obs.observe(el);
+    }
+    return () => {
+      obs.disconnect();
+      observerRef.current = null;
+      visibleMap.clear();
+      onVisibleTilesLatest.current?.(new Map());
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -457,6 +519,22 @@ export function MediaStage({
     return (
       <div
         key={`${isSpotlight ? "spot-" : ""}${tile.identity}`}
+        data-participant-identity={tile.isLocal ? undefined : tile.identity}
+        ref={(el) => {
+          if (tile.isLocal) return;
+          const prev = tileElementsRef.current.get(tile.identity);
+          if (prev && prev !== el) {
+            observerRef.current?.unobserve(prev);
+            visibleTilesRef.current.delete(tile.identity);
+          }
+          if (el) {
+            tileElementsRef.current.set(tile.identity, el);
+            observerRef.current?.observe(el);
+          } else {
+            tileElementsRef.current.delete(tile.identity);
+            visibleTilesRef.current.delete(tile.identity);
+          }
+        }}
         className={`media-tile${tile.isSpeaking ? " speaking" : ""}${isSpotlight ? " spotlight" : ""}`}
       >
         {showCamera && tile.videoTrack ? (

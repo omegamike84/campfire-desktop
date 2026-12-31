@@ -6,7 +6,7 @@ mod windows;
 pub(crate) use campfire_tauri_core::require_main_window;
 use campfire_tauri_core::{
     audio, autostart, fs_stream, hotkeys, install_pq_tls_provider, media, net, pqc, proxy, steam,
-    store, updater,
+    store, updater, webview_guard,
 };
 use autostart::{AutostartConfig, AutostartState};
 use fs_stream::{ApprovedFilePathsState, P2pStreamState};
@@ -16,7 +16,6 @@ use pqc::KeyHandleRegistry;
 use proxy::ProxyState;
 use std::sync::atomic::Ordering;
 use store::{StoreConfig, StoreState};
-use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::{DragDropEvent, Emitter, Manager, WindowEvent};
 use tray::TrayState;
 
@@ -54,18 +53,7 @@ fn main() {
     // Prefer post-quantum hybrid TLS 1.3 (X25519MLKEM768) via aws-lc-rs.
     install_pq_tls_provider();
     tauri::Builder::default()
-        .on_permission_request(|webview, kind| {
-            if webview.label() == "main" {
-                match kind {
-                    PermissionKind::Microphone
-                    | PermissionKind::Camera
-                    | PermissionKind::DisplayCapture => PermissionResponse::Allow,
-                    _ => PermissionResponse::Deny,
-                }
-            } else {
-                PermissionResponse::Deny
-            }
-        })
+        .on_permission_request(|webview, kind| webview_guard::handle_permission_request(&webview, kind))
         .plugin(tauri_plugin_notification::init())
         .manage(NetState::default())
         .manage(ProxyState::default())
@@ -80,6 +68,10 @@ fn main() {
         .manage(windows::WindowLayoutState::default())
         .manage(campfire_tauri_core::store::PopoutScopeState::default())
         .setup(|app| {
+            if let Some(main_cfg) = app.config().app.windows.first() {
+                let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), main_cfg)?;
+                webview_guard::apply_webview_guards(builder).build()?;
+            }
             let store_state = app.state::<StoreState>();
             if let Err(err) = store::init_store_for_app_with_config(
                 app.handle(),
@@ -179,10 +171,8 @@ fn main() {
             pqc::pqc_sha384,
             pqc::pqc_aead_encrypt,
             pqc::pqc_aead_decrypt,
-            pqc::pqc_sig_keygen,
             pqc::pqc_sig_keygen_handle,
             pqc::pqc_sig_public_from_private,
-            pqc::pqc_kem_keygen,
             pqc::pqc_kem_keygen_handle,
             pqc::pqc_random_cek_handle,
             pqc::pqc_key_handle_release,
@@ -190,11 +180,9 @@ fn main() {
             pqc::pqc_kem_public_from_private,
             pqc::pqc_kem_encapsulate,
             pqc::pqc_kem_decapsulate,
-            pqc::pqc_mlkem_keygen,
             pqc::pqc_mlkem_keygen_handle,
             pqc::pqc_mlkem_encapsulate,
             pqc::pqc_mlkem_decapsulate,
-            pqc::pqc_x25519_keygen,
             pqc::pqc_x25519_keygen_handle,
             pqc::pqc_x25519_dh,
             pqc::pqc_spqr_dh_ratchet,
@@ -210,7 +198,6 @@ fn main() {
             pqc::pqc_sign_device_self_sig,
             pqc::pqc_verify_device_self_sig,
             pqc::pqc_wrap_cek_envelope,
-            pqc::pqc_unwrap_cek_envelope,
             pqc::pqc_unwrap_cek_envelope_handle,
             pqc::pqc_encrypt_message,
             pqc::pqc_decrypt_message,
@@ -224,7 +211,6 @@ fn main() {
             pqc::pqc_encrypt_p2p_signal,
             pqc::pqc_decrypt_p2p_signal,
             pqc::pqc_wrap_vault,
-            pqc::pqc_unwrap_vault,
             pqc::pqc_unwrap_vault_sealed,
             pqc::pqc_encrypt_device_label,
             pqc::pqc_decrypt_device_label,

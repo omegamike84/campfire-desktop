@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { sanitizeDownloadFilename } from "../src/utils/filename.ts";
 import { LiveKitJsMediaTransport } from "../src/services/mediaTransport.ts";
 import {
   isConversationRowActive,
@@ -231,7 +232,7 @@ test("startScreenShare disables simulcast and retries video-only if display audi
   await transport.disconnect();
 });
 
-test("Tauri main.rs allows PermissionKind::DisplayCapture on desktop and pager", () => {
+test("Tauri main.rs allows PermissionKind::DisplayCapture via origin-guarded webview_guard on desktop and pager", () => {
   const desktopMain = fs.readFileSync(
     path.resolve(import.meta.dirname, "../src-tauri/src/main.rs"),
     "utf8",
@@ -240,8 +241,22 @@ test("Tauri main.rs allows PermissionKind::DisplayCapture on desktop and pager",
     path.resolve(import.meta.dirname, "../../campfire-pager/src-tauri/src/main.rs"),
     "utf8",
   );
-  assert.match(desktopMain, /PermissionKind::DisplayCapture\s*=>\s*PermissionResponse::Allow/);
-  assert.match(pagerMain, /PermissionKind::DisplayCapture\s*=>\s*PermissionResponse::Allow/);
+  const webviewGuard = fs.readFileSync(
+    path.resolve(
+      import.meta.dirname,
+      "../../campfire-sdk/rust/campfire-tauri-core/src/webview_guard.rs",
+    ),
+    "utf8",
+  );
+  assert.match(desktopMain, /webview_guard::handle_permission_request/);
+  assert.match(pagerMain, /webview_guard::handle_permission_request/);
+  assert.match(desktopMain, /webview_guard::apply_webview_guards/);
+  assert.match(pagerMain, /webview_guard::apply_webview_guards/);
+  assert.match(webviewGuard, /PermissionKind::DisplayCapture\s*=>\s*PermissionResponse::Allow/);
+  assert.match(webviewGuard, /is_app_origin/);
+
+  assert.equal(sanitizeDownloadFilename("a\u2019;calc;\u2019.txt"), "a_;calc;_.txt");
+  assert.equal(sanitizeDownloadFilename("a\u2018+$(calc)+\u2018.txt"), "a_+_(calc)+_.txt");
 });
 
 test("channel selection highlights only one active channel at a time", () => {

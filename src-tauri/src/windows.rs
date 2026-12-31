@@ -1,15 +1,14 @@
 //! Independent pop-out chat/call windows anchored to the main session core.
 
+pub(crate) use campfire_tauri_core::popout::{
+    normalize_popout_kind, popout_dimensions_for_kind, sanitize_popout_id, sanitize_popout_title,
+    validate_popout_scope, validate_stream_frame_data_url, MAX_POPOUT_KEY_LEN, MAX_POPOUT_MSG_LEN,
+    MAX_POPOUT_SYNC_BYTES, MAX_STREAM_FRAME_BYTES,
+};
 use campfire_tauri_core::store::{PopoutScopeEntry, PopoutScopeState};
 use serde::Serialize;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, WebviewUrl, WebviewWindowBuilder};
-
-const MAX_POPOUT_TITLE_LEN: usize = 80;
-const MAX_POPOUT_KEY_LEN: usize = 256;
-const MAX_POPOUT_MSG_LEN: usize = 32_768;
-const MAX_POPOUT_SYNC_BYTES: usize = 1024 * 1024;
-pub(crate) const MAX_STREAM_FRAME_BYTES: usize = 512 * 1024;
 
 #[derive(Default)]
 pub struct WindowLayoutState {
@@ -42,40 +41,6 @@ struct StreamSyncPayload {
     streamer_name: Option<String>,
     active: bool,
     frame_data_url: Option<String>,
-}
-
-pub(crate) fn sanitize_popout_id(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(48)
-        .collect()
-}
-
-pub(crate) fn sanitize_popout_title(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter_map(|c| {
-            if matches!(c, '\n' | '\r' | '\t') {
-                Some(' ')
-            } else if c.is_control()
-                || matches!(
-                    c,
-                    '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-                )
-            {
-                None
-            } else {
-                Some(c)
-            }
-        })
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bounded: String = collapsed.chars().take(MAX_POPOUT_TITLE_LEN).collect();
-    if bounded.is_empty() {
-        "Chat".to_string()
-    } else {
-        bounded
-    }
 }
 
 #[tauri::command]
@@ -115,36 +80,6 @@ pub fn set_main_window_layout_mode(
     Ok(())
 }
 
-pub(crate) fn popout_dimensions_for_kind(kind: &str) -> (f64, f64, f64, f64) {
-    if kind == "stream" {
-        (960.0, 580.0, 480.0, 320.0)
-    } else {
-        (520.0, 560.0, 340.0, 360.0)
-    }
-}
-
-pub(crate) fn normalize_popout_kind(kind: &str) -> &'static str {
-    match kind.trim() {
-        "stream" => "stream",
-        "dm" => "dm",
-        "group_dm" => "group_dm",
-        _ => "channel",
-    }
-}
-
-pub(crate) fn validate_stream_frame_data_url(url: &str) -> Result<(), String> {
-    if url.len() > MAX_STREAM_FRAME_BYTES {
-        return Err("Stream frame exceeds maximum allowed size".into());
-    }
-    if !url.starts_with("data:image/jpeg;base64,")
-        && !url.starts_with("data:image/png;base64,")
-        && !url.starts_with("data:image/webp;base64,")
-    {
-        return Err("Unsupported stream frame format".into());
-    }
-    Ok(())
-}
-
 #[tauri::command]
 pub async fn open_popout_window(
     window: tauri::WebviewWindow,
@@ -162,13 +97,7 @@ pub async fn open_popout_window(
     if safe_id.is_empty() {
         return Err("Invalid pop-out id".into());
     }
-    if account_key.trim().is_empty()
-        || channel_id.trim().is_empty()
-        || account_key.len() > MAX_POPOUT_KEY_LEN
-        || channel_id.len() > MAX_POPOUT_KEY_LEN
-    {
-        return Err("Invalid pop-out conversation scope".into());
-    }
+    validate_popout_scope(&account_key, &channel_id)?;
     let clean_streamer = streamer_identity
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -222,12 +151,11 @@ pub async fn open_popout_window(
         }
     }
     let (init_w, init_h, min_w, min_h) = popout_dimensions_for_kind(norm_kind);
-    if let Err(err) = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(route.into()))
+    let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(route.into()))
         .title(&display_title)
         .inner_size(init_w, init_h)
-        .min_inner_size(min_w, min_h)
-        .build()
-    {
+        .min_inner_size(min_w, min_h);
+    if let Err(err) = campfire_tauri_core::webview_guard::apply_webview_guards(builder).build() {
         scope_state.unregister(&label);
         return Err(format!("Failed creating pop-out window: {err}"));
     }
@@ -298,26 +226,21 @@ pub fn popout_emit_sync(
     payload: serde_json::Value,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
-    if account_key.trim().is_empty()
-        || channel_id.trim().is_empty()
-        || account_key.len() > MAX_POPOUT_KEY_LEN
-        || channel_id.len() > MAX_POPOUT_KEY_LEN
-    {
-        return Err("Invalid pop-out conversation scope".into());
-    }
-    let serialized_len = serde_json::to_vec(&payload)
-        .map(|v| v.len())
+    validate_popout_scope(&account_key, &channel_id)?;
+    let serialized = serde_json::to_string(&payload)
         .map_err(|e| format!("Invalid sync payload: {e}"))?;
-    if serialized_len > MAX_POPOUT_SYNC_BYTES {
+    if serialized.len() > MAX_POPOUT_SYNC_BYTES {
         return Err("Pop-out sync payload exceeds maximum size".into());
     }
+    let raw_payload = serde_json::value::RawValue::from_string(serialized)
+        .map_err(|e| format!("Invalid sync payload: {e}"))?;
     let labels = scope_state.labels_for_scope(&account_key, &channel_id, None, None);
     for label in labels {
         if scope_state
             .get_entry(&label)
             .map_or(false, |e| e.kind != "stream")
         {
-            let _ = app.emit_to(&label, "popout-sync", &payload);
+            let _ = app.emit_to(&label, "popout-sync", &raw_payload);
         }
     }
     Ok(())
