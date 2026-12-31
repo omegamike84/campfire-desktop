@@ -18,6 +18,9 @@ import {
 import type { AccountRuntimeState } from "./accountManager";
 import { isAllowedImageMagic, isSafeImageHeader, stripMainImageExif } from "./fileTransfer";
 import type { ChannelTraceView, PollView, SlashCommandItem } from "../types";
+import { parseChannelCommandsPayload } from "../utils/slashCommands";
+
+export { parseChannelCommandsPayload };
 
 export async function fetchChannelCommands(
   acc: AccountRuntimeState,
@@ -25,25 +28,7 @@ export async function fetchChannelCommands(
 ): Promise<SlashCommandItem[]> {
   try {
     const raw = await acc.client.listChannelCommands(channelId);
-    const list = Array.isArray(raw)
-      ? raw
-      : Array.isArray((raw as { commands?: unknown[] })?.commands)
-        ? ((raw as { commands: unknown[] }).commands)
-        : [];
-    const out: SlashCommandItem[] = [];
-    for (const item of list) {
-      if (!item || typeof item !== "object") continue;
-      const obj = item as Record<string, unknown>;
-      const name = String(obj.name ?? obj.command ?? "").replace(/^\/+/, "").trim();
-      if (!name) continue;
-      out.push({
-        name,
-        description: String(obj.description ?? ""),
-        usage: obj.usage ? String(obj.usage) : undefined,
-        botName: obj.bot_name ? String(obj.bot_name) : undefined,
-      });
-    }
-    return out;
+    return parseChannelCommandsPayload(raw);
   } catch {
     return [];
   }

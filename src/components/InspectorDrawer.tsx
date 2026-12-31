@@ -236,23 +236,27 @@ export function InspectorDrawer({
                       <div className="muted" style={{ fontSize: "0.72em" }}>{formatRoleLabel(m.role)}</div>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    title="Verify Fingerprint"
-                    aria-label={`Verify fingerprint for ${m.name}`}
-                    onClick={() => onVerifyMember(m.userId, m.name)}
-                  >
-                    <IconShield size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    aria-label={`Start direct message with ${m.name}`}
-                    onClick={() => onOpenDmWithMember(m.userId, m.name)}
-                  >
-                    DM
-                  </button>
+                  {(!account?.payload.user_id || m.userId.toLowerCase() !== account.payload.user_id.toLowerCase()) && (
+                    <>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title="Verify Fingerprint"
+                        aria-label={`Verify fingerprint for ${m.name}`}
+                        onClick={() => onVerifyMember(m.userId, m.name)}
+                      >
+                        <IconShield size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        aria-label={`Start direct message with ${m.name}`}
+                        onClick={() => onOpenDmWithMember(m.userId, m.name)}
+                      >
+                        DM
+                      </button>
+                    </>
+                  )}
                 </div>
               );
             })}

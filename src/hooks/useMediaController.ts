@@ -70,6 +70,7 @@ export function useMediaController(params: {
         return;
       }
       setSidebarOpen(false);
+      setShowMediaStage(true);
       void manager
         .ensureChannelCek(accountKey, channelId, { isDm: false })
         .then(() =>
@@ -82,7 +83,12 @@ export function useMediaController(params: {
           setShowMediaStage(true);
           refreshMediaDevices();
         })
-        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        .catch((err) => {
+          if (mediaRef.current?.getState().status === "idle") {
+            setShowMediaStage(false);
+          }
+          showToast(err instanceof Error ? err.message : String(err));
+        });
     },
     [managerRef, mediaRef, prefsRef, preferredDevicesFromPrefs, refreshMediaDevices, setShowMediaStage, setSidebarOpen, showToast],
   );
@@ -99,6 +105,7 @@ export function useMediaController(params: {
       const dm = acc.dms.find((d) => d.channel_id === dmChannelId || d.dm_id === dmChannelId);
       const dmId = dm?.dm_id ?? dmChannelId;
       const cekChannelId = dm?.channel_id ?? dmChannelId;
+      setShowMediaStage(true);
       void manager
         .ensureChannelCek(accountKey, cekChannelId, { isDm: true })
         .then(() =>
@@ -111,7 +118,12 @@ export function useMediaController(params: {
           setShowMediaStage(true);
           refreshMediaDevices();
         })
-        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        .catch((err) => {
+          if (mediaRef.current?.getState().status === "idle") {
+            setShowMediaStage(false);
+          }
+          showToast(err instanceof Error ? err.message : String(err));
+        });
     },
     [managerRef, mediaRef, prefsRef, preferredDevicesFromPrefs, refreshMediaDevices, setShowMediaStage, showToast],
   );
@@ -130,6 +142,7 @@ export function useMediaController(params: {
       }
       const dm = acc.dms.find((d) => d.dm_id === inc.dmId || d.channel_id === inc.dmId);
       const cekChannelId = dm?.channel_id ?? inc.dmId;
+      setShowMediaStage(true);
       void manager
         .ensureChannelCek(inc.accountKey, cekChannelId, { isDm: true })
         .then(() =>
@@ -142,7 +155,12 @@ export function useMediaController(params: {
           setShowMediaStage(true);
           refreshMediaDevices();
         })
-        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        .catch((err) => {
+          if (mediaRef.current?.getState().status === "idle") {
+            setShowMediaStage(false);
+          }
+          showToast(err instanceof Error ? err.message : String(err));
+        });
     },
     [incomingCallRef, managerRef, mediaRef, prefsRef, preferredDevicesFromPrefs, refreshMediaDevices, setIncomingCall, setShowMediaStage, showToast],
   );
@@ -191,7 +209,7 @@ export function useMediaController(params: {
           .then(() =>
             media.startScreenShare({
               preset,
-              includeAudio: true,
+              includeAudio: Boolean(activeAppAudioTargetId),
               appAudioTargetId: activeAppAudioTargetId,
             }),
           )
@@ -209,7 +227,11 @@ export function useMediaController(params: {
         void media.stopScreenShare().catch((err) => showToast(err instanceof Error ? err.message : String(err)));
       } else {
         void media
-          .startScreenShare({ preset: screenPresetRef.current, includeAudio: true, appAudioTargetId })
+          .startScreenShare({
+            preset: screenPresetRef.current,
+            includeAudio: Boolean(appAudioTargetId),
+            appAudioTargetId,
+          })
           .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
       }
     },
@@ -217,9 +239,13 @@ export function useMediaController(params: {
   );
 
   const handleDisconnectMedia = useCallback(() => {
+    const cur = mediaRef.current?.getState();
+    if (cur?.mode === "channel" && cur.accountKey && cur.channelId) {
+      managerRef.current?.removeLocalChannelOccupant(cur.accountKey, cur.channelId);
+    }
     void mediaRef.current?.disconnect().catch(() => {});
     setShowMediaStage(false);
-  }, [mediaRef, setShowMediaStage]);
+  }, [managerRef, mediaRef, setShowMediaStage]);
 
   return {
     mediaDevices,

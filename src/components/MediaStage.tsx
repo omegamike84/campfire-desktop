@@ -54,6 +54,7 @@ interface MediaStageProps {
   onSelectInputDevice: (deviceId: string, label: string) => void;
   onSelectOutputDevice: (deviceId: string, label: string) => void;
   onSelectVideoDevice: (deviceId: string, label: string) => void;
+  onReconnect?: () => void;
   onCloseStage?: () => void;
 }
 
@@ -91,19 +92,21 @@ function VideoTrackSurface({
   onVideoRef?: (el: HTMLVideoElement | null) => void;
 }) {
   const ref = useRef<HTMLVideoElement | null>(null);
+  const onVideoRefLatest = useRef(onVideoRef);
+  onVideoRefLatest.current = onVideoRef;
 
   useEffect(() => {
     const el = ref.current;
-    onVideoRef?.(el);
+    onVideoRefLatest.current?.(el);
     if (!el) return;
     const stream = new MediaStream([track]);
     el.srcObject = stream;
     void el.play().catch(() => {});
     return () => {
       el.srcObject = null;
-      onVideoRef?.(null);
+      onVideoRefLatest.current?.(null);
     };
-  }, [track, onVideoRef]);
+  }, [track]);
 
   return (
     <video
@@ -143,6 +146,7 @@ export function MediaStage({
   onSelectInputDevice,
   onSelectOutputDevice,
   onSelectVideoDevice,
+  onReconnect,
   onCloseStage,
 }: MediaStageProps) {
   const [volumePopover, setVolumePopover] = useState<{
@@ -315,40 +319,147 @@ export function MediaStage({
   }, [onPopoutFrame, streamPopoutIdentities]);
 
   const participants = state.participants.slice(0, 16);
+  const activeScreenTiles = participants.filter(
+    (p) => p.screenSharing && (p.isLocal || p.screenWatched) && Boolean(p.screenTrack),
+  );
+  const [dismissedAutoSpotlightId, setDismissedAutoSpotlightId] = useState<string | null>(null);
+  const localScreenTile = activeScreenTiles.find((p) => p.isLocal) ?? null;
+
+  useEffect(() => {
+    if (!localScreenTile && dismissedAutoSpotlightId !== null) {
+      setDismissedAutoSpotlightId(null);
+    }
+  }, [localScreenTile, dismissedAutoSpotlightId]);
+
+  const explicitSpotlight = state.spotlightIdentity
+    ? participants.find((p) => p.identity === state.spotlightIdentity) ?? null
+    : null;
+  const spotlightScreenTile =
+    (explicitSpotlight && activeScreenTiles.find((p) => p.identity === explicitSpotlight.identity)) ??
+    (localScreenTile && dismissedAutoSpotlightId !== localScreenTile.identity
+      ? localScreenTile
+      : null);
+  const spotlightParticipantTile =
+    explicitSpotlight && !spotlightScreenTile ? explicitSpotlight : null;
+  const hasSpotlight = Boolean(spotlightScreenTile || spotlightParticipantTile);
+
+  const gridScreenTiles = activeScreenTiles.filter(
+    (p) => !spotlightScreenTile || p.identity !== spotlightScreenTile.identity,
+  );
+  const gridParticipants = participants.filter(
+    (p) => !spotlightParticipantTile || p.identity !== spotlightParticipantTile.identity,
+  );
+  const totalGridItems = gridScreenTiles.length + gridParticipants.length;
   const gridCols =
-    participants.length <= 1
+    totalGridItems <= 1
       ? 1
-      : participants.length <= 4
+      : totalGridItems <= 4
         ? 2
-        : participants.length <= 9
+        : totalGridItems <= 9
           ? 3
           : 4;
 
-  const spotlightTile = state.spotlightIdentity
-    ? participants.find((p) => p.identity === state.spotlightIdentity) ?? null
-    : null;
+  const renderScreenPreviewTile = (tile: ParticipantTile, isSpotlight = false) => {
+    if (!tile.screenTrack) return null;
+    const isAutoSpotlight = isSpotlight && !explicitSpotlight && tile.isLocal;
+    return (
+      <div
+        key={`${isSpotlight ? "spot-" : ""}screen-${tile.identity}`}
+        className={`media-tile screen-preview-tile${isSpotlight ? " spotlight" : ""}`}
+      >
+        <VideoTrackSurface
+          track={tile.screenTrack}
+          muted
+          className="media-video screen"
+          onVideoRef={(el) => {
+            if (el) screenVideosRef.current.set(tile.identity, el);
+            else screenVideosRef.current.delete(tile.identity);
+          }}
+        />
+        <div className="media-tile-overlay-top">
+          <div className="row-start" style={{ gap: "6px" }}>
+            <span className="media-pill live">
+              <IconScreenShare size={12} /> {tile.isLocal ? "Sharing Screen (Preview)" : "Live Stream"}
+            </span>
+            {tile.isLocal && (
+              <span className="media-pill">{state.screenPreset ?? "720p30"}</span>
+            )}
+          </div>
+          <div className="row-start" style={{ gap: "4px" }}>
+            <button
+              type="button"
+              className="media-tile-btn"
+              aria-label={isSpotlight ? "Exit spotlight" : `Spotlight ${tile.name}'s screen`}
+              title={isSpotlight ? "Show side-by-side" : "Spotlight screen"}
+              onClick={() => {
+                if (isSpotlight) {
+                  if (isAutoSpotlight) setDismissedAutoSpotlightId(tile.identity);
+                  onSetSpotlight(null);
+                } else {
+                  setDismissedAutoSpotlightId(null);
+                  onSetSpotlight(tile.identity);
+                }
+              }}
+            >
+              <IconMaximize size={13} />
+            </button>
+            <button
+              type="button"
+              className="media-tile-btn"
+              aria-label={`Pop out ${tile.name}'s stream`}
+              title="Pop out stream window"
+              onClick={() => onPopoutStream(tile)}
+            >
+              <IconPopout size={13} />
+            </button>
+            {tile.isLocal ? (
+              <button
+                type="button"
+                className="media-tile-btn danger"
+                aria-label="Stop screen share"
+                title="Stop sharing screen"
+                onClick={() => onToggleScreenShare(selectedAppAudio || undefined)}
+              >
+                <IconClose size={13} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="media-tile-btn"
+                aria-label={`Stop watching ${tile.name}'s stream`}
+                title="Stop watching stream"
+                onClick={() => {
+                  onSetScreenWatched(tile.identity, false);
+                  if (state.spotlightIdentity === tile.identity) {
+                    onSetSpotlight(null);
+                  }
+                }}
+              >
+                <IconClose size={13} />
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="media-tile-overlay-bottom">
+          <div className="media-tile-name">
+            <IconScreenShare size={12} />
+            <span>{tile.isLocal ? "Your Screen" : `${tile.name}'s Screen`}</span>
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   const renderTileContent = (tile: ParticipantTile, isSpotlight = false) => {
-    const showScreen = tile.screenSharing && (tile.isLocal || tile.screenWatched) && tile.screenTrack;
     const showUnwatchedPrompt = !tile.isLocal && tile.screenSharing && !tile.screenWatched;
-    const showCamera = !showScreen && tile.camEnabled && tile.videoTrack;
+    const showCamera = tile.camEnabled && tile.videoTrack;
 
     return (
       <div
         key={`${isSpotlight ? "spot-" : ""}${tile.identity}`}
         className={`media-tile${tile.isSpeaking ? " speaking" : ""}${isSpotlight ? " spotlight" : ""}`}
       >
-        {showScreen && tile.screenTrack ? (
-          <VideoTrackSurface
-            track={tile.screenTrack}
-            muted
-            className="media-video screen"
-            onVideoRef={(el) => {
-              if (el) screenVideosRef.current.set(tile.identity, el);
-              else screenVideosRef.current.delete(tile.identity);
-            }}
-          />
-        ) : showCamera && tile.videoTrack ? (
+        {showCamera && tile.videoTrack ? (
           <VideoTrackSurface
             track={tile.videoTrack}
             muted={tile.isLocal}
@@ -386,49 +497,24 @@ export function MediaStage({
                 <IconScreenShare size={12} /> {tile.isLocal ? "Sharing" : "Stream"}
               </span>
             )}
-            {tile.camEnabled && !showScreen && (
+            {tile.camEnabled && (
               <span className="media-pill">
                 <IconVideo size={12} />
               </span>
             )}
           </div>
           <div className="row-start" style={{ gap: "4px" }}>
-            {(tile.screenSharing && (tile.isLocal || tile.screenWatched)) && (
-              <>
-                <button
-                  type="button"
-                  className="media-tile-btn"
-                  aria-label={isSpotlight ? "Exit spotlight" : `Spotlight ${tile.name}'s stream`}
-                  title={isSpotlight ? "Exit spotlight" : "Spotlight stream"}
-                  onClick={() => onSetSpotlight(isSpotlight ? null : tile.identity)}
-                >
-                  <IconMaximize size={13} />
-                </button>
-                <button
-                  type="button"
-                  className="media-tile-btn"
-                  aria-label={`Pop out ${tile.name}'s stream`}
-                  title="Pop out stream window"
-                  onClick={() => onPopoutStream(tile)}
-                >
-                  <IconPopout size={13} />
-                </button>
-              </>
-            )}
-            {!tile.isLocal && tile.screenSharing && tile.screenWatched && (
+            {showUnwatchedPrompt && (
               <button
                 type="button"
-                className="media-tile-btn"
-                aria-label={`Stop watching ${tile.name}'s stream`}
-                title="Stop watching stream"
+                className="btn sm primary"
+                aria-label={`Watch ${tile.name}'s stream`}
                 onClick={() => {
-                  onSetScreenWatched(tile.identity, false);
-                  if (state.spotlightIdentity === tile.identity) {
-                    onSetSpotlight(null);
-                  }
+                  onSetScreenWatched(tile.identity, true);
+                  onSetSpotlight(tile.identity);
                 }}
               >
-                <IconClose size={13} />
+                Watch
               </button>
             )}
           </div>
@@ -536,23 +622,38 @@ export function MediaStage({
       {state.e2eeBlockedReason && (
         <div className="trust-banner unverified" role="alert">
           <span>{state.e2eeBlockedReason}</span>
+          {state.status === "error" && state.mode === "channel" && onReconnect && (
+            <button type="button" className="btn sm primary" onClick={onReconnect}>
+              Reconnect
+            </button>
+          )}
         </div>
       )}
       {!state.e2eeBlockedReason && state.error && (
         <div className="trust-banner unverified" role="alert">
           <span>Media error: {state.error}</span>
+          {state.status === "error" && state.mode === "channel" && onReconnect && (
+            <button type="button" className="btn sm primary" onClick={onReconnect}>
+              Reconnect
+            </button>
+          )}
         </div>
       )}
 
       <div className="media-stage-body">
-        {spotlightTile && (
+        {spotlightScreenTile && (
           <div className="media-spotlight-wrap">
-            {renderTileContent(spotlightTile, true)}
+            {renderScreenPreviewTile(spotlightScreenTile, true)}
+          </div>
+        )}
+        {!spotlightScreenTile && spotlightParticipantTile && (
+          <div className="media-spotlight-wrap">
+            {renderTileContent(spotlightParticipantTile, true)}
           </div>
         )}
         <div
-          className={`media-grid${spotlightTile ? " filmstrip" : ""}`}
-          style={spotlightTile ? undefined : { gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))` }}
+          className={`media-grid${hasSpotlight ? " filmstrip" : ""}`}
+          style={hasSpotlight ? undefined : { gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))` }}
         >
           {participants.length === 0 ? (
             <div className="empty-state">
@@ -560,13 +661,16 @@ export function MediaStage({
                 {state.status === "connecting" ? "Connecting securely…" : "No active participants"}
               </div>
               <div className="muted" style={{ fontSize: "0.84em" }}>
-                Calls require end-to-end encryption before any audio or video is sent.
+                {state.camEnabled
+                  ? "Starting local camera preview…"
+                  : "Calls require end-to-end encryption before any audio or video is sent. You can still turn on your camera for a local preview."}
               </div>
             </div>
           ) : (
-            participants
-              .filter((p) => !spotlightTile || p.identity !== spotlightTile.identity)
-              .map((tile) => renderTileContent(tile, false))
+            <>
+              {gridScreenTiles.map((tile) => renderScreenPreviewTile(tile, false))}
+              {gridParticipants.map((tile) => renderTileContent(tile, false))}
+            </>
           )}
         </div>
       </div>

@@ -6,6 +6,8 @@ import {
   IconMicOff,
   IconPhoneOff,
   IconScreenShare,
+  IconVideo,
+  IconVideoOff,
   IconVolume,
 } from "./Icons";
 
@@ -15,6 +17,7 @@ interface VoiceDockProps {
   onFocusStage: () => void;
   onToggleMic: () => void;
   onToggleDeafen: () => void;
+  onToggleCam: () => void;
   onToggleScreenShare: () => void;
   onDisconnect: () => void;
 }
@@ -25,6 +28,7 @@ export function VoiceDock({
   onFocusStage,
   onToggleMic,
   onToggleDeafen,
+  onToggleCam,
   onToggleScreenShare,
   onDisconnect,
 }: VoiceDockProps) {
@@ -91,6 +95,16 @@ export function VoiceDock({
           onClick={onToggleDeafen}
         >
           {media.deafened ? <IconHeadphonesOff size={14} /> : <IconVolume size={14} />}
+        </button>
+        <button
+          type="button"
+          className={`icon-btn${media.camEnabled ? " active" : ""}`}
+          title={media.camEnabled ? "Turn camera off" : "Turn camera on"}
+          aria-label={media.camEnabled ? "Turn camera off" : "Turn camera on"}
+          aria-pressed={media.camEnabled}
+          onClick={onToggleCam}
+        >
+          {media.camEnabled ? <IconVideo size={14} /> : <IconVideoOff size={14} />}
         </button>
         <button
           type="button"

@@ -12,6 +12,7 @@ import {
 } from "../components/settings/settingsHelpers";
 import { AccountManager, type AccountRuntimeState } from "../services/accountManager";
 import type { AttachmentCache } from "../services/fileTransfer";
+import { fetchChannelCommands } from "../services/desktopFeatures";
 import type { AvatarCache } from "../services/avatarCache";
 import type { EmojiCache } from "../services/emojiCache";
 import { HotkeyService, type HotkeyStatus } from "../services/hotkeyService";
@@ -88,6 +89,7 @@ export interface UseAccountSessionParams {
   setMessagesByConv: (fn: (prev: Map<string, CachedMessage[]>) => Map<string, CachedMessage[]>) => void;
   setAvatarUrls: (fn: (prev: Map<string, string>) => Map<string, string>) => void;
   setCustomEmojisByAcc: (fn: (prev: Map<string, Map<string, string>>) => Map<string, Map<string, string>>) => void;
+  setSlashCommands?: (next: import("../types").SlashCommandItem[]) => void;
   setRemoteActivities: (fn: (prev: Map<string, RemoteActivity>) => Map<string, RemoteActivity>) => void;
   setIncomingCall: (next: IncomingCallInfo | null) => void;
   setFpModal: (next: FingerprintModalState | null) => void;
@@ -132,6 +134,7 @@ export function useAccountSession(p: UseAccountSessionParams): void {
     setMessagesByConv,
     setAvatarUrls,
     setCustomEmojisByAcc,
+    setSlashCommands,
     setRemoteActivities,
     setIncomingCall,
     setFpModal,
@@ -157,6 +160,8 @@ export function useAccountSession(p: UseAccountSessionParams): void {
       setMediaState(next);
       if (next.status === "idle") {
         setShowMediaStage(false);
+      } else if (next.status === "connecting") {
+        setShowMediaStage(true);
       }
     });
 
@@ -335,6 +340,21 @@ export function useAccountSession(p: UseAccountSessionParams): void {
             .then((map) => {
               if (!cancelled) setCustomEmojisByAcc((prev) => new Map(prev).set(ev.accountKey, map));
             });
+        }
+      } else if (ev.type === "bot_commands_updated") {
+        const curConv = activeConvRef.current;
+        if (
+          setSlashCommands &&
+          curConv &&
+          curConv.accountKey === ev.accountKey &&
+          (!ev.channelId || curConv.channelId.toLowerCase() === ev.channelId.toLowerCase())
+        ) {
+          const acc = manager.getAccount(ev.accountKey);
+          if (acc) {
+            void fetchChannelCommands(acc, curConv.channelId).then((cmds) => {
+              if (!cancelled) setSlashCommands(cmds);
+            });
+          }
         }
       } else if (ev.type === "friend_request") {
         playCue(prefsRef.current, "message");

@@ -83,6 +83,10 @@ test("system auto-follow resolves live between pager_dark and pager_light", () =
     setAttribute: (k: string, v: string) => attrs.set(k, v),
   };
 
+  applyThemeToDocument("system", { prefersLight: true, root: mockRoot });
+  assert.equal(attrs.get("data-theme"), "pager_light");
+  assert.equal(props.get("--cf-ui-scale"), "1.15");
+
   applyThemeToDocument("system", { prefersLight: true, uiScale: 1.25, root: mockRoot });
   assert.equal(attrs.get("data-theme"), "pager_light");
   assert.equal(props.get("--cf-bg-base"), PRESETS.pager_light.bg_base);
@@ -91,7 +95,7 @@ test("system auto-follow resolves live between pager_dark and pager_light", () =
   applyThemeToDocument("system", { prefersLight: false, uiScale: 2.0, root: mockRoot });
   assert.equal(attrs.get("data-theme"), "pager_dark");
   assert.equal(props.get("--cf-bg-base"), PRESETS.pager_dark.bg_base);
-  assert.equal(props.get("--cf-ui-scale"), "1.5");
+  assert.equal(props.get("--cf-ui-scale"), "1.75");
 });
 
 test("custom theme JSON validation rejects bad hex, extra keys, and prototype pollution", () => {
@@ -135,4 +139,20 @@ test("custom theme JSON validation rejects bad hex, extra keys, and prototype po
   assert.equal(loaded.preset, "custom:nord_night");
   assert.equal(loaded.uiScale, 1.1);
   assert.equal(getPalette(loaded.preset, loaded.customThemes).accent, "#88c0d0");
+});
+
+test("loadThemeState defaults to 1.15 and migrates untouched 1.0 once", () => {
+  const empty = loadThemeState({ getItem: () => null });
+  assert.equal(empty.uiScale, 1.15);
+
+  const legacyMem = new Map<string, string>([["campfire_desktop_ui_scale", "1"]]);
+  const legacy = loadThemeState({ getItem: (k: string) => legacyMem.get(k) ?? null });
+  assert.equal(legacy.uiScale, 1.15);
+
+  const explicitMem = new Map<string, string>([
+    ["campfire_desktop_ui_scale", "1"],
+    ["campfire_desktop_ui_scale_v2", "1"],
+  ]);
+  const explicit = loadThemeState({ getItem: (k: string) => explicitMem.get(k) ?? null });
+  assert.equal(explicit.uiScale, 1.0);
 });

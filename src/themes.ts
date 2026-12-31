@@ -9,8 +9,9 @@ export const DEFAULT_PRESET = SYSTEM_PRESET;
 export const CUSTOM_PREFIX = "custom:";
 export const MAX_THEME_FILE_BYTES = 16384;
 export const MAX_THEME_NAME_LEN = 48;
+export const DEFAULT_UI_SCALE = 1.15;
 export const MIN_UI_SCALE = 0.9;
-export const MAX_UI_SCALE = 1.5;
+export const MAX_UI_SCALE = 1.75;
 
 export const REQUIRED_TOKENS = [
   "bg_base",
@@ -213,6 +214,7 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const STORAGE_KEY_PRESET = "campfire_desktop_theme_preset";
 const STORAGE_KEY_CUSTOM = "campfire_desktop_custom_themes";
 const STORAGE_KEY_SCALE = "campfire_desktop_ui_scale";
+const STORAGE_KEY_SCALE_V2 = "campfire_desktop_ui_scale_v2";
 
 export function isValidHexColor(value: unknown): value is string {
   return typeof value === "string" && HEX_COLOR_RE.test(value);
@@ -448,7 +450,7 @@ export function applyThemeToDocument(
   for (const tok of REQUIRED_TOKENS) {
     root.style.setProperty(tokenToCssVar(tok), palette[tok]);
   }
-  const clampedScale = clampUiScale(options.uiScale ?? 1.0);
+  const clampedScale = clampUiScale(options.uiScale ?? DEFAULT_UI_SCALE);
   root.style.setProperty("--cf-ui-scale", String(clampedScale));
   root.style.setProperty("--cf-color-scheme", isLightPalette(palette) ? "light" : "dark");
   root.setAttribute?.("data-theme", resolved);
@@ -472,7 +474,7 @@ export interface StoredThemeState {
 
 export function loadThemeState(storage: Pick<Storage, "getItem"> | undefined = globalThis.localStorage): StoredThemeState {
   let preset: string = DEFAULT_PRESET;
-  let uiScale = 1.0;
+  let uiScale = DEFAULT_UI_SCALE;
   const customThemes: Record<string, CustomThemeEntry> = {};
   if (!storage) return { preset, uiScale, customThemes };
   try {
@@ -498,9 +500,14 @@ export function loadThemeState(storage: Pick<Storage, "getItem"> | undefined = g
     ) {
       preset = savedPreset;
     }
-    const savedScale = Number(storage.getItem(STORAGE_KEY_SCALE));
+    const rawScale = storage.getItem(STORAGE_KEY_SCALE);
+    const savedScale = rawScale === null ? Number.NaN : Number(rawScale);
     if (Number.isFinite(savedScale)) {
-      uiScale = clampUiScale(savedScale);
+      const hasV2 = storage.getItem(STORAGE_KEY_SCALE_V2) === "1";
+      uiScale =
+        !hasV2 && Math.abs(savedScale - 1.0) < 0.001
+          ? DEFAULT_UI_SCALE
+          : clampUiScale(savedScale);
     }
   } catch {
     // Ignore storage read errors in restricted contexts.
@@ -537,6 +544,7 @@ export function clearLegacyThemeLocalStorage(
   try {
     storage.removeItem(STORAGE_KEY_PRESET);
     storage.removeItem(STORAGE_KEY_SCALE);
+    storage.removeItem(STORAGE_KEY_SCALE_V2);
     storage.removeItem(STORAGE_KEY_CUSTOM);
   } catch {
     // Ignore storage failures.
@@ -554,6 +562,7 @@ export function saveThemeState(
   try {
     storage.setItem(STORAGE_KEY_PRESET, state.preset);
     storage.setItem(STORAGE_KEY_SCALE, String(clampUiScale(state.uiScale)));
+    storage.setItem(STORAGE_KEY_SCALE_V2, "1");
     const serializable: Record<string, { name: string; tokens: ThemePalette }> = {};
     for (const [id, entry] of Object.entries(state.customThemes || {})) {
       if (id.startsWith(CUSTOM_PREFIX) && !FORBIDDEN_KEYS.has(id) && entry?.name && entry?.tokens) {

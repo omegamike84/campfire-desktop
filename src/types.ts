@@ -28,6 +28,7 @@ export interface CustomThemePrefEntry {
 export interface DesktopPreferences {
   theme_preset: string;
   ui_scale: number;
+  ui_scale_v2?: boolean;
   minimize_to_tray: boolean;
   close_to_tray: boolean;
   launch_at_startup: boolean;
@@ -72,7 +73,8 @@ export interface DesktopPreferences {
 
 export const DEFAULT_PREFERENCES: DesktopPreferences = {
   theme_preset: "system",
-  ui_scale: 1.0,
+  ui_scale: 1.15,
+  ui_scale_v2: true,
   minimize_to_tray: true,
   close_to_tray: true,
   launch_at_startup: false,

@@ -4,6 +4,7 @@ import type { AccountRuntimeState } from "../services/accountManager";
 import { userInitials } from "../services/avatarCache";
 import type { ConversationRef, DisplayPresence, MediaState, MetaContact, RemoteActivity } from "../types";
 import { sanitizeSingleLineText } from "../utils/chatFormat";
+import { isConversationRowActive, isMediaChannelRowActive } from "../utils/channelSelection";
 import { VoiceDock } from "./VoiceDock";
 import {
   IconFlame,
@@ -28,6 +29,7 @@ interface ChannelSidebarProps {
   avatarUrls: Map<string, string>;
   remoteActivities?: Map<string, RemoteActivity>;
   mediaState?: MediaState;
+  showMediaStage?: boolean;
   collapseOffline: boolean;
   globalPresence: PresenceStatus;
   soundsEnabled: boolean;
@@ -38,6 +40,7 @@ interface ChannelSidebarProps {
   onFocusMediaStage?: () => void;
   onToggleMediaMic?: () => void;
   onToggleMediaDeafen?: () => void;
+  onToggleMediaCam?: () => void;
   onToggleMediaScreenShare?: () => void;
   onDisconnectMedia?: () => void;
   onStartDm?: (accountKey: string, peerUserId: string, peerName: string) => void;
@@ -99,6 +102,7 @@ export function ChannelSidebar({
   avatarUrls,
   remoteActivities,
   mediaState,
+  showMediaStage = false,
   collapseOffline,
   globalPresence,
   soundsEnabled,
@@ -109,6 +113,7 @@ export function ChannelSidebar({
   onFocusMediaStage,
   onToggleMediaMic,
   onToggleMediaDeafen,
+  onToggleMediaCam,
   onToggleMediaScreenShare,
   onDisconnectMedia,
   onStartDm,
@@ -130,7 +135,12 @@ export function ChannelSidebar({
     accounts.find((a) => a.accountKey === friendAccountKey) ?? activeAccount ?? accounts[0];
 
   const isSelected = (ak: string, cid: string) =>
-    activeConversation?.accountKey === ak && activeConversation?.channelId === cid;
+    isConversationRowActive({
+      accountKey: ak,
+      channelId: cid,
+      activeConversation,
+      showMediaStage,
+    });
 
   const isPrivileged = Boolean(
     userRole && ["owner", "admin", "moderator", "mod"].includes(userRole.toLowerCase()),
@@ -280,12 +290,15 @@ export function ChannelSidebar({
             const title = dm.peer_display_name || dm.peer_handle || "Direct Message";
             const avKey = `${acc.accountKey}::${dm.peer_id ?? ""}`;
             const av = dm.peer_id ? avatarUrls.get(avKey) : undefined;
+            const rowActive = isSelected(acc.accountKey, dm.channel_id);
             return (
               <button
                 key={`${acc.accountKey}:${dm.channel_id}`}
                 type="button"
-                className={`nav-row ${isSelected(acc.accountKey, dm.channel_id) ? "active" : ""}`}
-                onClick={() =>
+                className={`nav-row ${rowActive ? "active" : ""}`}
+                aria-current={rowActive ? "page" : undefined}
+                onClick={(e) => {
+                  if (e.detail > 0) e.currentTarget.blur();
                   onSelectConversation({
                     accountKey: acc.accountKey,
                     channelId: dm.channel_id,
@@ -295,8 +308,8 @@ export function ChannelSidebar({
                     peerUserId: dm.peer_id ?? undefined,
                     peerHandle: dm.peer_handle ?? undefined,
                     disappearingSeconds: dm.disappearing_ttl_seconds ?? undefined,
-                  })
-                }
+                  });
+                }}
               >
                 <span className="avatar sm">
                   {av ? <img src={av} alt={title} /> : userInitials(title)}
@@ -411,8 +424,11 @@ export function ChannelSidebar({
   };
 
   const renderServer = (acc: AccountRuntimeState) => {
-    const textChannels = acc.channels.filter((c) => c.type !== "video" && c.type !== "voice");
+    const campfireChannels = acc.channels.filter((c) => c.type === "campfire");
     const mediaChannels = acc.channels.filter((c) => c.type === "video" || c.type === "voice");
+    const textChannels = acc.channels.filter(
+      (c) => c.type !== "video" && c.type !== "voice" && c.type !== "campfire",
+    );
     const litCount = hearthStatus?.sparks?.length ?? 0;
     const isAnyLit = Boolean(hearthStatus?.lit_channels?.some((lc) => lc.is_lit));
     const mySpark = hearthStatus?.my_spark ?? hearthStatus?.sparks?.find((s) => s.user_id === acc.payload.user_id);
@@ -467,12 +483,15 @@ export function ChannelSidebar({
           {textChannels.map((ch) => {
             const rs = acc.readStates.get(ch.id);
             const unread = rs?.unread_count ?? 0;
+            const rowActive = isSelected(acc.accountKey, ch.id);
             return (
               <button
                 key={ch.id}
                 type="button"
-                className={`nav-row ${isSelected(acc.accountKey, ch.id) ? "active" : ""}`}
-                onClick={() =>
+                className={`nav-row ${rowActive ? "active" : ""}`}
+                aria-current={rowActive ? "page" : undefined}
+                onClick={(e) => {
+                  if (e.detail > 0) e.currentTarget.blur();
                   onSelectConversation({
                     accountKey: acc.accountKey,
                     channelId: ch.id,
@@ -481,8 +500,8 @@ export function ChannelSidebar({
                     serverName: acc.payload.server_name,
                     channelKind: ch.type,
                     isArchived: Boolean(ch.is_archived),
-                  })
-                }
+                  });
+                }}
               >
                 <IconHash size={15} />
                 <span className="nav-row-label">{ch.name}</span>
@@ -500,40 +519,142 @@ export function ChannelSidebar({
             </div>
           )}
           {mediaChannels.map((ch) => {
-            const isConnectedHere =
+            const isThisChannel = Boolean(
               mediaState &&
-              mediaState.status !== "idle" &&
-              mediaState.mode === "channel" &&
-              mediaState.accountKey === acc.accountKey &&
-              mediaState.channelId === ch.id;
+                mediaState.status !== "idle" &&
+                mediaState.mode === "channel" &&
+                mediaState.accountKey === acc.accountKey &&
+                mediaState.channelId === ch.id,
+            );
+            const isActiveHere = Boolean(isThisChannel && mediaState?.status !== "error");
+            const activeOccupantsMap = new Map<string, { userId: string; name: string }>();
+            const resolveName = (uid: string, rawName: string): string => {
+              const cleaned = sanitizeSingleLineText(rawName).trim();
+              if (cleaned) return cleaned;
+              if (uid.toLowerCase() === acc.payload.user_id.toLowerCase()) {
+                return acc.payload.display_name || acc.payload.username || "You";
+              }
+              const friend = acc.friends.find((f) => f.peer_user_id?.toLowerCase() === uid.toLowerCase());
+              return friend?.display_name || friend?.peer_handle || "Member";
+            };
+            for (const occ of acc.channelOccupants.get(ch.id) ?? []) {
+              const key = occ.userId.toLowerCase();
+              activeOccupantsMap.set(key, {
+                userId: occ.userId,
+                name: resolveName(occ.userId, occ.name),
+              });
+            }
+            if (
+              isThisChannel &&
+              (mediaState?.status === "connected" || mediaState?.status === "reconnecting")
+            ) {
+              for (const p of mediaState.participants) {
+                if (p.identity === "local-preview") continue;
+                const uid = p.isLocal ? acc.payload.user_id : p.identity;
+                const key = uid.toLowerCase();
+                const display = p.isLocal
+                  ? (acc.payload.display_name || acc.payload.username || p.name)
+                  : resolveName(p.identity, p.name);
+                activeOccupantsMap.set(key, { userId: uid, name: display });
+              }
+            }
+            const activeOccupants = [...activeOccupantsMap.values()];
+            const isRowActive = isMediaChannelRowActive({
+              accountKey: acc.accountKey,
+              channelId: ch.id,
+              activeConversation,
+              mediaState,
+              showMediaStage,
+            });
+            return (
+              <div key={ch.id} className="video-channel-item">
+                <button
+                  type="button"
+                  className={`nav-row ${isRowActive ? "active" : ""}`}
+                  aria-current={isRowActive ? "page" : undefined}
+                  title={isActiveHere ? `Focus ${ch.name}` : `Join ${ch.name} (encrypted voice & video)`}
+                  aria-label={`${isActiveHere ? "Focus" : "Join"} ${ch.name} video channel`}
+                  onClick={(e) => {
+                    if (e.detail > 0) e.currentTarget.blur();
+                    if (isActiveHere && onFocusMediaStage) {
+                      onFocusMediaStage();
+                    } else if (onJoinMediaChannel) {
+                      onJoinMediaChannel(acc.accountKey, ch.id, ch.name);
+                    } else {
+                      onSelectConversation({
+                        accountKey: acc.accountKey,
+                        channelId: ch.id,
+                        kind: "channel",
+                        title: ch.name,
+                        serverName: acc.payload.server_name,
+                        channelKind: ch.type,
+                        isArchived: Boolean(ch.is_archived),
+                      });
+                    }
+                  }}
+                >
+                  <IconVideo size={15} />
+                  <span className="nav-row-label">{ch.name}</span>
+                  {isThisChannel && mediaState?.status === "connected" && (
+                    <span className="trust-pill verified">Live</span>
+                  )}
+                  {isThisChannel && (mediaState?.status === "connecting" || mediaState?.status === "reconnecting") && (
+                    <span className="trust-pill warning">
+                      {mediaState.status === "reconnecting" ? "Reconnecting" : "Connecting"}
+                    </span>
+                  )}
+                  {isThisChannel && mediaState?.status === "error" && (
+                    <span className="trust-pill danger">Error</span>
+                  )}
+                </button>
+                {activeOccupants.length > 0 && (
+                  <div className="video-channel-occupants" role="list" aria-label={`Active in ${ch.name}`}>
+                    {activeOccupants.map((occ) => (
+                      <div key={occ.userId} className="video-channel-occupant" role="listitem">
+                        <span className="video-channel-occupant-dot" aria-hidden="true" />
+                        <span className="video-channel-occupant-name">{occ.name}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          <div className="sidebar-section-header">
+            <span>Campfires ({campfireChannels.length})</span>
+          </div>
+          {campfireChannels.length === 0 && (
+            <div className="muted" style={{ fontSize: "0.78em", padding: "4px 6px" }}>
+              No campfires yet.
+            </div>
+          )}
+          {campfireChannels.map((ch) => {
+            const rs = acc.readStates.get(ch.id);
+            const unread = rs?.unread_count ?? 0;
+            const rowActive = isSelected(acc.accountKey, ch.id);
             return (
               <button
                 key={ch.id}
                 type="button"
-                className={`nav-row ${isSelected(acc.accountKey, ch.id) || isConnectedHere ? "active" : ""}`}
-                title={isConnectedHere ? `Focus ${ch.name}` : `Join ${ch.name} (encrypted voice & video)`}
-                aria-label={`${isConnectedHere ? "Focus" : "Join"} ${ch.name} video channel`}
-                onClick={() => {
-                  if (isConnectedHere && onFocusMediaStage) {
-                    onFocusMediaStage();
-                  } else if (onJoinMediaChannel) {
-                    onJoinMediaChannel(acc.accountKey, ch.id, ch.name);
-                  } else {
-                    onSelectConversation({
-                      accountKey: acc.accountKey,
-                      channelId: ch.id,
-                      kind: "channel",
-                      title: ch.name,
-                      serverName: acc.payload.server_name,
-                      channelKind: ch.type,
-                      isArchived: Boolean(ch.is_archived),
-                    });
-                  }
+                className={`nav-row ${rowActive ? "active" : ""}`}
+                aria-current={rowActive ? "page" : undefined}
+                onClick={(e) => {
+                  if (e.detail > 0) e.currentTarget.blur();
+                  onSelectConversation({
+                    accountKey: acc.accountKey,
+                    channelId: ch.id,
+                    kind: "channel",
+                    title: ch.name,
+                    serverName: acc.payload.server_name,
+                    channelKind: ch.type,
+                    isArchived: Boolean(ch.is_archived),
+                  });
                 }}
               >
-                <IconVideo size={15} />
+                <IconFlame size={15} />
                 <span className="nav-row-label">{ch.name}</span>
-                {isConnectedHere && <span className="trust-pill verified">Live</span>}
+                {unread > 0 && <span className="nav-unread">{unread}</span>}
               </button>
             );
           })}
@@ -551,12 +672,17 @@ export function ChannelSidebar({
     <aside className={`channel-sidebar${open ? " open" : ""}`} aria-label="Channels and contacts">
       {mode === "server" && activeAccount ? renderServer(activeAccount) : renderHome()}
 
-      {mediaState && mediaState.status !== "idle" && (
+      {!showMediaStage &&
+        mediaState &&
+        (mediaState.status === "connecting" ||
+          mediaState.status === "connected" ||
+          mediaState.status === "reconnecting") && (
         <VoiceDock
           media={mediaState}
           onFocusStage={() => onFocusMediaStage?.()}
           onToggleMic={() => onToggleMediaMic?.()}
           onToggleDeafen={() => onToggleMediaDeafen?.()}
+          onToggleCam={() => onToggleMediaCam?.()}
           onToggleScreenShare={() => onToggleMediaScreenShare?.()}
           onDisconnect={() => onDisconnectMedia?.()}
         />

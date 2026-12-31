@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { HotkeyService, normalizeHotkeyStatus } from "../src/services/hotkeyService.ts";
 import {
   AUDIO_PROCESSING_STORAGE_KEY,
   LiveKitJsMediaTransport,
   clampVolume,
+  formatMediaConnectError,
   loadAudioProcessingPrefs,
   setActiveAudioProcessingPrefs,
   shouldUseWssProxy,
@@ -94,6 +97,7 @@ function makeFakeLk(opts: {
   e2eeSupported: boolean;
   room?: LiveKitLikeRoom;
   onSetKey?: (buf: ArrayBufferLike) => void;
+  onRoomOptions?: (roomOpts: Record<string, unknown>) => void;
   connectThrows?: Error;
 }): LiveKitLikeModule {
   return {
@@ -104,7 +108,8 @@ function makeFakeLk(opts: {
       }
     },
     Room: class {
-      constructor() {
+      constructor(roomOpts: Record<string, unknown>) {
+        opts.onRoomOptions?.(roomOpts);
         const r = opts.room ?? makeFakeRoom().room;
         if (opts.connectThrows) {
           const orig = r.connect.bind(r);
@@ -128,6 +133,8 @@ function makeFakeLk(opts: {
       LocalTrackPublished: "localTrackPublished",
       LocalTrackUnpublished: "localTrackUnpublished",
       ActiveSpeakersChanged: "activeSpeakersChanged",
+      Reconnecting: "reconnecting",
+      Reconnected: "reconnected",
       Disconnected: "disconnected",
     },
     Track: {
@@ -1509,4 +1516,351 @@ test("LiveKitJsMediaTransport attaches app audio loopback, degrades to video-onl
   const beforeDisconnectStops = globalStops;
   await transport.disconnect();
   assert.ok(globalStops > beforeDisconnectStops);
+});
+
+test("MediaTransport enables SFrame E2EE before room.connect and emits connecting immediately in joinVideoChannel", async () => {
+  const { room, calls } = makeFakeRoom();
+  const statuses: string[] = [];
+  const transport = new LiveKitJsMediaTransport({
+    lkLoader: async () => makeFakeLk({ e2eeSupported: true, room }),
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+    enumerateNavigatorDevices: async () => [],
+  });
+  transport.onStateChange((st) => statuses.push(st.status));
+
+  let resolveJoin!: (v: any) => void;
+  const fakeAcc = {
+    accountKey: "acc1",
+    payload: { server_url: "https://example.org", ca_pem: null },
+    client: {
+      joinChannel: () =>
+        new Promise((resolve) => {
+          resolveJoin = resolve;
+        }),
+      leaveChannel: async () => {},
+      startStream: async () => {},
+      stopStream: async () => {},
+    },
+  } as any;
+
+  const joinPromise = transport.joinVideoChannel(fakeAcc, "ch-lounge", "Lounge");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(statuses[0], "connecting");
+  assert.equal(transport.getState().status, "connecting");
+
+  resolveJoin({
+    livekit_url: "wss://example.org/lk",
+    token: "tok",
+    mek: new Uint8Array(32).fill(0x21),
+  });
+  await joinPromise;
+
+  const e2eeIdx = calls.indexOf("e2ee:true");
+  const connectIdx = calls.findIndex((c) => c.startsWith("connect:"));
+  assert.ok(e2eeIdx >= 0 && connectIdx >= 0, "Expected both e2ee:true and connect");
+  assert.ok(e2eeIdx < connectIdx, `Expected setE2EEEnabled(true) before connect, got ${calls.join(", ")}`);
+  assert.equal(transport.getState().status, "connected");
+  await transport.disconnect();
+
+  // Failure during joinChannel transitions state to error (not silent idle)
+  const failingAcc = {
+    ...fakeAcc,
+    client: {
+      ...fakeAcc.client,
+      joinChannel: async () => {
+        throw new Error("LiveKit unavailable");
+      },
+    },
+  } as any;
+  await assert.rejects(() => transport.joinVideoChannel(failingAcc, "ch-lounge", "Lounge"), /LiveKit unavailable/);
+  assert.equal(transport.getState().status, "error");
+  assert.match(transport.getState().error ?? "", /LiveKit unavailable/);
+});
+
+test("MediaTransport keeps call connected when initial mic or camera capture throws", async () => {
+  const { room } = makeFakeRoom();
+  room.localParticipant.setMicrophoneEnabled = async (enabled: boolean) => {
+    if (enabled) {
+      const err = new Error("No mic device");
+      err.name = "NotFoundError";
+      throw err;
+    }
+  };
+  room.localParticipant.setCameraEnabled = async (enabled: boolean) => {
+    if (enabled) {
+      const err = new Error("Camera busy");
+      err.name = "NotFoundError";
+      throw err;
+    }
+  };
+
+  const transport = new LiveKitJsMediaTransport({
+    lkLoader: async () => makeFakeLk({ e2eeSupported: true, room }),
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+    enumerateNavigatorDevices: async () => [],
+  });
+
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Lounge",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://example.org/lk",
+    token: "tok",
+    mek: new Uint8Array(32).fill(0x55),
+    startWithVideo: true,
+    startMicEnabled: true,
+  });
+
+  const st = transport.getState();
+  assert.equal(st.status, "connected");
+  assert.equal(st.e2eeActive, true);
+  assert.equal(st.micEnabled, false);
+  assert.equal(st.camEnabled, false);
+  assert.match(st.error ?? "", /Microphone unavailable/);
+  assert.match(st.error ?? "", /Camera unavailable/);
+  await transport.disconnect();
+});
+
+test("Unexpected Disconnected in channel mode moves to error and calls leaveChannel; explicit disconnect moves to idle", async () => {
+  const { room, handlers } = makeFakeRoom();
+  const leaveCalls: string[] = [];
+  const transport = new LiveKitJsMediaTransport({
+    lkLoader: async () => makeFakeLk({ e2eeSupported: true, room }),
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+    enumerateNavigatorDevices: async () => [],
+  });
+
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch-drop",
+    title: "Lounge",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://example.org/lk",
+    token: "tok",
+    mek: new Uint8Array(32).fill(0x33),
+    roomApi: {
+      leaveChannel: async (cid) => {
+        leaveCalls.push(cid);
+      },
+    },
+  });
+
+  for (const fn of handlers.get("disconnected") ?? []) {
+    fn();
+  }
+  await new Promise((r) => setTimeout(r, 10));
+
+  const droppedState = transport.getState();
+  assert.equal(droppedState.status, "error");
+  assert.equal(droppedState.mode, "channel");
+  assert.equal(droppedState.channelId, "ch-drop");
+  assert.match(droppedState.error ?? "", /dropped/i);
+  assert.deepEqual(leaveCalls, ["ch-drop"]);
+
+  // Explicit disconnect resets cleanly to idle
+  await transport.disconnect();
+  assert.equal(transport.getState().status, "idle");
+});
+
+test("Desktop UI regressions: toast-bar fixed overlay, floating VoiceDock hidden on desktop, VoiceDock has camera toggle", () => {
+  const srcRoot = path.resolve(import.meta.dirname, "../src");
+  const appTsx = fs.readFileSync(path.join(srcRoot, "App.tsx"), "utf8");
+  const stylesCss = fs.readFileSync(path.join(srcRoot, "styles.css"), "utf8");
+  const voiceDockTsx = fs.readFileSync(path.join(srcRoot, "components/VoiceDock.tsx"), "utf8");
+  const inspectorTsx = fs.readFileSync(path.join(srcRoot, "components/InspectorDrawer.tsx"), "utf8");
+
+  assert.match(appTsx, /className="toast-bar"/);
+  assert.doesNotMatch(appTsx, /className="toast"/);
+  assert.match(stylesCss, /\.toast,\s*\.toast-bar\s*\{[\s\S]*?position:\s*fixed;/);
+  assert.match(stylesCss, /\.voice-dock\.mobile-floating-voice-dock\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(stylesCss, /grid-template-rows:\s*minmax\(0,\s*1fr\);/);
+  assert.match(voiceDockTsx, /onToggleCam/);
+  assert.match(voiceDockTsx, /IconVideo/);
+  assert.match(inspectorTsx, /m\.userId\.toLowerCase\(\)\s*!==\s*account\.payload\.user_id\.toLowerCase\(\)/);
+});
+
+test("MediaTransport passes singlePeerConnection: false, preserves real connect error over synchronous Disconnected, and releases channel seat", async () => {
+  const { room, handlers } = makeFakeRoom();
+  let capturedOpts: Record<string, unknown> | undefined;
+  const leaveCalls: string[] = [];
+
+  room.connect = async () => {
+    // Mirror CoreRoom.connect() failAttempt: emits Disconnected before rejecting.
+    for (const fn of handlers.get("disconnected") ?? []) {
+      fn();
+    }
+    throw new Error("could not establish signal connection: Websocket closed");
+  };
+
+  const transport = new LiveKitJsMediaTransport({
+    lkLoader: async () =>
+      makeFakeLk({
+        e2eeSupported: true,
+        room,
+        onRoomOptions: (opts) => {
+          capturedOpts = opts;
+        },
+      }),
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+    enumerateNavigatorDevices: async () => [],
+  });
+
+  await assert.rejects(
+    () =>
+      transport.connect({
+        mode: "channel",
+        accountKey: "acc1",
+        channelId: "ch-fail",
+        title: "Lounge",
+        serverUrl: "https://family.example.org",
+        livekitUrl: "wss://family.example.org/livekit?access_token=should-strip",
+        token: "tok",
+        mek: new Uint8Array(32).fill(0x44),
+        roomApi: {
+          leaveChannel: async (cid) => {
+            leaveCalls.push(cid);
+          },
+        },
+      }),
+    (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      assert.match(msg, /could not establish signal connection: Websocket closed/);
+      assert.match(msg, /wss:\/\/family\.example\.org\/livekit/);
+      assert.doesNotMatch(msg, /should-strip/);
+      assert.doesNotMatch(msg, /dropped/i);
+      return true;
+    },
+  );
+
+  assert.equal(capturedOpts?.singlePeerConnection, false);
+  assert.equal(capturedOpts?.adaptiveStream, false);
+  assert.equal(capturedOpts?.dynacast, false);
+  assert.deepEqual(capturedOpts?.publishDefaults, {
+    simulcast: false,
+    backupCodec: false,
+    dtx: false,
+    red: false,
+  });
+  const st = transport.getState();
+  assert.equal(st.status, "error");
+  assert.match(st.error ?? "", /could not establish signal connection: Websocket closed/);
+  assert.doesNotMatch(st.error ?? "", /dropped/i);
+  assert.deepEqual(leaveCalls, ["ch-fail"]);
+});
+
+test("formatMediaConnectError surfaces loopback LiveKit URL mismatch and media port hints", () => {
+  const loopbackMsg = formatMediaConnectError(
+    new Error("could not establish signal connection: Websocket error"),
+    {
+      serverUrl: "https://family.example.org",
+      livekitUrl: "wss://localhost/livekit?access_token=secret",
+    },
+  );
+  assert.match(loopbackMsg, /CAMPFIRE_LIVEKIT_PUBLIC_URL/);
+  assert.match(loopbackMsg, /wss:\/\/localhost\/livekit/);
+  assert.match(loopbackMsg, /https:\/\/family\.example\.org/);
+  assert.doesNotMatch(loopbackMsg, /secret/);
+
+  const pcMsg = formatMediaConnectError(new Error("could not establish pc connection"), {
+    serverUrl: "https://family.example.org",
+    livekitUrl: "wss://family.example.org/livekit",
+  });
+  assert.match(pcMsg, /7882\/udp/);
+  assert.match(pcMsg, /7881\/tcp/);
+  assert.match(pcMsg, /rtc\.use_external_ip/);
+});
+
+test("LiveKitJsMediaTransport keeps local videoTrack across transient reconnecting/empty publications", async () => {
+  const { room, handlers } = makeFakeRoom();
+  const fakeCamTrack = {
+    kind: "video",
+    readyState: "live",
+    stop: () => {},
+  } as unknown as MediaStreamTrack;
+  const camPub: LiveKitLikePublication = {
+    kind: "video",
+    source: "camera",
+    track: { kind: "video", mediaStreamTrack: fakeCamTrack },
+  };
+  room.localParticipant.setCameraEnabled = async (enabled: boolean) => {
+    room.localParticipant.isCameraEnabled = enabled;
+    if (enabled) {
+      room.localParticipant.trackPublications.set("cam", camPub);
+    } else {
+      room.localParticipant.trackPublications.delete("cam");
+    }
+  };
+
+  let capturedOpts: Record<string, unknown> | undefined;
+  const transport = new LiveKitJsMediaTransport({
+    lkLoader: async () =>
+      makeFakeLk({
+        e2eeSupported: true,
+        room,
+        onRoomOptions: (opts) => {
+          capturedOpts = opts;
+        },
+      }),
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+    enumerateNavigatorDevices: async () => [],
+  });
+
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch-cam",
+    title: "Lounge",
+    serverUrl: "https://family.example.org",
+    livekitUrl: "wss://family.example.org/livekit",
+    token: "tok",
+    mek: new Uint8Array(32).fill(0x55),
+    startMicEnabled: false,
+    startWithVideo: true,
+  });
+
+  assert.equal(capturedOpts?.adaptiveStream, false);
+  assert.equal(capturedOpts?.dynacast, false);
+  assert.equal(capturedOpts?.singlePeerConnection, false);
+  assert.deepEqual(capturedOpts?.publishDefaults, {
+    simulcast: false,
+    backupCodec: false,
+    dtx: false,
+    red: false,
+  });
+
+  const initialLocal = transport.getState().participants.find((p) => p.isLocal);
+  assert.equal(initialLocal?.camEnabled, true);
+  assert.equal(initialLocal?.videoTrack, fakeCamTrack);
+
+  // Simulate transient reconnect clearing publications while the live track is still active.
+  room.localParticipant.trackPublications.clear();
+  for (const fn of handlers.get("reconnecting") ?? []) fn();
+  for (const fn of handlers.get("localTrackUnpublished") ?? []) fn(camPub);
+
+  const reconnectingState = transport.getState();
+  assert.equal(reconnectingState.status, "reconnecting");
+  const reconnLocal = reconnectingState.participants.find((p) => p.isLocal);
+  assert.equal(reconnLocal?.camEnabled, true);
+  assert.equal(reconnLocal?.videoTrack, fakeCamTrack);
+
+  // Disabling the camera clears the cached local video track immediately.
+  await transport.setCamEnabled(false);
+  const offLocal = transport.getState().participants.find((p) => p.isLocal);
+  assert.equal(offLocal?.camEnabled, false);
+  assert.equal(offLocal?.videoTrack, null);
+
+  await transport.disconnect();
 });

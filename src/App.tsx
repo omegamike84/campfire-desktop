@@ -4,6 +4,7 @@ import type { DmThread, HearthStatus, PresenceStatus } from "@campfire/sdk/brows
 import type { AccountManager, AccountRuntimeState } from "./services/accountManager";
 import { AvatarCache } from "./services/avatarCache";
 import {
+  createEncryptedPoll,
   fetchDecryptedTraces,
   fetchHearthStatus,
   postBlobTrace,
@@ -357,6 +358,7 @@ export function App() {
     setMessagesByConv,
     setAvatarUrls,
     setCustomEmojisByAcc,
+    setSlashCommands,
     setRemoteActivities,
     setIncomingCall,
     setFpModal,
@@ -505,8 +507,12 @@ export function App() {
         activeView={activeView}
         homeUnreadCount={homeUnread}
         serverIcons={serverIcons}
-        onSelectHome={() => setActiveView("home")}
+        onSelectHome={() => {
+          if (mediaStateRef.current.status === "error") handleDisconnectMedia();
+          setActiveView("home");
+        }}
         onSelectAccount={(ak) => {
+          if (mediaStateRef.current.status === "error") handleDisconnectMedia();
           setActiveView(ak);
           const acc = accounts.find((a) => a.accountKey === ak);
           if (acc) void fetchHearthStatus(acc).then(setHearthStatus);
@@ -526,12 +532,16 @@ export function App() {
         avatarUrls={avatarUrls}
         remoteActivities={remoteActivities}
         mediaState={mediaState}
+        showMediaStage={showMediaStage}
         collapseOffline={prefs.collapse_offline_group}
         globalPresence={prefs.global_presence}
         soundsEnabled={prefs.sounds_enabled}
         userRole={userRole}
         onToggleCollapseOffline={() => updatePrefs({ collapse_offline_group: !prefs.collapse_offline_group })}
         onSelectConversation={(ref) => {
+          if (mediaStateRef.current.status === "error") {
+            handleDisconnectMedia();
+          }
           setActiveConv(ref);
           setShowMediaStage(false);
           setSidebarOpen(false);
@@ -543,6 +553,7 @@ export function App() {
         onFocusMediaStage={() => setShowMediaStage(true)}
         onToggleMediaMic={handleToggleMediaMic}
         onToggleMediaDeafen={handleToggleMediaDeafen}
+        onToggleMediaCam={handleToggleMediaCam}
         onToggleMediaScreenShare={handleToggleMediaScreenShare}
         onDisconnectMedia={handleDisconnectMedia}
         onStartDm={handleStartDm}
@@ -561,6 +572,9 @@ export function App() {
           setShowMetaContact(true);
         }}
         onSelectMetaContact={(mc) => {
+          if (mediaStateRef.current.status === "error") {
+            handleDisconnectMedia();
+          }
           const first = mc.members[0];
           if (!first) return;
           const acc = accounts.find((a) => a.accountKey === first.accountKey);
@@ -701,7 +715,18 @@ export function App() {
             updatePrefs({ video_device: id });
             void mediaRef.current?.switchVideoDevice(id).catch(() => {});
           }}
-          onCloseStage={() => setShowMediaStage(false)}
+          onReconnect={
+            mediaState.mode === "channel" && mediaState.accountKey && mediaState.channelId
+              ? () => handleJoinVideoChannel(mediaState.accountKey!, mediaState.channelId!, mediaState.title)
+              : undefined
+          }
+          onCloseStage={() => {
+            if (mediaStateRef.current.status === "error") {
+              handleDisconnectMedia();
+            } else {
+              setShowMediaStage(false);
+            }
+          }}
         />
       ) : activeConv && activeAccount ? (
         <ChatView
@@ -786,10 +811,25 @@ export function App() {
           }}
           onCancelP2p={(transferId) => p2pRef.current?.cancel(transferId)}
           onOpenPollModal={() => setShowPollModal(true)}
+          onCreateQuickPoll={async (question, options) => {
+            try {
+              await createEncryptedPoll(activeAccount, activeConv.channelId, question, options, false);
+              showToast(`Created poll: ${question}`);
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onChangeStatus={(status) => {
+            updatePrefs({ global_presence: status });
+            void managerRef.current?.setGlobalPresence(status, prefsRef.current.sync_global_presence);
+          }}
+          onChangeTheme={(preset) => updatePrefs({ theme_preset: preset })}
+          onOpenSettings={() => setShowSettings(true)}
+          onShowToast={showToast}
           onOpenArchiveModal={() => setShowArchiveModal(true)}
           onOpenFingerprint={() => {
             if (!activeConv.peerUserId) {
-              showToast("Safety fingerprint is only available for direct messages.");
+              void openServerFingerprint(activeConv.accountKey);
               return;
             }
             void openPeerFingerprint(activeConv.accountKey, activeConv.peerUserId, activeConv.title, activeConv.channelId);
@@ -928,13 +968,17 @@ export function App() {
         />
       )}
 
-      {mediaState.status !== "idle" && (
+      {!showMediaStage &&
+        (mediaState.status === "connecting" ||
+          mediaState.status === "connected" ||
+          mediaState.status === "reconnecting") && (
         <VoiceDock
           className="mobile-floating-voice-dock"
           media={mediaState}
           onFocusStage={() => setShowMediaStage(true)}
           onToggleMic={handleToggleMediaMic}
           onToggleDeafen={handleToggleMediaDeafen}
+          onToggleCam={handleToggleMediaCam}
           onToggleScreenShare={handleToggleMediaScreenShare}
           onDisconnect={handleDisconnectMedia}
         />
@@ -1018,7 +1062,7 @@ export function App() {
       />
 
       {toast && (
-        <div className="toast" role="status" aria-live="polite">
+        <div className="toast-bar" role="status" aria-live="polite">
           {toast}
         </div>
       )}

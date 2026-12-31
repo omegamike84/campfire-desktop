@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
+import type { PresenceStatus } from "@campfire/sdk/browser";
+import {
+  executeClientSlashCommand,
+  mergeSlashCommands,
+} from "../utils/slashCommands";
 import {
   computeVirtualWindow,
   parseChatMessage,
@@ -30,6 +35,7 @@ import { ConfirmModal } from "./ConfirmModal";
 import {
   IconClose,
   IconDownload,
+  IconFlame,
   IconHash,
   IconImport,
   IconPanel,
@@ -99,8 +105,13 @@ interface ChatViewProps {
   onAcceptP2p?: (transferId: string) => void;
   onCancelP2p?: (transferId: string) => void;
   onOpenPollModal: () => void;
+  onCreateQuickPoll?: (question: string, options: string[]) => Promise<void>;
   onOpenArchiveModal: () => void;
   onOpenFingerprint: () => void;
+  onChangeStatus?: (status: PresenceStatus) => void;
+  onChangeTheme?: (preset: string) => void;
+  onOpenSettings?: () => void;
+  onShowToast?: (msg: string) => void;
   onManageGroupDm?: () => void;
   onStartAudioCall?: () => void;
   onStartVideoCall?: () => void;
@@ -251,8 +262,13 @@ export function ChatView({
   onAcceptP2p,
   onCancelP2p,
   onOpenPollModal,
+  onCreateQuickPoll,
   onOpenArchiveModal,
   onOpenFingerprint,
+  onChangeStatus,
+  onChangeTheme,
+  onOpenSettings,
+  onShowToast,
   onManageGroupDm,
   onStartAudioCall,
   onStartVideoCall,
@@ -447,9 +463,14 @@ export function ChatView({
     }
   }, [visibleMessages, previewUrls, onRequestPreview]);
 
+  const mergedSlashCommands = useMemo(
+    () => mergeSlashCommands(conversation.kind, slashCommands),
+    [conversation.kind, slashCommands],
+  );
+
   const slashSuggestions = useMemo(
-    () => filterSlashCommands(draft, slashCommands, 8),
-    [draft, slashCommands],
+    () => filterSlashCommands(draft, mergedSlashCommands, 10),
+    [draft, mergedSlashCommands],
   );
 
   const mentionMatch = useMemo(() => {
@@ -527,7 +548,21 @@ export function ChatView({
         await onEdit(editingMsg.message_id, text);
         setEditingMsg(null);
       } else {
-        await onSend(text, replyTo?.message_id ?? null);
+        const handledLocally = await executeClientSlashCommand(text, {
+          conversationKind: conversation.kind,
+          availableCommands: mergedSlashCommands,
+          onSendText: (nextText) => onSend(nextText, replyTo?.message_id ?? null),
+          onOpenPollModal,
+          onCreateQuickPoll,
+          onOpenFingerprint,
+          onChangeStatus,
+          onChangeTheme,
+          onOpenSettings,
+          onNotify: onShowToast,
+        });
+        if (!handledLocally) {
+          await onSend(text, replyTo?.message_id ?? null);
+        }
         setReplyTo(null);
       }
       setDraft("");
@@ -603,6 +638,17 @@ export function ChatView({
         const cmd = slashSuggestions[slashIdx % slashSuggestions.length];
         if (cmd) setDraft(`/${cmd.name} `);
         return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        const cmd = slashSuggestions[slashIdx % slashSuggestions.length];
+        const trimmed = draft.trim();
+        if (cmd && trimmed.startsWith("/") && !/\s/.test(trimmed)) {
+          if (trimmed.slice(1).toLowerCase() !== cmd.name.toLowerCase()) {
+            e.preventDefault();
+            setDraft(`/${cmd.name} `);
+            return;
+          }
+        }
       }
     }
     // ArrowUp quick-edit when composer is empty and not currently editing.
@@ -706,6 +752,8 @@ export function ChatView({
           )}
           {conversation.channelKind === "video" || conversation.channelKind === "voice" ? (
             <IconVideo size={18} />
+          ) : conversation.channelKind === "campfire" ? (
+            <IconFlame size={18} />
           ) : (
             <IconHash size={18} />
           )}

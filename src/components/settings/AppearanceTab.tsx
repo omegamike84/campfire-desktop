@@ -156,15 +156,36 @@ export function AppearanceTab({
           </label>
 
           <label className="field">
-            <span className="field-label">UI Scale ({prefs.ui_scale.toFixed(2)}×)</span>
+            <span className="row-between">
+              <span className="field-label">UI Scale ({prefs.ui_scale.toFixed(2)}×)</span>
+              {Math.round(prefs.ui_scale * 100) !== 115 && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => onUpdatePrefs({ ui_scale: 1.15, ui_scale_v2: true })}
+                >
+                  Reset (1.15×)
+                </button>
+              )}
+            </span>
             <input
               type="range"
               min={MIN_UI_SCALE}
               max={MAX_UI_SCALE}
               step={0.05}
               value={prefs.ui_scale}
-              onInput={(e) => onUpdatePrefs({ ui_scale: Number((e.target as HTMLInputElement).value) })}
+              onInput={(e) =>
+                onUpdatePrefs({
+                  ui_scale: Number((e.target as HTMLInputElement).value),
+                  ui_scale_v2: true,
+                })
+              }
             />
+            <span className="row-between muted" style={{ fontSize: "0.75em" }}>
+              <span>{Math.round(MIN_UI_SCALE * 100)}%</span>
+              <span>115% (default)</span>
+              <span>{Math.round(MAX_UI_SCALE * 100)}%</span>
+            </span>
           </label>
         </div>
 

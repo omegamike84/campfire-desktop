@@ -116,7 +116,6 @@ export function AdminModal({
         <div
           ref={cardRef}
           className="modal-card wide"
-          style={{ maxWidth: "1040px", width: "min(96vw, 1040px)", maxHeight: "90vh" }}
         >
           <div className="modal-header">
             <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
@@ -129,7 +128,7 @@ export function AdminModal({
           </div>
 
           {!staff ? (
-            <div className="modal-body">
+            <div className="modal-body" style={{ flex: 1 }}>
               <AdminBanner
                 kind="error"
                 message="You do not have staff permissions on this server. Only Owners, Admins, and Moderators can open the Server Admin panel."

@@ -114,7 +114,22 @@ export async function storeLoadPreferences(): Promise<DesktopPreferences> {
   if (!raw) return { ...DEFAULT_PREFERENCES };
   try {
     const parsed = JSON.parse(raw) as Partial<DesktopPreferences>;
-    return { ...DEFAULT_PREFERENCES, ...parsed };
+    const needsScaleUpgrade = !parsed.ui_scale_v2;
+    const upgradedScale =
+      needsScaleUpgrade &&
+      (parsed.ui_scale === undefined || Math.abs(parsed.ui_scale - 1.0) < 0.001)
+        ? DEFAULT_PREFERENCES.ui_scale
+        : (parsed.ui_scale ?? DEFAULT_PREFERENCES.ui_scale);
+    const merged: DesktopPreferences = {
+      ...DEFAULT_PREFERENCES,
+      ...parsed,
+      ui_scale: upgradedScale,
+      ui_scale_v2: true,
+    };
+    if (needsScaleUpgrade) {
+      void storeSavePreferences(merged).catch(() => {});
+    }
+    return merged;
   } catch {
     return { ...DEFAULT_PREFERENCES };
   }

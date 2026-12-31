@@ -118,6 +118,7 @@ export interface LiveKitLikePublication {
   kind: string;
   source?: string;
   track?: LiveKitLikeTrack | null;
+  videoTrack?: LiveKitLikeTrack | null;
   isMuted?: boolean;
   isSubscribed?: boolean;
   setSubscribed?: (subscribed: boolean) => void;
@@ -130,6 +131,7 @@ export interface LiveKitLikeParticipant {
   isCameraEnabled?: boolean;
   isScreenShareEnabled?: boolean;
   trackPublications: Map<string, LiveKitLikePublication>;
+  getTrackPublication?: (source: string) => LiveKitLikePublication | undefined;
 }
 
 export interface LiveKitLikeLocalParticipant extends LiveKitLikeParticipant {
@@ -165,8 +167,9 @@ export interface LiveKitTransportDeps {
   proxyOps?: ProxyOps;
   audioOutputOps?: AudioOutputOps;
   getDisplayMedia?: (constraints: DisplayMediaStreamOptions) => Promise<MediaStream>;
+  getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
   enumerateNavigatorDevices?: () => Promise<MediaDeviceInfo[]>;
-  createWorker?: () => Worker | null;
+  createWorker?: () => Worker | null | Promise<Worker | null>;
   createAudioContext?: () => AudioContext | null;
   createAudioElement?: () => HTMLAudioElement | null;
   createAppAudioLoopback?: () => AppAudioLoopbackLike;
@@ -266,6 +269,51 @@ export function shouldUseWssProxy(caPem?: string | null, livekitUrl?: string): b
   return /^wss:\/\//i.test(livekitUrl.trim());
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+export function formatMediaConnectError(
+  err: unknown,
+  params: Pick<MediaConnectParams, "serverUrl" | "livekitUrl">,
+): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  let safeLkUrl = "";
+  let lkHost = "";
+  try {
+    const u = new URL(params.livekitUrl);
+    safeLkUrl = `${u.protocol}//${u.host}${u.pathname}`;
+    lkHost = u.hostname;
+  } catch {
+    safeLkUrl = "";
+  }
+  let safeServerOrigin = "";
+  let serverHost = "";
+  try {
+    const s = new URL(params.serverUrl);
+    safeServerOrigin = `${s.protocol}//${s.host}`;
+    serverHost = s.hostname;
+  } catch {
+    safeServerOrigin = "";
+  }
+
+  if (lkHost && serverHost && isLoopbackHost(lkHost) && !isLoopbackHost(serverHost)) {
+    return `${raw} (Server returned LiveKit URL "${safeLkUrl}" for remote server "${safeServerOrigin}" — set CAMPFIRE_LIVEKIT_PUBLIC_URL to your server's public wss:// URL in the server .env.)`;
+  }
+  if (/could not establish pc connection/i.test(raw)) {
+    return `Could not establish WebRTC media connection (${raw}). Signaling connected, so verify LiveKit media ports 7882/udp and 7881/tcp are open on the server and rtc.use_external_ip in livekit.yaml matches your network (false for LAN/Tailscale, true for public VPS).`;
+  }
+  if (
+    /signal connection|websocket|server was not reachable/i.test(raw) &&
+    safeLkUrl &&
+    !raw.includes(safeLkUrl)
+  ) {
+    return `${raw} (${safeLkUrl})`;
+  }
+  return raw;
+}
+
 function isScreenShareSource(source: string | undefined, lk: LiveKitLikeModule | null): boolean {
   if (!source) return false;
   const s = source.toLowerCase();
@@ -298,8 +346,9 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private readonly proxyOps: ProxyOps;
   private readonly audioOutputOps: AudioOutputOps;
   private readonly getDisplayMediaFn: (constraints: DisplayMediaStreamOptions) => Promise<MediaStream>;
+  private readonly getUserMediaFn: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
   private readonly enumerateNavigatorDevicesFn: () => Promise<MediaDeviceInfo[]>;
-  private readonly createWorkerFn: () => Worker | null;
+  private readonly createWorkerFn: () => Worker | null | Promise<Worker | null>;
   private readonly createAudioContextFn: () => AudioContext | null;
   private readonly createAudioElementFn: () => HTMLAudioElement | null;
   private readonly createAppAudioLoopbackFn: () => AppAudioLoopbackLike;
@@ -315,6 +364,9 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private screenStream: MediaStream | null = null;
   private screenVideoTrack: MediaStreamTrack | null = null;
   private screenAudioTrack: MediaStreamTrack | null = null;
+  private previewVideoTrack: MediaStreamTrack | null = null;
+  private lastLocalVideoTrack: MediaStreamTrack | null = null;
+  private preferredVideo = "Default";
   private appAudioLoopback: AppAudioLoopbackLike | null = null;
   private activeAppAudioTargetId: string | undefined = undefined;
   private screenEndedHandler: (() => void) | null = null;
@@ -348,6 +400,14 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         }
         return navigator.mediaDevices.getDisplayMedia(constraints);
       });
+    this.getUserMediaFn =
+      deps.getUserMedia ??
+      ((constraints) => {
+        if (!navigator?.mediaDevices?.getUserMedia) {
+          return Promise.reject(new Error("Camera access is unavailable in this environment."));
+        }
+        return navigator.mediaDevices.getUserMedia(constraints);
+      });
     this.enumerateNavigatorDevicesFn =
       deps.enumerateNavigatorDevices ??
       (() => {
@@ -356,11 +416,11 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       });
     this.createWorkerFn =
       deps.createWorker ??
-      (() => {
+      (async () => {
         if (typeof Worker === "undefined") return null;
-        return new Worker(new URL("livekit-client/e2ee-worker", import.meta.url), {
-          type: "module",
-        });
+        const mod = await import("livekit-client/e2ee-worker?worker");
+        const WorkerCtor = mod.default;
+        return new WorkerCtor();
       });
     this.createAudioContextFn =
       deps.createAudioContext ??
@@ -624,7 +684,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       let hasScreenPub = false;
       const watched = isLocal ? true : (this.screenWatchedMap.get(p.identity) ?? false);
       for (const pub of p.trackPublications.values()) {
-        const mst = pub.track?.mediaStreamTrack ?? null;
+        const mst = pub.track?.mediaStreamTrack ?? pub.videoTrack?.mediaStreamTrack ?? null;
         if (pub.kind === "video") {
           if (isScreenShareSource(pub.source, this.lk)) {
             hasScreenPub = true;
@@ -645,6 +705,29 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           } else {
             setSubIfChanged(pub, true);
             if (mst) audioTrack = mst;
+          }
+        }
+      }
+      if (isLocal) {
+        if (!this.state.camEnabled) {
+          this.lastLocalVideoTrack = null;
+          videoTrack = null;
+        } else if (videoTrack && videoTrack.readyState !== "ended") {
+          this.lastLocalVideoTrack = videoTrack;
+        } else {
+          const camSource = this.lk?.Track?.Source?.Camera ?? "camera";
+          const camPub = p.getTrackPublication?.(camSource);
+          const pubTrack =
+            camPub?.track?.mediaStreamTrack ?? camPub?.videoTrack?.mediaStreamTrack ?? null;
+          const livePubTrack =
+            pubTrack && pubTrack.readyState !== "ended" ? pubTrack : null;
+          const liveCachedTrack =
+            this.lastLocalVideoTrack && this.lastLocalVideoTrack.readyState !== "ended"
+              ? this.lastLocalVideoTrack
+              : null;
+          videoTrack = livePubTrack ?? liveCachedTrack ?? this.previewVideoTrack ?? null;
+          if (livePubTrack) {
+            this.lastLocalVideoTrack = livePubTrack;
           }
         }
       }
@@ -807,7 +890,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       // Fail-closed E2EE worker creation BEFORE connecting to SFU.
       let worker: Worker | null = null;
       try {
-        worker = this.createWorkerFn();
+        worker = await this.createWorkerFn();
       } catch (err) {
         await cleanupLocal();
         const detail = err instanceof Error ? err.message : String(err);
@@ -815,10 +898,32 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       }
       if (!worker) {
         await cleanupLocal();
-        failClosed("SFrame encryption worker is unavailable in this runtime. Refusing unencrypted media connection.");
+        return failClosed("SFrame encryption worker is unavailable in this runtime. Refusing unencrypted media connection.");
       }
-      localWorker = worker;
-      this.worker = worker;
+      const activeWorker = worker;
+      if (this.connectGen !== myGen) {
+        try {
+          activeWorker.terminate();
+        } catch {
+          // ignore
+        }
+        await cleanupLocal();
+        return;
+      }
+      localWorker = activeWorker;
+      this.worker = activeWorker;
+      if (typeof activeWorker.addEventListener === "function") {
+        activeWorker.addEventListener("error", () => {
+          if (this.disconnectPromise || this.connectGen !== myGen || this.worker !== activeWorker) return;
+          this.connectGen += 1;
+          this.disconnectPromise = this.handleUnexpectedDisconnect(
+            "SFrame encryption worker failed to load.",
+            true,
+          ).finally(() => {
+            this.disconnectPromise = null;
+          });
+        });
+      }
 
       const keyProvider = new lk.ExternalE2EEKeyProvider();
       this.keyProvider = keyProvider;
@@ -849,9 +954,23 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         };
       }
       const roomOpts: Record<string, unknown> = {
-        adaptiveStream: true,
-        dynacast: true,
+        // Keep media and publish state stable under Linux WebKitGTK (GStreamer webrtcbin)
+        // with SFrame E2EE: adaptiveStream pauses remote tracks without track.attach(),
+        // dynacast halts local RTP when alone, and simulcast/backupCodec/dtx/red trigger
+        // SFU ConnectionQuality.LOST -> full reconnect -> track.restartTrack() every ~30s.
+        adaptiveStream: false,
+        dynacast: false,
         autoSubscribe: false,
+        // Use the standard dual-PC /rtc signaling path rather than /rtc/v1
+        // offer-with-join, which fails fallback under Tauri CSP / WSS proxy
+        // and triggers negotiation bugs on Linux WebKitGTK (GStreamer webrtcbin).
+        singlePeerConnection: false,
+        publishDefaults: {
+          simulcast: false,
+          backupCodec: false,
+          dtx: false,
+          red: false,
+        },
         e2ee: { keyProvider, worker },
         audioCaptureDefaults: {
           echoCancellation: audioProcessing.echoCancellation,
@@ -920,11 +1039,24 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           this.syncParticipants();
         });
       }
+      // LiveKit's CoreRoom.connect emits Disconnected synchronously before rejecting
+      // on connection failure; ignore it until connect() succeeds so catch(err)
+      // preserves the real error instead of masking it as a dropped session.
+      let connectCompleted = false;
       room.on(ev.Disconnected, () => {
-        if (this.disconnectPromise || this.connectGen !== myGen || this.room !== room) return;
+        if (!connectCompleted || this.disconnectPromise || this.connectGen !== myGen || this.room !== room) return;
         this.connectGen += 1;
-        void this.teardownRemoteAndLocal(false);
+        this.disconnectPromise = this.handleUnexpectedDisconnect().finally(() => {
+          this.disconnectPromise = null;
+        });
       });
+
+      // Enable SFrame E2EE BEFORE connecting so initial transceivers are armed with frame cryptors.
+      await room.setE2EEEnabled(true);
+      if (this.connectGen !== myGen) {
+        await cleanupLocal();
+        return;
+      }
 
       if (relayRtcConfig) {
         await room.connect(connectUrl, params.token, { rtcConfig: relayRtcConfig });
@@ -935,12 +1067,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         await cleanupLocal();
         return;
       }
-
-      await room.setE2EEEnabled(true);
-      if (this.connectGen !== myGen) {
-        await cleanupLocal();
-        return;
-      }
+      connectCompleted = true;
 
       this.preferredOutput = params.preferredDevices?.output || "Default";
       if (params.preferredDevices) {
@@ -965,12 +1092,28 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         this.scheduleOutputRoute(this.preferredOutput);
       }
 
-      await room.localParticipant.setMicrophoneEnabled(
-        startMic,
-        startMic ? audioProcessing : undefined,
-      );
+      const captureWarnings: string[] = [];
+      if (startMic) {
+        try {
+          await room.localParticipant.setMicrophoneEnabled(true, audioProcessing);
+        } catch (micErr) {
+          this.state.micEnabled = false;
+          captureWarnings.push(
+            `Microphone unavailable (${micErr instanceof Error ? micErr.message : String(micErr)})`,
+          );
+        }
+      } else {
+        await room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+      }
       if (startVideo) {
-        await room.localParticipant.setCameraEnabled(true);
+        try {
+          await room.localParticipant.setCameraEnabled(true);
+        } catch (camErr) {
+          this.state.camEnabled = false;
+          captureWarnings.push(
+            `Camera unavailable (${camErr instanceof Error ? camErr.message : String(camErr)})`,
+          );
+        }
       }
       if (this.connectGen !== myGen) {
         await cleanupLocal();
@@ -979,15 +1122,19 @@ export class LiveKitJsMediaTransport implements MediaTransport {
 
       this.state.status = "connected";
       this.state.e2eeActive = true;
+      this.state.error = captureWarnings.length > 0 ? captureWarnings.join(" · ") : null;
       this.syncParticipants();
     } catch (err) {
       if (this.connectGen !== myGen) {
         await cleanupLocal();
         return;
       }
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = this.state.e2eeBlockedReason ?? formatMediaConnectError(err, params);
       await cleanupLocal();
       await this.cleanupResources();
+      if (params.mode === "channel" && params.roomApi?.leaveChannel) {
+        await params.roomApi.leaveChannel(params.channelId).catch(() => {});
+      }
       this.activeParams = null;
       this.activeRoomApi = null;
       this.state = {
@@ -1005,13 +1152,66 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         inputMode,
       };
       this.emit();
-      throw err;
+      if (err instanceof Error && msg === err.message) {
+        throw err;
+      }
+      throw new Error(msg);
     } finally {
       mekCopy.fill(0);
       if (params.mek instanceof Uint8Array) {
         params.mek.fill(0);
       }
     }
+  }
+
+  private async preparePreConnect(
+    params: Pick<
+      MediaConnectParams,
+      "mode" | "accountKey" | "channelId" | "dmId" | "callId" | "title" | "inputMode"
+    >,
+  ): Promise<number> {
+    const myGen = ++this.connectGen;
+    await this.disconnectInternal(true, myGen);
+    if (this.connectGen !== myGen) return myGen;
+    this.state = {
+      ...defaultState(),
+      status: "connecting",
+      mode: params.mode,
+      accountKey: params.accountKey,
+      channelId: params.channelId,
+      dmId: params.dmId ?? null,
+      callId: params.callId ?? null,
+      title: params.title,
+      inputMode: params.inputMode ?? this.state.inputMode,
+    };
+    this.emit();
+    return myGen;
+  }
+
+  private setPreConnectError(
+    myGen: number,
+    params: Pick<
+      MediaConnectParams,
+      "mode" | "accountKey" | "channelId" | "dmId" | "callId" | "title" | "inputMode"
+    >,
+    err: unknown,
+  ): void {
+    if (this.connectGen !== myGen) return;
+    const msg = err instanceof Error ? err.message : String(err);
+    this.state = {
+      ...defaultState(),
+      status: "error",
+      mode: params.mode,
+      accountKey: params.accountKey,
+      channelId: params.channelId,
+      dmId: params.dmId ?? null,
+      callId: params.callId ?? null,
+      title: params.title,
+      e2eeActive: false,
+      error: msg,
+      inputMode: params.inputMode ?? this.state.inputMode,
+    };
+    this.emit();
   }
 
   async joinVideoChannel(
@@ -1024,7 +1224,31 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       preferredDevices?: PreferredMediaDevices;
     } = {},
   ): Promise<void> {
-    const joined = await acc.client.joinChannel(channelId);
+    const preMeta = {
+      mode: "channel" as const,
+      accountKey: acc.accountKey,
+      channelId,
+      title,
+      inputMode: options.inputMode ?? "voice_activity",
+    };
+    const preGen = await this.preparePreConnect(preMeta);
+    if (this.connectGen !== preGen) return;
+    let joined;
+    try {
+      joined = await acc.client.joinChannel(channelId);
+    } catch (err) {
+      this.setPreConnectError(preGen, preMeta, err);
+      throw err;
+    }
+    if (this.connectGen !== preGen) return;
+    const relayFields = joined as {
+      relay_only?: boolean;
+      relay_ice_servers?: Array<{
+        urls: string | string[];
+        username?: string | null;
+        credential?: string | null;
+      }>;
+    };
     await this.connect({
       mode: "channel",
       accountKey: acc.accountKey,
@@ -1037,6 +1261,14 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       mek: joined.mek ?? null,
       startWithVideo: options.startWithVideo ?? false,
       inputMode: options.inputMode ?? "voice_activity",
+      relayOnly: Boolean(relayFields.relay_only),
+      relayIceServers: Array.isArray(relayFields.relay_ice_servers)
+        ? relayFields.relay_ice_servers.map((entry) => ({
+            urls: entry.urls,
+            ...(entry.username ? { username: entry.username } : {}),
+            ...(entry.credential ? { credential: entry.credential } : {}),
+          }))
+        : undefined,
       preferredDevices: options.preferredDevices,
       roomApi: {
         leaveChannel: (cid) => acc.client.leaveChannel(cid),
@@ -1103,7 +1335,27 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       preferredDevices?: PreferredMediaDevices;
     } = {},
   ): Promise<string> {
-    const call = await acc.client.ringDmCall(dmId, callType);
+    const preMeta = {
+      mode: "dm_call" as const,
+      accountKey: acc.accountKey,
+      channelId: dmId,
+      dmId,
+      title,
+      inputMode: options.inputMode ?? "voice_activity",
+    };
+    const preGen = await this.preparePreConnect(preMeta);
+    if (this.connectGen !== preGen) return "";
+    let call;
+    try {
+      call = await acc.client.ringDmCall(dmId, callType);
+    } catch (err) {
+      this.setPreConnectError(preGen, preMeta, err);
+      throw err;
+    }
+    if (this.connectGen !== preGen) {
+      await acc.client.endDmCall(dmId, call.call_id).catch(() => {});
+      return "";
+    }
     try {
       await this.joinDmCall(acc, dmId, call.call_id, title, callType === "video", options);
     } catch (err) {
@@ -1124,7 +1376,25 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       preferredDevices?: PreferredMediaDevices;
     } = {},
   ): Promise<void> {
-    const accepted = await acc.client.acceptDmCall(dmId, callId);
+    const preMeta = {
+      mode: "dm_call" as const,
+      accountKey: acc.accountKey,
+      channelId: dmId,
+      dmId,
+      callId,
+      title,
+      inputMode: options.inputMode ?? "voice_activity",
+    };
+    const preGen = await this.preparePreConnect(preMeta);
+    if (this.connectGen !== preGen) return;
+    let accepted;
+    try {
+      accepted = await acc.client.acceptDmCall(dmId, callId);
+    } catch (err) {
+      this.setPreConnectError(preGen, preMeta, err);
+      throw err;
+    }
+    if (this.connectGen !== preGen) return;
     await this.joinDmCall(acc, dmId, callId, title, isVideo, {
       ...options,
       federatedJoin: accepted.federated_join,
@@ -1143,7 +1413,65 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     await acc.client.endDmCall(dmId, callId);
   }
 
-  private async teardownRemoteAndLocal(notifyApi: boolean): Promise<void> {
+  private async handleUnexpectedDisconnect(
+    overrideError?: string,
+    isE2eeBlocked = false,
+  ): Promise<void> {
+    const prevParams = this.activeParams;
+    const prevApi = this.activeRoomApi;
+    const hadStream = this.screenStreamRegistered;
+    const inputMode = this.state.inputMode;
+
+    await this.stopScreenShareInternal(false);
+    await this.cleanupResources();
+
+    this.activeParams = null;
+    this.activeRoomApi = null;
+    this.screenStreamRegistered = false;
+    this.speakingIds.clear();
+    this.screenWatchedMap.clear();
+
+    if (prevParams?.mode === "channel" || isE2eeBlocked) {
+      const msg =
+        overrideError ?? "Voice/video connection dropped. Click Reconnect to rejoin.";
+      this.state = {
+        ...defaultState(),
+        status: "error",
+        mode: prevParams?.mode ?? this.state.mode,
+        accountKey: prevParams?.accountKey ?? this.state.accountKey,
+        channelId: prevParams?.channelId ?? this.state.channelId,
+        dmId: prevParams?.dmId ?? this.state.dmId,
+        callId: prevParams?.callId ?? this.state.callId,
+        title: prevParams?.title ?? this.state.title,
+        e2eeActive: false,
+        e2eeBlockedReason: isE2eeBlocked ? msg : null,
+        error: msg,
+        inputMode,
+      };
+      this.emit();
+    } else {
+      this.state = { ...defaultState(), inputMode };
+      this.emit();
+    }
+
+    if (prevParams && prevApi) {
+      if (hadStream && prevApi.stopStream) {
+        await prevApi.stopStream(prevParams.channelId).catch(() => {});
+      }
+      if (prevParams.mode === "channel" && prevApi.leaveChannel) {
+        await prevApi.leaveChannel(prevParams.channelId).catch(() => {});
+      } else if (
+        prevParams.mode === "dm_call" &&
+        prevParams.dmId &&
+        prevApi.endDmCall &&
+        isE2eeBlocked
+      ) {
+        await prevApi.endDmCall(prevParams.dmId, prevParams.callId ?? undefined).catch(() => {});
+      }
+    }
+  }
+
+  private async teardownRemoteAndLocal(notifyApi: boolean, emitIdle = true): Promise<void> {
     const params = this.activeParams;
     const api = this.activeRoomApi;
     const hadStream = this.screenStreamRegistered;
@@ -1157,7 +1485,9 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     this.speakingIds.clear();
     this.screenWatchedMap.clear();
     this.state = { ...defaultState(), inputMode: this.state.inputMode };
-    this.emit();
+    if (emitIdle) {
+      this.emit();
+    }
 
     if (notifyApi && params && api) {
       if (hadStream && api.stopStream) {
@@ -1172,14 +1502,20 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   }
 
   private async disconnectInternal(notifyApi: boolean, preserveGen?: number): Promise<void> {
+    const emitIdle = preserveGen === undefined;
     if (preserveGen === undefined) {
       this.connectGen += 1;
     }
     if (this.disconnectPromise) {
       await this.disconnectPromise;
+      if (emitIdle && this.state.status !== "idle") {
+        this.stopPreviewVideoTrack();
+        this.state = { ...defaultState(), inputMode: this.state.inputMode };
+        this.emit();
+      }
       return;
     }
-    this.disconnectPromise = this.teardownRemoteAndLocal(notifyApi).finally(() => {
+    this.disconnectPromise = this.teardownRemoteAndLocal(notifyApi, emitIdle).finally(() => {
       this.disconnectPromise = null;
     });
     await this.disconnectPromise;
@@ -1202,13 +1538,82 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     }
   }
 
+  private stopPreviewVideoTrack(): void {
+    const track = this.previewVideoTrack;
+    this.previewVideoTrack = null;
+    if (track) {
+      try {
+        track.stop();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private syncLocalPreviewTile(): void {
+    const withoutPreview = this.state.participants.filter((p) => p.identity !== "local-preview");
+    if (this.previewVideoTrack) {
+      this.state.participants = [
+        {
+          identity: "local-preview",
+          name: "You (Camera Preview)",
+          isLocal: true,
+          isSpeaking: false,
+          muted: !this.state.micEnabled,
+          camEnabled: true,
+          screenSharing: false,
+          screenWatched: false,
+          volume: 1,
+          localMuted: false,
+          videoTrack: this.previewVideoTrack,
+          screenTrack: null,
+          audioTrack: null,
+          screenAudioTrack: null,
+        },
+        ...withoutPreview,
+      ];
+    } else {
+      this.state.participants = withoutPreview;
+    }
+  }
+
   async setCamEnabled(enabled: boolean): Promise<void> {
     this.state.camEnabled = enabled;
+    if (!enabled) {
+      this.lastLocalVideoTrack = null;
+    }
     if (this.room) {
+      if (enabled) {
+        // Release standalone preview track before LiveKit acquires the camera (avoids V4L2 busy errors).
+        this.stopPreviewVideoTrack();
+      }
       await this.room.localParticipant.setCameraEnabled(enabled);
       this.syncParticipants();
-    } else {
+      return;
+    }
+    if (!enabled) {
+      this.stopPreviewVideoTrack();
+      this.syncLocalPreviewTile();
       this.emit();
+      return;
+    }
+    try {
+      const videoConstraint: MediaTrackConstraints | boolean =
+        this.preferredVideo && this.preferredVideo !== "Default"
+          ? { deviceId: { ideal: this.preferredVideo } }
+          : true;
+      const stream = await this.getUserMediaFn({ video: videoConstraint, audio: false });
+      const track = stream.getVideoTracks()[0] ?? null;
+      this.stopPreviewVideoTrack();
+      this.previewVideoTrack = track;
+      this.syncLocalPreviewTile();
+      this.emit();
+    } catch (err) {
+      this.state.camEnabled = false;
+      this.stopPreviewVideoTrack();
+      this.syncLocalPreviewTile();
+      this.emit();
+      throw err;
     }
   }
 
@@ -1239,11 +1644,12 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         : { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
 
     // Acquire the new stream BEFORE stopping any existing share so cancelling preserves it.
+    const wantDisplayAudio = includeAudio && !appAudioTargetId;
     let stream: MediaStream;
     try {
       stream = await this.getDisplayMediaFn({
         video: dims,
-        audio: includeAudio && !appAudioTargetId,
+        audio: wantDisplayAudio,
       });
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
@@ -1251,7 +1657,23 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         // User canceled picker cleanly.
         return false;
       }
-      throw err;
+      if (wantDisplayAudio) {
+        // Some Wayland/WebKitGTK environments reject display audio capture; retry video-only.
+        try {
+          stream = await this.getDisplayMediaFn({
+            video: dims,
+            audio: false,
+          });
+        } catch (retryErr) {
+          const retryName = retryErr instanceof Error ? retryErr.name : "";
+          if (retryName === "NotAllowedError" || retryName === "AbortError") {
+            return false;
+          }
+          throw retryErr;
+        }
+      } else {
+        throw err;
+      }
     }
 
     const videoTrack = stream.getVideoTracks()[0];
@@ -1347,6 +1769,11 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     try {
       await this.room.localParticipant.publishTrack(videoTrack, {
         source: screenSource,
+        simulcast: false,
+        screenShareEncoding: {
+          maxBitrate: preset === "1080p60" ? 4_500_000 : 2_500_000,
+          maxFramerate: preset === "1080p60" ? 60 : 30,
+        },
       });
       if (audioTrack) {
         try {
@@ -1534,7 +1961,14 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   }
 
   async switchVideoDevice(deviceId: string, _label?: string): Promise<void> {
-    if (!this.room || !deviceId) return;
+    if (!deviceId) return;
+    this.preferredVideo = deviceId;
+    if (!this.room) {
+      if (this.state.camEnabled) {
+        await this.setCamEnabled(true);
+      }
+      return;
+    }
     const target = deviceId === "Default" ? "default" : deviceId;
     await this.room.switchActiveDevice("videoinput", target);
   }
@@ -1581,6 +2015,8 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   }
 
   private async cleanupResources(): Promise<void> {
+    this.stopPreviewVideoTrack();
+    this.lastLocalVideoTrack = null;
     if (this.outputRouteTimer !== null) {
       clearTimeout(this.outputRouteTimer);
       this.outputRouteTimer = null;
