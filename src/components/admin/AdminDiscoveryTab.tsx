@@ -171,7 +171,12 @@ export function AdminDiscoveryTab({ client, onConfirm, onToast }: AdminDiscovery
 
   const handleToggleHub = async (
     hubId: string,
-    patch: { send_telemetry?: boolean; list_publicly?: boolean; enable_constellation_dms?: boolean },
+    patch: {
+      send_telemetry?: boolean;
+      list_publicly?: boolean;
+      enable_constellation_dms?: boolean;
+      trust_hop1_vouchers?: boolean;
+    },
   ) => {
     setBusy(true);
     setError(null);
@@ -510,7 +515,54 @@ export function AdminDiscoveryTab({ client, onConfirm, onToast }: AdminDiscovery
                       />
                       Constellation DMs
                     </label>
+                    <label style={{ display: "flex", alignItems: "center", gap: "5px" }}>
+                      <input
+                        type="checkbox"
+                        checked={hub.trust_hop1_vouchers ?? true}
+                        disabled={busy}
+                        aria-label={`Trust Hop-1 sibling vouchers from ${hub.nexus_url}`}
+                        onChange={(e) =>
+                          void handleToggleHub(hub.id, {
+                            trust_hop1_vouchers: (e.target as HTMLInputElement).checked,
+                          })
+                        }
+                      />
+                      Trust Hop-1 vouchers
+                    </label>
                   </div>
+                  {hub.endorsed_mesh_peers && hub.endorsed_mesh_peers.length > 0 && (
+                    <div
+                      style={{
+                        fontSize: "0.78em",
+                        padding: "6px 8px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px dashed var(--cf-border)",
+                        display: "grid",
+                        gap: "3px",
+                      }}
+                    >
+                      <span className="muted">
+                        Endorsed Hop-1 sibling supernodes ({hub.endorsed_mesh_peers.length}):
+                      </span>
+                      {hub.endorsed_mesh_peers.map((peer) => (
+                        <div
+                          key={peer.nexus_id}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            gap: "8px",
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <span>{peer.url}</span>
+                          <span className="muted" title={peer.nexus_id}>
+                            {peer.nexus_id.slice(0, 12)}…
+                            {peer.accept_failover ? " · failover" : ""}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {(hub.voucher_expires_at || hub.last_error || (hub.enable_constellation_dms && !hub.has_cached_voucher)) && (
                     <div style={{ fontSize: "0.78em", display: "flex", gap: "8px", flexWrap: "wrap" }}>
                       {hub.voucher_expires_at ? (
