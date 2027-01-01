@@ -10,6 +10,7 @@ import {
   type NativeAudioDeviceListDto,
   type NativeAudioEngineStatusDto,
   type NativeAudioEventDto,
+  type NativeAudioParticipantDto,
 } from "./nativeMediaBridge.ts";
 
 function localBytesToBase64(bytes: Uint8Array): string {
@@ -86,6 +87,7 @@ export interface MediaRoomApi {
     options: { streamType?: string; preset?: string; hasAudio?: boolean },
   ) => Promise<unknown>;
   stopStream?: (channelId: string) => Promise<unknown>;
+  refreshJoin?: () => Promise<{ livekitUrl: string; token: string }>;
 }
 
 export interface MediaConnectParams {
@@ -185,6 +187,7 @@ export interface LiveKitLikeLocalParticipant extends LiveKitLikeParticipant {
 }
 
 export interface LiveKitLikeRoom {
+  state?: string;
   localParticipant: LiveKitLikeLocalParticipant;
   remoteParticipants: Map<string, LiveKitLikeParticipant>;
   on(event: string, listener: (...args: any[]) => void): unknown;
@@ -218,6 +221,8 @@ export interface LiveKitTransportDeps {
   invokeFn?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   createChannel?: <T>() => { onmessage: (msg: T) => void };
   getNativeAudioStatus?: () => Promise<NativeAudioEngineStatusDto | null>;
+  warmWebRtc?: () => void;
+  warmMicCapture?: (audioProcessing: AudioProcessingPrefs) => Promise<MediaStream | null>;
 }
 
 interface RemoteAudioPipeline {
@@ -402,8 +407,15 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private readonly invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   private readonly createChannelFn: <T>() => { onmessage: (msg: T) => void };
   private readonly getNativeAudioStatusFn: () => Promise<NativeAudioEngineStatusDto | null>;
+  private readonly warmWebRtcFn: () => void;
+  private readonly warmMicCaptureFn: (audioProcessing: AudioProcessingPrefs) => Promise<MediaStream | null>;
 
   private lk: LiveKitLikeModule | null = null;
+  private lkPromise: Promise<LiveKitLikeModule> | null = null;
+  private platformPromise: Promise<string> | null = null;
+  private nativeAudioStatusPromise: Promise<NativeAudioEngineStatusDto | null> | null = null;
+  private webRtcWarmed = false;
+  private nativeHandoffInFlight = false;
   private room: LiveKitLikeRoom | null = null;
   private nativeAudioActive = false;
   private nativeHandoffParams: MediaConnectParams | null = null;
@@ -544,6 +556,104 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           return null;
         }
       });
+    this.warmWebRtcFn =
+      deps.warmWebRtc ??
+      (() => {
+        if (typeof RTCPeerConnection !== "function") return;
+        try {
+          const pc = new RTCPeerConnection();
+          void pc
+            .createOffer()
+            .catch(() => {})
+            .finally(() => {
+              try {
+                pc.close();
+              } catch {
+                // ignore
+              }
+            });
+        } catch {
+          // ignore
+        }
+      });
+    this.warmMicCaptureFn =
+      deps.warmMicCapture ??
+      (async (audioProcessing: AudioProcessingPrefs) => {
+        if (typeof navigator === "undefined" || typeof navigator.mediaDevices?.getUserMedia !== "function") {
+          return null;
+        }
+        try {
+          return await navigator.mediaDevices.getUserMedia({ audio: audioProcessing, video: false });
+        } catch {
+          return null;
+        }
+      });
+  }
+
+  private loadLiveKit(): Promise<LiveKitLikeModule> {
+    if (!this.lkPromise) {
+      this.lkPromise = this.lkLoader().catch((err) => {
+        this.lkPromise = null;
+        throw err;
+      });
+    }
+    return this.lkPromise;
+  }
+
+  private getCachedPlatform(): Promise<string> {
+    if (!this.platformPromise) {
+      this.platformPromise = this.getPlatformFn().catch(() => "linux");
+    }
+    return this.platformPromise;
+  }
+
+  private getCachedNativeAudioStatus(): Promise<NativeAudioEngineStatusDto | null> {
+    if (!this.nativeAudioStatusPromise) {
+      this.nativeAudioStatusPromise = this.getNativeAudioStatusFn()
+        .then((res) => {
+          if (res === null) {
+            this.nativeAudioStatusPromise = null;
+          }
+          return res;
+        })
+        .catch(() => {
+          this.nativeAudioStatusPromise = null;
+          return null;
+        });
+    }
+    return this.nativeAudioStatusPromise;
+  }
+
+  private warmWebRtcPipeline(): void {
+    if (this.webRtcWarmed) return;
+    this.webRtcWarmed = true;
+    this.warmWebRtcFn();
+  }
+
+  prewarm(): void {
+    void this.loadLiveKit().catch(() => {});
+    void this.getCachedPlatform().catch(() => {});
+    void this.getCachedNativeAudioStatus().catch(() => {});
+    this.warmWebRtcPipeline();
+  }
+
+  private applyNativeParticipantSnapshot(participants: NativeAudioParticipantDto[]): void {
+    this.state.participants = participants.map((p) => ({
+      identity: p.identity,
+      name: p.name || p.identity,
+      isLocal: p.is_local,
+      isSpeaking: this.speakingIds.has(p.identity) || p.speaking,
+      muted: p.is_local ? !this.state.micEnabled : p.muted,
+      camEnabled: p.has_video,
+      screenSharing: p.has_screen_share,
+      screenWatched: false,
+      volume: clampVolume(this.participantVolumes.get(p.identity) ?? 1),
+      localMuted: this.participantLocalMuted.get(p.identity) ?? false,
+      videoTrack: null,
+      screenTrack: null,
+      audioTrack: null,
+      screenAudioTrack: null,
+    }));
   }
 
   private clearNativeHandoff(): void {
@@ -554,27 +664,49 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     this.nativeHandoffParams = null;
   }
 
-  private async handoffNativeToJs(opts: { startWithVideo: boolean }): Promise<boolean> {
+  private async handoffNativeToJs(
+    opts: { startWithVideo: boolean; preserveScreenWatched?: boolean } = { startWithVideo: false },
+  ): Promise<boolean> {
+    if (this.nativeHandoffInFlight) {
+      return false;
+    }
     if (!this.nativeAudioActive || !this.nativeHandoffParams || !this.nativeHandoffMek) {
       return false;
     }
-    const snapParams = this.nativeHandoffParams;
-    const mekCopy = new Uint8Array(this.nativeHandoffMek);
-    const currentMic = this.state.micEnabled;
-    const currentDeafened = this.state.deafened;
-    const nextGen = ++this.connectGen;
-    await this.disconnectInternal(false, nextGen);
-    await this.connect({
-      ...snapParams,
-      preferNativeAudio: false,
-      startWithVideo: opts.startWithVideo,
-      startMicEnabled: currentMic,
-      mek: mekCopy,
-    });
-    if (currentDeafened) {
-      this.setDeafened(true);
+    this.nativeHandoffInFlight = true;
+    try {
+      const snapParams = this.nativeHandoffParams;
+      const mekCopy = new Uint8Array(this.nativeHandoffMek);
+      const currentMic = this.state.micEnabled;
+      const currentDeafened = this.state.deafened;
+      const savedWatched = opts.preserveScreenWatched ? new Map(this.screenWatchedMap) : null;
+      const refreshed = await snapParams.roomApi?.refreshJoin?.().catch(() => null);
+      const nextGen = ++this.connectGen;
+      await this.disconnectInternal(false, nextGen);
+      await this.connect({
+        ...snapParams,
+        livekitUrl: refreshed?.livekitUrl || snapParams.livekitUrl,
+        token: refreshed?.token || snapParams.token,
+        preferNativeAudio: false,
+        startWithVideo: opts.startWithVideo,
+        startMicEnabled: currentMic,
+        mek: mekCopy,
+      });
+      if (savedWatched && savedWatched.size > 0) {
+        for (const [id, watched] of savedWatched.entries()) {
+          this.screenWatchedMap.set(id, watched);
+        }
+        if (this.room) {
+          this.syncParticipants();
+        }
+      }
+      if (currentDeafened) {
+        this.setDeafened(true);
+      }
+      return true;
+    } finally {
+      this.nativeHandoffInFlight = false;
     }
-    return true;
   }
 
   getState(): MediaState {
@@ -1011,12 +1143,27 @@ export class LiveKitJsMediaTransport implements MediaTransport {
 
   async connect(params: MediaConnectParams): Promise<void> {
     const myGen = ++this.connectGen;
-    const mek = params.mek;
+    let effectiveMek: Uint8Array | null | undefined = params.mek;
     const mekCopy = new Uint8Array(32);
+    let fallbackHandoffMek: Uint8Array | null = null;
     let localRoom: LiveKitLikeRoom | null = null;
     let localWorker: Worker | null = null;
     let localProxyId: string | null = null;
+    let warmMicStream: MediaStream | null = null;
     const inputMode = params.inputMode ?? "voice_activity";
+
+    const stopWarmMicStream = () => {
+      if (!warmMicStream) return;
+      const stream = warmMicStream;
+      warmMicStream = null;
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
+    };
 
     const failClosed = (reason: string): never => {
       this.state = {
@@ -1038,6 +1185,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     };
 
     const cleanupLocal = async () => {
+      stopWarmMicStream();
       if (localRoom) {
         const r = localRoom;
         localRoom = null;
@@ -1069,7 +1217,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       // Route audio-only calls to the native Rust LiveKit + SFrame engine when opted in and ready.
       let nativeStatus: NativeAudioEngineStatusDto | null = null;
       if (params.preferNativeAudio && !params.startWithVideo) {
-        nativeStatus = await this.getNativeAudioStatusFn();
+        nativeStatus = await this.getCachedNativeAudioStatus();
         if (this.connectGen !== myGen) return;
       }
       if (
@@ -1078,12 +1226,12 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           nativeStatus,
         ) === "native-audio"
       ) {
-        if (!validateSframeMek(mek)) {
+        if (!validateSframeMek(effectiveMek)) {
           failClosed(
             "Missing or invalid 32-byte SFrame MEK; refusing unencrypted media connection.",
           );
         }
-        const validMek = mek as Uint8Array;
+        const validMek = effectiveMek as Uint8Array;
         let relayServers: Array<{ urls: string[]; username?: string; credential?: string }> | undefined;
         if (params.relayOnly) {
           const turnOnly = filterTurnOnlyIceServers(params.relayIceServers);
@@ -1129,6 +1277,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         mekCopy.set(validMek);
         const mekB64 = localBytesToBase64(mekCopy);
         const handoffMek = new Uint8Array(mekCopy);
+        fallbackHandoffMek = handoffMek;
         mekCopy.fill(0);
 
         let connectUrl = params.livekitUrl;
@@ -1140,7 +1289,6 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           const proxied = await this.proxyOps.startWss(params.livekitUrl, params.serverUrl);
           localProxyId = proxied.proxy_id;
           if (this.connectGen !== myGen) {
-            handoffMek.fill(0);
             await cleanupLocal();
             return;
           }
@@ -1148,27 +1296,25 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           connectUrl = proxied.local_ws_url;
         }
 
+        let pendingNativeSnapshot: NativeAudioParticipantDto[] | null = null;
         const onEvent = this.createChannelFn<NativeAudioEventDto>();
         onEvent.onmessage = (ev: NativeAudioEventDto) => {
-          if (!this.nativeAudioActive || this.connectGen !== myGen) return;
+          if (this.connectGen !== myGen) return;
+          if (!this.nativeAudioActive) {
+            if (ev.type === "participant_snapshot") {
+              pendingNativeSnapshot = ev.participants;
+            }
+            return;
+          }
           if (ev.type === "participant_snapshot") {
-            this.state.participants = ev.participants.map((p) => ({
-              identity: p.identity,
-              name: p.name || p.identity,
-              isLocal: p.is_local,
-              isSpeaking: this.speakingIds.has(p.identity) || p.speaking,
-              muted: p.is_local ? !this.state.micEnabled : p.muted,
-              camEnabled: p.has_video,
-              screenSharing: p.has_screen_share,
-              screenWatched: false,
-              volume: clampVolume(this.participantVolumes.get(p.identity) ?? 1),
-              localMuted: this.participantLocalMuted.get(p.identity) ?? false,
-              videoTrack: null,
-              screenTrack: null,
-              audioTrack: null,
-              screenAudioTrack: null,
-            }));
+            this.applyNativeParticipantSnapshot(ev.participants);
             this.emit();
+            if (
+              ev.participants.some((p) => !p.is_local && p.has_video) &&
+              !this.nativeHandoffInFlight
+            ) {
+              void this.handoffNativeToJs({ startWithVideo: false });
+            }
           } else if (ev.type === "active_speakers") {
             this.speakingIds = new Set(ev.identities);
             this.scheduleSpeakingEmit();
@@ -1189,56 +1335,113 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         };
 
         const proc = loadAudioProcessingPrefs();
-        const res = await this.invokeFn<{
+        let res: {
           connected: boolean;
           e2ee_enabled: boolean;
           mic_enabled: boolean;
+          local_identity?: string;
+          local_name?: string;
           warnings?: string[];
-        }>("media_native_audio_connect", {
-          params: {
-            livekit_url: connectUrl,
-            token: params.token,
-            mek_b64: mekB64,
-            server_url: params.serverUrl,
-            start_mic_enabled: startMic,
-            ptt_mode: inputMode === "push_to_talk",
-            input_device: params.preferredDevices?.input,
-            output_device: params.preferredDevices?.output,
-            echo_cancellation: proc.echoCancellation,
-            noise_suppression: proc.noiseSuppression,
-            auto_gain_control: proc.autoGainControl,
-            relay_only: Boolean(params.relayOnly),
-            relay_ice_servers: relayServers,
-          },
-          onEvent,
-        });
-
-        if (this.connectGen !== myGen) {
-          handoffMek.fill(0);
+        } | null = null;
+        let nativeFallbackToJs = false;
+        try {
+          res = await this.invokeFn<{
+            connected: boolean;
+            e2ee_enabled: boolean;
+            mic_enabled: boolean;
+            local_identity?: string;
+            local_name?: string;
+            warnings?: string[];
+          }>("media_native_audio_connect", {
+            params: {
+              livekit_url: connectUrl,
+              token: params.token,
+              mek_b64: mekB64,
+              server_url: params.serverUrl,
+              start_mic_enabled: startMic,
+              ptt_mode: inputMode === "push_to_talk",
+              input_device: params.preferredDevices?.input,
+              output_device: params.preferredDevices?.output,
+              echo_cancellation: proc.echoCancellation,
+              noise_suppression: proc.noiseSuppression,
+              auto_gain_control: proc.autoGainControl,
+              relay_only: Boolean(params.relayOnly),
+              relay_ice_servers: relayServers,
+            },
+            onEvent,
+          });
+        } catch (nativeErr) {
+          if (this.connectGen !== myGen) {
+            await cleanupLocal();
+            return;
+          }
+          const msg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+          const isAuthOrNetworkOrSecurityError =
+            Boolean(this.state.e2eeBlockedReason) ||
+            /timed out|unreachable|invalid livekit|401|403|not allowed|refusing unencrypted|turn\/turns/i.test(
+              msg,
+            );
           await this.invokeFn("media_native_audio_disconnect").catch(() => {});
           await cleanupLocal();
+          if (isAuthOrNetworkOrSecurityError) {
+            throw nativeErr;
+          }
+          // Fall back safely to WebView LiveKit + SFrame on local native runtime/device/IPC errors.
+          nativeFallbackToJs = true;
+        }
+
+        if (!nativeFallbackToJs) {
+          if (this.connectGen !== myGen) {
+            await this.invokeFn("media_native_audio_disconnect").catch(() => {});
+            await cleanupLocal();
+            return;
+          }
+          if (!res?.connected || !res?.e2ee_enabled) {
+            await this.invokeFn("media_native_audio_disconnect").catch(() => {});
+            await cleanupLocal();
+            return failClosed("Native Rust audio engine refused connection without confirmed SFrame E2EE.");
+          }
+          const nativeRes = res;
+          const initialSnapshot = pendingNativeSnapshot as NativeAudioParticipantDto[] | null;
+
+          this.nativeAudioActive = true;
+          this.nativeHandoffParams = { ...params, mek: null };
+          this.nativeHandoffMek = handoffMek;
+          fallbackHandoffMek = null;
+          this.state.status = "connected";
+          this.state.e2eeActive = true;
+          this.state.e2eeBlockedReason = null;
+          this.state.error = null;
+          this.state.micEnabled = nativeRes.mic_enabled;
+          if (initialSnapshot && initialSnapshot.length > 0) {
+            this.applyNativeParticipantSnapshot(initialSnapshot);
+          } else if (nativeRes.local_identity) {
+            this.applyNativeParticipantSnapshot([
+              {
+                identity: nativeRes.local_identity,
+                name: nativeRes.local_name || nativeRes.local_identity,
+                is_local: true,
+                muted: !nativeRes.mic_enabled,
+                speaking: false,
+                has_video: false,
+                has_screen_share: false,
+              },
+            ]);
+          }
+          this.emit();
+          if (
+            initialSnapshot?.some((p) => !p.is_local && p.has_video) &&
+            !this.nativeHandoffInFlight
+          ) {
+            void this.handoffNativeToJs({ startWithVideo: false });
+          }
           return;
         }
-        if (!res?.connected || !res?.e2ee_enabled) {
-          handoffMek.fill(0);
-          await this.invokeFn("media_native_audio_disconnect").catch(() => {});
-          await cleanupLocal();
-          failClosed("Native Rust audio engine refused connection without confirmed SFrame E2EE.");
-        }
 
-        this.nativeAudioActive = true;
-        this.nativeHandoffParams = { ...params, mek: null };
-        this.nativeHandoffMek = handoffMek;
-        this.state.status = "connected";
-        this.state.e2eeActive = true;
-        this.state.e2eeBlockedReason = null;
-        this.state.error = null;
-        this.state.micEnabled = res.mic_enabled;
-        this.emit();
-        return;
+        effectiveMek = handoffMek;
       }
 
-      const lk = await this.lkLoader();
+      const lk = await this.loadLiveKit();
       if (this.connectGen !== myGen) return;
       this.lk = lk;
 
@@ -1249,12 +1452,27 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         );
       }
 
-      if (!validateSframeMek(mek)) {
+      if (!validateSframeMek(effectiveMek)) {
         failClosed(
           "Missing or invalid 32-byte SFrame MEK; refusing unencrypted media connection.",
         );
       }
-      const validMek = mek as Uint8Array;
+      const validMek = effectiveMek as Uint8Array;
+
+      const audioProcessing = loadAudioProcessingPrefs();
+      let relayRtcConfig: RTCConfiguration | undefined;
+      if (params.relayOnly) {
+        const turnOnly = filterTurnOnlyIceServers(params.relayIceServers);
+        if (turnOnly.length === 0) {
+          failClosed(
+            "Relayed federated call requires a TURN/TURNS relay server to protect your IP. Refusing direct connection.",
+          );
+        }
+        relayRtcConfig = {
+          iceTransportPolicy: "relay",
+          iceServers: turnOnly,
+        };
+      }
 
       this.activeParams = params;
       this.activeRoomApi = params.roomApi ?? null;
@@ -1290,42 +1508,51 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         params.isFederated && !params.relayOnly
           ? (params.federatedCaPem ?? null)
           : params.caPem;
-      if (shouldUseWssProxy(effectiveCaPem, params.livekitUrl)) {
-        const proxied = await this.proxyOps.startWss(params.livekitUrl, params.serverUrl);
-        localProxyId = proxied.proxy_id;
-        if (this.connectGen !== myGen) {
-          await cleanupLocal();
-          return;
-        }
+      const useProxy = shouldUseWssProxy(effectiveCaPem, params.livekitUrl);
+
+      // Run proxy startup, SFrame E2EE worker init, platform probe, and mic mDNS warmup in parallel.
+      const [proxySettled, workerSettled, platformSettled, warmMicSettled] = await Promise.allSettled([
+        useProxy ? this.proxyOps.startWss(params.livekitUrl, params.serverUrl) : Promise.resolve(null),
+        (async () => await this.createWorkerFn())(),
+        this.getCachedPlatform(),
+        startMic && !params.relayOnly
+          ? this.warmMicCaptureFn(audioProcessing).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      if (proxySettled.status === "fulfilled" && proxySettled.value) {
+        localProxyId = proxySettled.value.proxy_id;
         this.proxyId = localProxyId;
-        connectUrl = proxied.local_ws_url;
+        connectUrl = proxySettled.value.local_ws_url;
+      }
+      if (warmMicSettled.status === "fulfilled" && warmMicSettled.value) {
+        warmMicStream = warmMicSettled.value;
+      }
+      if (workerSettled.status === "fulfilled" && workerSettled.value) {
+        localWorker = workerSettled.value;
+        this.worker = localWorker;
       }
 
-      // Fail-closed E2EE worker creation BEFORE connecting to SFU.
-      let worker: Worker | null = null;
-      try {
-        worker = await this.createWorkerFn();
-      } catch (err) {
-        await cleanupLocal();
-        const detail = err instanceof Error ? err.message : String(err);
-        failClosed(`Failed to start SFrame encryption worker (${detail}). Refusing unencrypted media connection.`);
-      }
-      if (!worker) {
-        await cleanupLocal();
-        return failClosed("SFrame encryption worker is unavailable in this runtime. Refusing unencrypted media connection.");
-      }
-      const activeWorker = worker;
       if (this.connectGen !== myGen) {
-        try {
-          activeWorker.terminate();
-        } catch {
-          // ignore
-        }
         await cleanupLocal();
         return;
       }
-      localWorker = activeWorker;
-      this.worker = activeWorker;
+      if (proxySettled.status === "rejected") {
+        await cleanupLocal();
+        throw proxySettled.reason;
+      }
+      // Fail-closed E2EE worker validation BEFORE connecting to SFU.
+      if (workerSettled.status === "rejected") {
+        await cleanupLocal();
+        const err = workerSettled.reason;
+        const detail = err instanceof Error ? err.message : String(err);
+        return failClosed(`Failed to start SFrame encryption worker (${detail}). Refusing unencrypted media connection.`);
+      }
+      const activeWorker = workerSettled.value;
+      if (!activeWorker) {
+        await cleanupLocal();
+        return failClosed("SFrame encryption worker is unavailable in this runtime. Refusing unencrypted media connection.");
+      }
       if (typeof activeWorker.addEventListener === "function") {
         activeWorker.addEventListener("error", () => {
           if (this.disconnectPromise || this.connectGen !== myGen || this.worker !== activeWorker) return;
@@ -1346,28 +1573,17 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       } finally {
         mekCopy.fill(0);
         validMek.fill(0);
+        if (fallbackHandoffMek) {
+          fallbackHandoffMek.fill(0);
+          fallbackHandoffMek = null;
+        }
       }
       if (this.connectGen !== myGen) {
         await cleanupLocal();
         return;
       }
 
-      const audioProcessing = loadAudioProcessingPrefs();
-      let relayRtcConfig: RTCConfiguration | undefined;
-      if (params.relayOnly) {
-        const turnOnly = filterTurnOnlyIceServers(params.relayIceServers);
-        if (turnOnly.length === 0) {
-          await cleanupLocal();
-          failClosed(
-            "Relayed federated call requires a TURN/TURNS relay server to protect your IP. Refusing direct connection.",
-          );
-        }
-        relayRtcConfig = {
-          iceTransportPolicy: "relay",
-          iceServers: turnOnly,
-        };
-      }
-      const platform = (await this.getPlatformFn()).toLowerCase();
+      const platform = (platformSettled.status === "fulfilled" ? platformSettled.value : "linux").toLowerCase();
       const enableModernWebRtc = platform === "windows" || platform === "macos";
       const preferredVideoCodec = selectPreferredVideoCodec(platform);
       this.preferredVideoCodec = preferredVideoCodec;
@@ -1388,7 +1604,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           dtx: enableModernWebRtc,
           red: false,
         },
-        e2ee: { keyProvider, worker },
+        e2ee: { keyProvider, worker: activeWorker },
         audioCaptureDefaults: {
           echoCancellation: audioProcessing.echoCancellation,
           noiseSuppression: audioProcessing.noiseSuppression,
@@ -1452,25 +1668,57 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           this.emit();
         });
       }
+      // LiveKit's CoreRoom.connect emits Disconnected synchronously before rejecting
+      // on connection failure; ignore it until connect() succeeds so catch(err)
+      // preserves the real error instead of masking it as a dropped session.
+      // Also guard Connected / ConnectionStateChanged so initial connect finalizes
+      // cleanly after e2eeActive and initial mic/camera setup finish.
+      let connectCompleted = false;
+      const markReconnected = () => {
+        if (this.state.status !== "connected") {
+          this.state.status = "connected";
+          this.state.error = null;
+          this.syncParticipants();
+        }
+      };
       if (ev.Reconnecting) {
         room.on(ev.Reconnecting, () => {
-          if (this.connectGen !== myGen || this.room !== room) return;
-          this.state.status = "reconnecting";
-          this.emit();
+          if (this.disconnectPromise || this.connectGen !== myGen || this.room !== room) return;
+          if (this.state.status !== "reconnecting") {
+            this.state.status = "reconnecting";
+            this.emit();
+          }
         });
       }
       if (ev.Reconnected) {
         room.on(ev.Reconnected, () => {
-          if (this.connectGen !== myGen || this.room !== room) return;
+          if (this.disconnectPromise || this.connectGen !== myGen || this.room !== room) return;
           this.state.status = "connected";
           this.state.error = null;
           this.syncParticipants();
         });
       }
-      // LiveKit's CoreRoom.connect emits Disconnected synchronously before rejecting
-      // on connection failure; ignore it until connect() succeeds so catch(err)
-      // preserves the real error instead of masking it as a dropped session.
-      let connectCompleted = false;
+      if (ev.Connected) {
+        room.on(ev.Connected, () => {
+          if (!connectCompleted || this.disconnectPromise || this.connectGen !== myGen || this.room !== room) return;
+          markReconnected();
+        });
+      }
+      if (ev.ConnectionStateChanged) {
+        room.on(ev.ConnectionStateChanged, (connState: unknown) => {
+          if (!connectCompleted || this.disconnectPromise || this.connectGen !== myGen || this.room !== room) return;
+          const normalized = typeof connState === "string" ? connState.toLowerCase() : "";
+          if (normalized === "connected") {
+            markReconnected();
+          } else if (normalized === "reconnecting") {
+            if (this.state.status !== "reconnecting") {
+              this.state.status = "reconnecting";
+              this.emit();
+            }
+          }
+          // Ignore "signalreconnecting" (silent signal-only resume) and "disconnected" (handled by ev.Disconnected).
+        });
+      }
       room.on(ev.Disconnected, () => {
         if (!connectCompleted || this.disconnectPromise || this.connectGen !== myGen || this.room !== room) return;
         this.connectGen += 1;
@@ -1486,16 +1734,34 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         return;
       }
 
-      if (relayRtcConfig) {
-        await room.connect(connectUrl, params.token, { rtcConfig: relayRtcConfig });
-      } else {
-        await room.connect(connectUrl, params.token);
+      const connectOpts: Record<string, unknown> = {
+        peerConnectionTimeout: 22_000,
+        maxRetries: 2,
+        ...(relayRtcConfig ? { rtcConfig: relayRtcConfig } : {}),
+      };
+      try {
+        await room.connect(connectUrl, params.token, connectOpts);
+      } catch (firstErr) {
+        const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        if (
+          this.connectGen === myGen &&
+          /could not establish pc connection/i.test(firstMsg)
+        ) {
+          await room.connect(connectUrl, params.token, {
+            ...connectOpts,
+            peerConnectionTimeout: 15_000,
+          });
+        } else {
+          throw firstErr;
+        }
       }
       if (this.connectGen !== myGen) {
         await cleanupLocal();
         return;
       }
       connectCompleted = true;
+      // Release warmup mic stream before LiveKit acquires the microphone (avoids PipeWire/ALSA busy errors).
+      stopWarmMicStream();
 
       this.preferredOutput = params.preferredDevices?.output || "Default";
       if (params.preferredDevices) {
@@ -1548,7 +1814,8 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         return;
       }
 
-      this.state.status = "connected";
+      const roomState = typeof room.state === "string" ? room.state.toLowerCase() : "";
+      this.state.status = roomState === "reconnecting" ? "reconnecting" : "connected";
       this.state.e2eeActive = true;
       this.state.error = captureWarnings.length > 0 ? captureWarnings.join(" · ") : null;
       this.syncParticipants();
@@ -1585,7 +1852,12 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       }
       throw new Error(msg);
     } finally {
+      stopWarmMicStream();
       mekCopy.fill(0);
+      if (fallbackHandoffMek) {
+        fallbackHandoffMek.fill(0);
+        fallbackHandoffMek = null;
+      }
       if (params.mek instanceof Uint8Array) {
         params.mek.fill(0);
       }
@@ -1651,6 +1923,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       inputMode?: InputMode;
       preferredDevices?: PreferredMediaDevices;
       preferNativeAudio?: boolean;
+      ensureCek?: () => Promise<unknown>;
     } = {},
   ): Promise<void> {
     const preMeta = {
@@ -1662,8 +1935,13 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     };
     const preGen = await this.preparePreConnect(preMeta);
     if (this.connectGen !== preGen) return;
+    this.prewarm();
     let joined;
     try {
+      if (options.ensureCek) {
+        await options.ensureCek();
+        if (this.connectGen !== preGen) return;
+      }
       joined = await acc.client.joinChannel(channelId);
     } catch (err) {
       this.setPreConnectError(preGen, preMeta, err);
@@ -1704,6 +1982,10 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         leaveChannel: (cid) => acc.client.leaveChannel(cid),
         startStream: (cid, opts) => acc.client.startStream(cid, opts),
         stopStream: (cid) => acc.client.stopStream(cid),
+        refreshJoin: async () => {
+          const r = await acc.client.joinChannel(channelId, { deriveMek: false });
+          return { livekitUrl: r.livekit_url, token: r.token };
+        },
       },
     });
   }
@@ -1766,6 +2048,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       inputMode?: InputMode;
       preferredDevices?: PreferredMediaDevices;
       preferNativeAudio?: boolean;
+      ensureCek?: () => Promise<unknown>;
     } = {},
   ): Promise<string> {
     const preMeta = {
@@ -1778,8 +2061,13 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     };
     const preGen = await this.preparePreConnect(preMeta);
     if (this.connectGen !== preGen) return "";
+    this.prewarm();
     let call;
     try {
+      if (options.ensureCek) {
+        await options.ensureCek();
+        if (this.connectGen !== preGen) return "";
+      }
       call = await acc.client.ringDmCall(dmId, callType);
     } catch (err) {
       this.setPreConnectError(preGen, preMeta, err);
@@ -1808,6 +2096,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       inputMode?: InputMode;
       preferredDevices?: PreferredMediaDevices;
       preferNativeAudio?: boolean;
+      ensureCek?: () => Promise<unknown>;
     } = {},
   ): Promise<void> {
     const preMeta = {
@@ -1821,8 +2110,13 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     };
     const preGen = await this.preparePreConnect(preMeta);
     if (this.connectGen !== preGen) return;
+    this.prewarm();
     let accepted;
     try {
+      if (options.ensureCek) {
+        await options.ensureCek();
+        if (this.connectGen !== preGen) return;
+      }
       accepted = await acc.client.acceptDmCall(dmId, callId);
     } catch (err) {
       this.setPreConnectError(preGen, preMeta, err);
@@ -2386,6 +2680,10 @@ export class LiveKitJsMediaTransport implements MediaTransport {
 
   setScreenWatched(identity: string, watched: boolean): void {
     this.screenWatchedMap.set(identity, Boolean(watched));
+    if (this.nativeAudioActive && watched) {
+      void this.handoffNativeToJs({ startWithVideo: false, preserveScreenWatched: true });
+      return;
+    }
     if (!watched && this.state.spotlightIdentity === identity) {
       this.state.spotlightIdentity = null;
     }

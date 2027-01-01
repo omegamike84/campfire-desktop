@@ -166,21 +166,27 @@ export async function storeLoadPreferences(): Promise<DesktopPreferences> {
   try {
     const parsed = JSON.parse(raw) as Partial<DesktopPreferences>;
     const needsScaleUpgrade = !parsed.ui_scale_v2;
+    const needsNativeAudioDefault = !parsed.native_audio_default_v1;
     const upgradedScale =
       needsScaleUpgrade &&
       (parsed.ui_scale === undefined || Math.abs(parsed.ui_scale - 1.0) < 0.001)
         ? DEFAULT_PREFERENCES.ui_scale
         : (parsed.ui_scale ?? DEFAULT_PREFERENCES.ui_scale);
+    const upgradedNativeAudio = needsNativeAudioDefault
+      ? DEFAULT_PREFERENCES.prefer_native_audio
+      : parsed.prefer_native_audio;
     const merged: DesktopPreferences = {
       ...DEFAULT_PREFERENCES,
       ...parsed,
       ui_scale: upgradedScale,
       ui_scale_v2: true,
+      prefer_native_audio: upgradedNativeAudio,
+      native_audio_default_v1: true,
       ui_mode: parsed.ui_mode === "pager" ? "pager" : "desktop",
       pager_double_click_action:
         parsed.pager_double_click_action === "expand_desktop" ? "expand_desktop" : "pop_out",
     };
-    if (needsScaleUpgrade) {
+    if (needsScaleUpgrade || needsNativeAudioDefault) {
       void storeSavePreferences(merged).catch(() => {});
     }
     return merged;

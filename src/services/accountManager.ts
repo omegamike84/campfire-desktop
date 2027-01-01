@@ -763,9 +763,12 @@ export class AccountManager {
       }
     }
 
+    const initialKnownEpoch = knownEpoch;
+    let initialFetchOk = false;
     const beforeEpoch = acc.client.getLatestChannelCek(channelId)?.epoch ?? 0;
     try {
       await acc.client.fetchAndUnwrapEnvelopes(channelId, 1);
+      initialFetchOk = true;
     } catch (err) {
       if (isHttpStatus(err, 401)) throw err;
     }
@@ -801,7 +804,7 @@ export class AccountManager {
       return latest;
     }
 
-    if (serverEpoch > (latest?.epoch ?? 0)) {
+    if (serverEpoch > (latest?.epoch ?? 0) && (!initialFetchOk || serverEpoch > initialKnownEpoch)) {
       try {
         await acc.client.fetchAndUnwrapEnvelopes(channelId, 1);
       } catch (err) {
@@ -893,7 +896,7 @@ export class AccountManager {
       }
     }
     for (const ch of acc.channels) {
-      if (ch.type !== "text") continue;
+      if (ch.type !== "text" && ch.type !== "video" && ch.type !== "campfire") continue;
       const expected = Math.max(1, Number(ch.current_key_epoch || 1));
       const latest = acc.client.getLatestChannelCek(ch.id);
       if (!latest || latest.epoch < expected) {

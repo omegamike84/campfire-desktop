@@ -310,8 +310,9 @@ test("Rust <-> JS LiveKit SFrame v1 audio vector parity (WebCrypto HKDF + AES-12
   assert.equal(bytesToHex(rustPlain), bytesToHex(pt));
 });
 
-test("selectAudioTransportBackend defaults safely to livekit-js and respects opt-in", () => {
-  assert.equal(DEFAULT_PREFERENCES.prefer_native_audio, false);
+test("selectAudioTransportBackend defaults to native-audio when ready and falls back safely", () => {
+  assert.equal(DEFAULT_PREFERENCES.prefer_native_audio, true);
+  assert.equal(DEFAULT_PREFERENCES.native_audio_default_v1, true);
 
   const foundationStatus: NativeAudioEngineStatusDto = {
     ready_for_calls: false,
@@ -557,4 +558,255 @@ test("Desktop LiveKitJsMediaTransport fails closed when relayOnly has no TURN se
     /TURN\/TURNS/,
   );
   assert.equal(connectInvoked, false);
+});
+
+test("Native audio buffers early participant_snapshot, seeds local participant, and auto-hands off on remote video or screen watch", async () => {
+  const readyStatus: NativeAudioEngineStatusDto = {
+    ready_for_calls: true,
+    sframe_supported: true,
+    direct_ptt_gate: true,
+    dsp_supported: true,
+    transport_backend: "livekit-rust-sframe-v1",
+    audio_backend: "pipewire",
+    detected_libraries: [],
+    notes: [],
+  };
+
+  let channelRef: { onmessage: (msg: NativeAudioEventDto) => void } | null = null;
+  let jsConnectCount = 0;
+  let refreshJoinCalls = 0;
+  let lastJsToken = "";
+  let nativeDisconnectCount = 0;
+
+  const transport = new LiveKitJsMediaTransport({
+    invokeFn: async <T>(cmd: string): Promise<T> => {
+      if (cmd === "media_native_audio_connect") {
+        // Emit an early participant_snapshot before connect returns!
+        channelRef?.onmessage({
+          type: "participant_snapshot",
+          participants: [
+            { identity: "alice", name: "Alice", is_local: true, muted: false, speaking: false, has_video: false, has_screen_share: false },
+          ],
+        });
+        return {
+          connected: true,
+          e2ee_enabled: true,
+          mic_enabled: true,
+          local_identity: "alice",
+          local_name: "Alice",
+          backend: "livekit-rust-sframe-v1",
+          session_id: "sess-buf",
+          warnings: [],
+        } as T;
+      }
+      if (cmd === "media_native_audio_disconnect") {
+        nativeDisconnectCount += 1;
+      }
+      return undefined as T;
+    },
+    createChannel: <T>() => {
+      const ch = { onmessage: (_msg: T) => {} };
+      channelRef = ch as unknown as { onmessage: (msg: NativeAudioEventDto) => void };
+      return ch;
+    },
+    getNativeAudioStatus: async () => readyStatus,
+    createWorker: () => ({ addEventListener() {}, terminate() {} }) as unknown as Worker,
+    lkLoader: async () => ({
+      isE2EESupported: () => true,
+      ExternalE2EEKeyProvider: class {
+        async setKey() {}
+      },
+      Room: class {
+        localParticipant = {
+          identity: "alice",
+          name: "Alice",
+          trackPublications: new Map(),
+          async setMicrophoneEnabled() {},
+          async setCameraEnabled() {},
+          async publishTrack() {},
+          async unpublishTrack() {},
+        };
+        remoteParticipants = new Map();
+        on() {}
+        async setE2EEEnabled() {}
+        async connect(_url: string, tok: string) {
+          jsConnectCount += 1;
+          lastJsToken = tok;
+        }
+        async disconnect() {}
+        async switchActiveDevice() {}
+      },
+      RoomEvent: {
+        ParticipantConnected: "pc",
+        ParticipantDisconnected: "pd",
+        TrackSubscribed: "ts",
+        TrackUnsubscribed: "tu",
+        Disconnected: "disc",
+      },
+    }),
+    audioOutputOps: {
+      listOutputs: async () => [],
+      applyOutput: async () => {},
+    },
+  });
+
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Lounge",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://lk.example.org/rtc",
+    token: "initial-tok",
+    mek: new Uint8Array(32).fill(0x21),
+    startWithVideo: false,
+    preferNativeAudio: true,
+    roomApi: {
+      refreshJoin: async () => {
+        refreshJoinCalls += 1;
+        return { livekitUrl: "wss://lk.example.org/rtc", token: "refreshed-tok" };
+      },
+    },
+  });
+
+  assert.equal(transport.isNativeAudioActive(), true);
+  assert.equal(transport.getState().participants.length, 1);
+  assert.equal(transport.getState().participants[0].identity, "alice");
+
+  // Remote participant turns on video -> auto handoff once (duplicate snapshots don't double-handoff).
+  channelRef!.onmessage({
+    type: "participant_snapshot",
+    participants: [
+      { identity: "alice", name: "Alice", is_local: true, muted: false, speaking: false, has_video: false, has_screen_share: false },
+      { identity: "bob", name: "Bob", is_local: false, muted: false, speaking: false, has_video: true, has_screen_share: false },
+    ],
+  });
+  channelRef!.onmessage({
+    type: "participant_snapshot",
+    participants: [
+      { identity: "alice", name: "Alice", is_local: true, muted: false, speaking: false, has_video: false, has_screen_share: false },
+      { identity: "bob", name: "Bob", is_local: false, muted: false, speaking: false, has_video: true, has_screen_share: false },
+    ],
+  });
+
+  // Allow microtasks for async handoffNativeToJs to complete.
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(transport.isNativeAudioActive(), false);
+  assert.equal(refreshJoinCalls, 1);
+  assert.equal(jsConnectCount, 1);
+  assert.equal(lastJsToken, "refreshed-tok");
+  assert.equal(nativeDisconnectCount, 1);
+  await transport.disconnect();
+});
+
+test("Native audio falls back to livekit-js on local runtime error and preserves local seed without snapshot", async () => {
+  const readyStatus: NativeAudioEngineStatusDto = {
+    ready_for_calls: true,
+    sframe_supported: true,
+    direct_ptt_gate: true,
+    dsp_supported: true,
+    transport_backend: "livekit-rust-sframe-v1",
+    audio_backend: "pipewire",
+    detected_libraries: [],
+    notes: [],
+  };
+
+  let shouldFailLocal = true;
+  let jsConnected = 0;
+
+  const transport = new LiveKitJsMediaTransport({
+    invokeFn: async <T>(cmd: string): Promise<T> => {
+      if (cmd === "media_native_audio_connect") {
+        if (shouldFailLocal) {
+          throw new Error("cpal stream init failed");
+        }
+        return {
+          connected: true,
+          e2ee_enabled: true,
+          mic_enabled: true,
+          local_identity: "me",
+          local_name: "Michael",
+          backend: "livekit-rust-sframe-v1",
+          session_id: "sess-seed",
+          warnings: [],
+        } as T;
+      }
+      return undefined as T;
+    },
+    createChannel: <T>() => ({ onmessage: (_msg: T) => {} }),
+    getNativeAudioStatus: async () => readyStatus,
+    createWorker: () => ({ addEventListener() {}, terminate() {} }) as unknown as Worker,
+    lkLoader: async () => ({
+      isE2EESupported: () => true,
+      ExternalE2EEKeyProvider: class {
+        async setKey() {}
+      },
+      Room: class {
+        localParticipant = {
+          identity: "me",
+          name: "Michael",
+          trackPublications: new Map(),
+          async setMicrophoneEnabled() {},
+          async setCameraEnabled() {},
+          async publishTrack() {},
+          async unpublishTrack() {},
+        };
+        remoteParticipants = new Map();
+        on() {}
+        async setE2EEEnabled() {}
+        async connect() {
+          jsConnected += 1;
+        }
+        async disconnect() {}
+        async switchActiveDevice() {}
+      },
+      RoomEvent: {
+        ParticipantConnected: "pc",
+        ParticipantDisconnected: "pd",
+        TrackSubscribed: "ts",
+        TrackUnsubscribed: "tu",
+        Disconnected: "disc",
+      },
+    }),
+    audioOutputOps: {
+      listOutputs: async () => [],
+      applyOutput: async () => {},
+    },
+  });
+
+  // Local device error falls back cleanly to livekit-js using preserved MEK.
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Lounge",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://lk.example.org/rtc",
+    token: "tok",
+    mek: new Uint8Array(32).fill(0x33),
+    preferNativeAudio: true,
+  });
+  assert.equal(transport.isNativeAudioActive(), false);
+  assert.equal(jsConnected, 1);
+  assert.equal(transport.getState().status, "connected");
+  await transport.disconnect();
+
+  // When native succeeds with no snapshot event yet, local participant is seeded from result DTO.
+  shouldFailLocal = false;
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Lounge",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://lk.example.org/rtc",
+    token: "tok",
+    mek: new Uint8Array(32).fill(0x34),
+    preferNativeAudio: true,
+  });
+  assert.equal(transport.isNativeAudioActive(), true);
+  assert.equal(transport.getState().participants.length, 1);
+  assert.equal(transport.getState().participants[0].identity, "me");
+  assert.equal(transport.getState().participants[0].name, "Michael");
+  await transport.disconnect();
 });

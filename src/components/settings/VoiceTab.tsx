@@ -587,7 +587,7 @@ export function VoiceTab({
       </div>
 
       <div className="settings-section">
-        <span className="settings-section-title">Native Audio Engine (Experimental)</span>
+        <span className="settings-section-title">Native Audio Engine</span>
         <div className="stack" style={{ gap: "6px" }}>
           <label className="checkbox-row">
             <input
@@ -597,7 +597,7 @@ export function VoiceTab({
                 onUpdatePrefs({ prefer_native_audio: (e.target as HTMLInputElement).checked })
               }
             />
-            Prefer Native Rust Audio Engine (Experimental — Audio-Only Calls)
+            Prefer Native Rust Audio Engine (Audio-First Calls; auto-switches to WebView for video)
           </label>
           {nativeAudioStatus && (
             <div className="stack" style={{ gap: "4px", fontSize: "0.78em" }}>

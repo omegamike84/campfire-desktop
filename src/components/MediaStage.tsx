@@ -62,6 +62,7 @@ interface MediaStageProps {
   onCloseStage?: () => void;
 }
 
+import { getMediaHeaderStatus } from "../utils/mediaStatus";
 import {
   STREAM_POPOUT_CHANNEL,
   STREAM_POPOUT_FOCUSED_INTERVAL_MS,
@@ -76,21 +77,6 @@ export {
   STREAM_POPOUT_UNFOCUSED_INTERVAL_MS,
   computeStreamPopoutIntervalMs,
 };
-
-function formatMediaStatus(status: MediaState["status"]): string {
-  switch (status) {
-    case "connecting":
-      return "Connecting…";
-    case "reconnecting":
-      return "Reconnecting…";
-    case "connected":
-      return "Connected";
-    case "error":
-      return "Call Error";
-    default:
-      return "Idle";
-  }
-}
 
 function VideoTrackSurface({
   track,
@@ -826,6 +812,7 @@ export function MediaStage({
     ? participants.find((p) => p.identity === volumePopover.identity) ?? null
     : null;
   const presetLabel = state.screenPreset === "1080p60" ? "1080p 60fps" : "720p 30fps";
+  const headerStatus = getMediaHeaderStatus(state);
 
   return (
     <section className="media-stage" aria-label={`Media call: ${state.title}`}>
@@ -845,16 +832,28 @@ export function MediaStage({
           <IconVideo size={18} />
           <span className="chat-header-title">{state.title || "Voice & Video"}</span>
           {state.isFederated && <span className="nav-tag">Federated</span>}
-          {state.e2eeActive ? (
+          {headerStatus.connectionPill && (
+            headerStatus.connectionPill.tone === "warning" ? (
+              <span className="trust-pill warning" role="status">
+                {headerStatus.connectionPill.label}
+              </span>
+            ) : headerStatus.connectionPill.tone === "danger" ? (
+              <span className="trust-pill danger" role="status">
+                {headerStatus.connectionPill.label}
+              </span>
+            ) : (
+              <span className="nav-tag">{headerStatus.connectionPill.label}</span>
+            )
+          )}
+          {headerStatus.showE2eePill && (
             <span className="trust-pill verified" title="Audio and video are encrypted end-to-end">
               <IconLock size={11} /> End-to-End Encrypted
             </span>
-          ) : state.e2eeBlockedReason ? (
-            <span className="trust-pill danger" title={state.e2eeBlockedReason}>
+          )}
+          {headerStatus.showBlockedPill && (
+            <span className="trust-pill danger" title={state.e2eeBlockedReason ?? undefined}>
               Encryption Blocked
             </span>
-          ) : (
-            <span className="nav-tag">{formatMediaStatus(state.status)}</span>
           )}
         </div>
         <div className="chat-header-actions">

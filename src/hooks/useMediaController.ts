@@ -60,6 +60,14 @@ export function useMediaController(params: {
     return () => md.removeEventListener("devicechange", onChange);
   }, [unlocked, refreshMediaDevices]);
 
+  useEffect(() => {
+    if (!unlocked) return;
+    const timer = setTimeout(() => {
+      mediaRef.current?.prewarm();
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [unlocked, mediaRef]);
+
   const handleJoinVideoChannel = useCallback(
     (accountKey: string, channelId: string, title: string) => {
       const manager = managerRef.current;
@@ -71,15 +79,13 @@ export function useMediaController(params: {
       }
       setSidebarOpen(false);
       setShowMediaStage(true);
-      void manager
-        .ensureChannelCek(accountKey, channelId, { isDm: false })
-        .then(() =>
-          media.joinVideoChannel(acc, channelId, title, {
-            inputMode: prefsRef.current.input_mode,
-            preferredDevices: preferredDevicesFromPrefs(),
-            preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio),
-          }),
-        )
+      void media
+        .joinVideoChannel(acc, channelId, title, {
+          inputMode: prefsRef.current.input_mode,
+          preferredDevices: preferredDevicesFromPrefs(),
+          preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio),
+          ensureCek: () => manager.ensureChannelCek(accountKey, channelId, { isDm: false }),
+        })
         .then(() => {
           setShowMediaStage(true);
           refreshMediaDevices();
@@ -107,15 +113,13 @@ export function useMediaController(params: {
       const dmId = dm?.dm_id ?? dmChannelId;
       const cekChannelId = dm?.channel_id ?? dmChannelId;
       setShowMediaStage(true);
-      void manager
-        .ensureChannelCek(accountKey, cekChannelId, { isDm: true })
-        .then(() =>
-          media.ringDmCall(acc, dmId, title, callType, {
-            inputMode: prefsRef.current.input_mode,
-            preferredDevices: preferredDevicesFromPrefs(),
-            preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio),
-          }),
-        )
+      void media
+        .ringDmCall(acc, dmId, title, callType, {
+          inputMode: prefsRef.current.input_mode,
+          preferredDevices: preferredDevicesFromPrefs(),
+          preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio),
+          ensureCek: () => manager.ensureChannelCek(accountKey, cekChannelId, { isDm: true }),
+        })
         .then(() => {
           setShowMediaStage(true);
           refreshMediaDevices();
@@ -145,15 +149,13 @@ export function useMediaController(params: {
       const dm = acc.dms.find((d) => d.dm_id === inc.dmId || d.channel_id === inc.dmId);
       const cekChannelId = dm?.channel_id ?? inc.dmId;
       setShowMediaStage(true);
-      void manager
-        .ensureChannelCek(inc.accountKey, cekChannelId, { isDm: true })
-        .then(() =>
-          media.acceptDmCall(acc, inc.dmId, inc.callId, inc.callerName, asVideo, {
-            inputMode: prefsRef.current.input_mode,
-            preferredDevices: preferredDevicesFromPrefs(),
-            preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio),
-          }),
-        )
+      void media
+        .acceptDmCall(acc, inc.dmId, inc.callId, inc.callerName, asVideo, {
+          inputMode: prefsRef.current.input_mode,
+          preferredDevices: preferredDevicesFromPrefs(),
+          preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio),
+          ensureCek: () => manager.ensureChannelCek(inc.accountKey, cekChannelId, { isDm: true }),
+        })
         .then(() => {
           setShowMediaStage(true);
           refreshMediaDevices();

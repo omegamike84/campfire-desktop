@@ -27,6 +27,10 @@ import {
   type LoopbackAudioContext,
 } from "../src/services/nativeMediaBridge.ts";
 import {
+  getMediaHeaderStatus,
+  getVoiceDockStatus,
+} from "../src/utils/mediaStatus.ts";
+import {
   SteamPresenceService,
   isServerExcluded,
   mapSteamVisibilityToWire,
@@ -1865,4 +1869,329 @@ test("LiveKitJsMediaTransport keeps local videoTrack across transient reconnecti
   assert.equal(offLocal?.videoTrack, null);
 
   await transport.disconnect();
+});
+
+test("mediaStatus helpers surface reconnecting alongside E2EE and never show ok tone while reconnecting", () => {
+  const reconn = getMediaHeaderStatus({
+    status: "reconnecting",
+    e2eeActive: true,
+    e2eeBlockedReason: null,
+  });
+  assert.equal(reconn.showE2eePill, true);
+  assert.equal(reconn.showBlockedPill, false);
+  assert.deepEqual(reconn.connectionPill, {
+    label: "Reconnecting…",
+    tone: "warning",
+  });
+
+  const conn = getMediaHeaderStatus({
+    status: "connected",
+    e2eeActive: true,
+    e2eeBlockedReason: null,
+  });
+  assert.equal(conn.showE2eePill, true);
+  assert.equal(conn.showBlockedPill, false);
+  assert.equal(conn.connectionPill, null);
+
+  const errNoBlock = getMediaHeaderStatus({
+    status: "error",
+    e2eeActive: false,
+    e2eeBlockedReason: null,
+  });
+  assert.equal(errNoBlock.showE2eePill, false);
+  assert.equal(errNoBlock.showBlockedPill, false);
+  assert.deepEqual(errNoBlock.connectionPill, {
+    label: "Call Error",
+    tone: "danger",
+  });
+
+  const blocked = getMediaHeaderStatus({
+    status: "error",
+    e2eeActive: false,
+    e2eeBlockedReason: "Missing key",
+  });
+  assert.equal(blocked.showBlockedPill, true);
+  assert.equal(blocked.connectionPill, null);
+
+  assert.deepEqual(
+    getVoiceDockStatus({
+      status: "reconnecting",
+      e2eeActive: true,
+      e2eeBlockedReason: null,
+    }),
+    { text: "Reconnecting…", tone: "warning" },
+  );
+  assert.deepEqual(
+    getVoiceDockStatus({
+      status: "connected",
+      e2eeActive: true,
+      e2eeBlockedReason: null,
+    }),
+    { text: "Encrypted Call", tone: "ok" },
+  );
+});
+
+test("MediaTransport reconciles status via Connected and ConnectionStateChanged while ignoring signalReconnecting", async () => {
+  const { room, handlers } = makeFakeRoom();
+  const lk: LiveKitLikeModule = {
+    ...makeFakeLk({ e2eeSupported: true, room }),
+    RoomEvent: {
+      ...makeFakeLk({ e2eeSupported: true, room }).RoomEvent,
+      Connected: "connected",
+      Reconnecting: "reconnecting",
+      Reconnected: "reconnected",
+      ConnectionStateChanged: "connectionStateChanged",
+    },
+  };
+  const t = new LiveKitJsMediaTransport({
+    lkLoader: async () => lk,
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+    enumerateNavigatorDevices: async () => [],
+  });
+  await t.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Lounge",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://example.org/lk",
+    token: "tok",
+    mek: new Uint8Array(32).fill(7),
+  });
+  assert.equal(t.getState().status, "connected");
+
+  // Silent signal-only reconnect should not flip UI status to reconnecting.
+  handlers.get("connectionStateChanged")?.forEach((fn) => fn("signalReconnecting"));
+  assert.equal(t.getState().status, "connected");
+
+  // ConnectionStateChanged reconnecting -> connected recovers cleanly.
+  handlers.get("connectionStateChanged")?.forEach((fn) => fn("reconnecting"));
+  assert.equal(t.getState().status, "reconnecting");
+  handlers.get("connectionStateChanged")?.forEach((fn) => fn("connected"));
+  assert.equal(t.getState().status, "connected");
+
+  // RoomEvent.Connected recovers even if RoomEvent.Reconnected was missed.
+  handlers.get("reconnecting")?.forEach((fn) => fn());
+  assert.equal(t.getState().status, "reconnecting");
+  handlers.get("connected")?.forEach((fn) => fn());
+  assert.equal(t.getState().status, "connected");
+
+  await t.disconnect();
+});
+
+test("MediaTransport preserves reconnecting status if room.state is reconnecting when connect finalizes", async () => {
+  const { room } = makeFakeRoom();
+  const origSetMic = room.localParticipant.setMicrophoneEnabled;
+  room.localParticipant.setMicrophoneEnabled = async (enabled, opts) => {
+    room.state = "reconnecting";
+    return origSetMic.call(room.localParticipant, enabled, opts);
+  };
+  const lk = makeFakeLk({ e2eeSupported: true, room });
+  const t = new LiveKitJsMediaTransport({
+    lkLoader: async () => lk,
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+    enumerateNavigatorDevices: async () => [],
+  });
+  await t.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Lounge",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://example.org/lk",
+    token: "tok",
+    mek: new Uint8Array(32).fill(8),
+  });
+  assert.equal(t.getState().status, "reconnecting");
+  assert.equal(t.getState().e2eeActive, true);
+  await t.disconnect();
+});
+
+test("MediaTransport.prewarm caches lkLoader, getPlatform, and warms WebRTC once", async () => {
+  let lkLoads = 0;
+  let platformCalls = 0;
+  let warmWebRtcCalls = 0;
+  const { room } = makeFakeRoom();
+  const t = new LiveKitJsMediaTransport({
+    lkLoader: async () => {
+      lkLoads += 1;
+      return makeFakeLk({ e2eeSupported: true, room });
+    },
+    getPlatform: async () => {
+      platformCalls += 1;
+      return "linux";
+    },
+    getNativeAudioStatus: async () => null,
+    warmWebRtc: () => {
+      warmWebRtcCalls += 1;
+    },
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+    enumerateNavigatorDevices: async () => [],
+  });
+  t.prewarm();
+  t.prewarm();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(lkLoads, 1);
+  assert.equal(platformCalls, 1);
+  assert.equal(warmWebRtcCalls, 1);
+
+  await t.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Lounge",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://example.org/lk",
+    token: "tok",
+    mek: new Uint8Array(32).fill(5),
+  });
+  assert.equal(lkLoads, 1);
+  assert.equal(platformCalls, 1);
+  await t.disconnect();
+});
+
+test("MediaTransport warms mic before connect (never on relayOnly), stops before setMicrophoneEnabled, and retries once on pc timeout", async () => {
+  const order: string[] = [];
+  const connectOptsSeen: Array<Record<string, unknown> | undefined> = [];
+  let warmCalls = 0;
+  let attempt = 0;
+  const { room } = makeFakeRoom();
+  room.connect = async (_u, _t, opts) => {
+    attempt += 1;
+    connectOptsSeen.push(opts);
+    order.push(`room.connect#${attempt}`);
+    if (attempt === 1) {
+      throw new Error("could not establish pc connection");
+    }
+  };
+  room.localParticipant.setMicrophoneEnabled = async () => {
+    order.push("setMicrophoneEnabled");
+  };
+
+  const t = new LiveKitJsMediaTransport({
+    lkLoader: async () => makeFakeLk({ e2eeSupported: true, room }),
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+    enumerateNavigatorDevices: async () => [],
+    warmMicCapture: async () => {
+      warmCalls += 1;
+      order.push("warmMic.start");
+      return {
+        getTracks: () => [
+          {
+            stop: () => {
+              order.push("warmMic.stop");
+            },
+          },
+        ],
+      } as unknown as MediaStream;
+    },
+  });
+
+  await t.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Lounge",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://example.org/lk",
+    token: "tok",
+    mek: new Uint8Array(32).fill(6),
+    startMicEnabled: true,
+  });
+
+  assert.equal(warmCalls, 1);
+  assert.deepEqual(order, [
+    "warmMic.start",
+    "room.connect#1",
+    "room.connect#2",
+    "warmMic.stop",
+    "setMicrophoneEnabled",
+  ]);
+  assert.equal(connectOptsSeen[0]?.peerConnectionTimeout, 22_000);
+  assert.equal(connectOptsSeen[0]?.maxRetries, 2);
+  assert.equal(connectOptsSeen[1]?.peerConnectionTimeout, 15_000);
+  await t.disconnect();
+
+  // Relay-only calls must NEVER invoke warmMicCapture (protect client IP).
+  await t.connect({
+    mode: "dm_call",
+    accountKey: "acc1",
+    channelId: "dm1",
+    dmId: "dm1",
+    callId: "c1",
+    title: "Relayed",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://example.org/lk",
+    token: "tok",
+    mek: new Uint8Array(32).fill(7),
+    startMicEnabled: true,
+    relayOnly: true,
+    relayIceServers: [{ urls: ["turn:turn.example.org:3478"], username: "u", credential: "p" }],
+  });
+  assert.equal(warmCalls, 1);
+  await t.disconnect();
+});
+
+test("joinVideoChannel enters connecting before ensureCek resolves and accountManager pre-hydrates video/campfire CEKs", async () => {
+  const { room } = makeFakeRoom();
+  const statusHistory: string[] = [];
+  let releaseCek: (() => void) | null = null;
+  let statusAtCekEntry = "";
+
+  const t = new LiveKitJsMediaTransport({
+    lkLoader: async () => makeFakeLk({ e2eeSupported: true, room }),
+    createWorker: makeFakeWorker,
+    createAudioContext: () => null,
+    createAudioElement: () => null,
+    enumerateNavigatorDevices: async () => [],
+    warmWebRtc: () => {},
+  });
+  t.onStateChange((s) => statusHistory.push(s.status));
+
+  const fakeAcc = {
+    accountKey: "acc1",
+    payload: { server_url: "https://example.org", ca_pem: null },
+    client: {
+      joinChannel: async () => ({
+        livekit_url: "wss://example.org/lk",
+        token: "tok",
+        mek: new Uint8Array(32).fill(4),
+      }),
+      leaveChannel: async () => {},
+      startStream: async () => {},
+      stopStream: async () => {},
+    },
+  } as any;
+
+  const joinP = t.joinVideoChannel(fakeAcc, "ch-vid", "Lounge", {
+    ensureCek: async () => {
+      statusAtCekEntry = t.getState().status;
+      await new Promise<void>((resolve) => {
+        releaseCek = resolve;
+      });
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(statusAtCekEntry, "connecting");
+  assert.equal(statusHistory[0], "connecting");
+  releaseCek!();
+  await joinP;
+  assert.equal(t.getState().status, "connected");
+  await t.disconnect();
+
+  const accMgrPath = path.resolve(import.meta.dirname, "../src/services/accountManager.ts");
+  const accMgrSrc = fs.readFileSync(accMgrPath, "utf8");
+  assert.match(
+    accMgrSrc,
+    /ch\.type !== "text" && ch\.type !== "video" && ch\.type !== "campfire"/,
+  );
+  assert.match(accMgrSrc, /!initialFetchOk \|\| serverEpoch > initialKnownEpoch/);
 });

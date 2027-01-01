@@ -73,6 +73,7 @@ export interface DesktopPreferences {
   auto_check_updates?: boolean;
   auto_lock_tray_minutes?: number;
   prefer_native_audio?: boolean;
+  native_audio_default_v1?: boolean;
   ui_mode: UiMode;
   pager_double_click_action: PagerDoubleClickAction;
 }
@@ -126,7 +127,8 @@ export const DEFAULT_PREFERENCES: DesktopPreferences = {
   },
   auto_check_updates: false,
   auto_lock_tray_minutes: 0,
-  prefer_native_audio: false,
+  prefer_native_audio: true,
+  native_audio_default_v1: true,
   ui_mode: "desktop",
   pager_double_click_action: "pop_out",
 };

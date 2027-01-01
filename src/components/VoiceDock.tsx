@@ -1,4 +1,5 @@
 import type { MediaState } from "../types";
+import { getVoiceDockStatus } from "../utils/mediaStatus";
 import {
   IconHeadphonesOff,
   IconLock,
@@ -34,16 +35,7 @@ export function VoiceDock({
 }: VoiceDockProps) {
   if (media.status === "idle") return null;
 
-  const statusText =
-    media.status === "reconnecting"
-      ? "Reconnecting…"
-      : media.e2eeActive
-        ? "Encrypted Call"
-        : media.status === "connecting"
-          ? "Connecting…"
-          : media.e2eeBlockedReason
-            ? "Encryption Blocked"
-            : "Call Error";
+  const dockStatus = getVoiceDockStatus(media);
   const subText = media.deafened
     ? "Deafened"
     : media.inputMode === "push_to_talk"
@@ -67,9 +59,9 @@ export function VoiceDock({
         onClick={onFocusStage}
         title={infoTooltip}
       >
-        <span className={`voice-dock-status${media.e2eeActive ? " ok" : media.status === "error" ? " err" : ""}`}>
+        <span className={`voice-dock-status${dockStatus.tone === "ok" ? " ok" : dockStatus.tone === "err" ? " err" : ""}`}>
           <IconLock size={11} />
-          {statusText}
+          {dockStatus.text}
         </span>
         <span className="voice-dock-title">{media.title || "Call"}</span>
         <span className="voice-dock-sub">{subText}</span>
