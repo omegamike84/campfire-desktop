@@ -288,7 +288,20 @@ export function AppModals(p: AppModalsProps) {
             hotkeyStatus,
             currentSteamActivity: steamRef.current?.getLastActivity() ?? null,
             onRefreshDevices: refreshMediaDevices,
-            onUpdatePrefs: updatePrefs,
+            onUpdatePrefs: (patch: Partial<DesktopPreferences>) => {
+              updatePrefs(patch);
+              const nextInput = patch.audio_input ?? patch.input_device;
+              if (nextInput !== undefined) {
+                void mediaRef.current?.switchInputDevice(nextInput).catch(() => {});
+              }
+              const nextOutput = patch.audio_output ?? patch.output_device;
+              if (nextOutput !== undefined) {
+                void mediaRef.current?.switchOutputDevice(nextOutput).catch(() => {});
+              }
+              if (patch.video_device !== undefined) {
+                void mediaRef.current?.switchVideoDevice(patch.video_device).catch(() => {});
+              }
+            },
             onSwitchUiMode,
             onSaveCustomTheme: (entry: CustomThemeEntry) => {
               setCustomThemes((prev) => {

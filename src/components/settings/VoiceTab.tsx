@@ -46,6 +46,18 @@ export function VoiceTab({
   const selectedInput = prefs.audio_input || prefs.input_device || "Default";
   const selectedOutput = prefs.audio_output || prefs.output_device || "Default";
   const selectedVideo = prefs.video_device || "Default";
+  const effectiveInput =
+    selectedInput === "Default" || devices.audioInputs.some((d) => d.deviceId === selectedInput)
+      ? selectedInput
+      : "Default";
+  const effectiveOutput =
+    selectedOutput === "Default" || devices.audioOutputs.some((d) => d.deviceId === selectedOutput)
+      ? selectedOutput
+      : "Default";
+  const effectiveVideo =
+    selectedVideo === "Default" || devices.videoInputs.some((d) => d.deviceId === selectedVideo)
+      ? selectedVideo
+      : "Default";
 
   const [pttDraft, setPttDraft] = useState(prefs.ptt_binding);
   const [muteDraft, setMuteDraft] = useState(prefs.mute_binding);
@@ -88,11 +100,41 @@ export function VoiceTab({
       return;
     }
     try {
-      const audioConstraint: MediaTrackConstraints | boolean =
-        selectedInput && selectedInput !== "Default"
-          ? { deviceId: { exact: selectedInput } }
-          : true;
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+      let audioConstraint: MediaTrackConstraints | boolean = true;
+      if (effectiveInput && effectiveInput !== "Default") {
+        let matchedNavId: string | undefined;
+        if (typeof navigator.mediaDevices.enumerateDevices === "function") {
+          const navList = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+          const prefLabel = devices.audioInputs
+            .find((d) => d.deviceId === effectiveInput)
+            ?.label?.trim()
+            .toLowerCase();
+          const match = navList.find(
+            (d) =>
+              d.kind === "audioinput" &&
+              (d.deviceId === effectiveInput ||
+                (prefLabel ? d.label.trim().toLowerCase() === prefLabel : false)),
+          );
+          matchedNavId = match?.deviceId || undefined;
+        }
+        audioConstraint = matchedNavId
+          ? { deviceId: { exact: matchedNavId } }
+          : { deviceId: { ideal: effectiveInput } };
+      }
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+      } catch (firstErr) {
+        const errName = (firstErr as { name?: string } | null)?.name ?? "";
+        if (
+          audioConstraint !== true &&
+          (errName === "OverconstrainedError" || errName === "NotFoundError")
+        ) {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } else {
+          throw firstErr;
+        }
+      }
       if (gen !== micTestGenRef.current) {
         stream.getTracks().forEach((t) => t.stop());
         return;
@@ -208,6 +250,7 @@ export function VoiceTab({
 
   useEffect(() => {
     let cancelled = false;
+    onRefreshDevices?.();
     void getNativeMediaCapabilities()
       .then((caps) => {
         if (!cancelled) setNativeCaps(caps);
@@ -283,7 +326,7 @@ export function VoiceTab({
             <select
               className="select"
               aria-label="Preferred microphone"
-              value={selectedInput}
+              value={effectiveInput}
               onChange={(e) => {
                 const val = (e.target as HTMLSelectElement).value;
                 onUpdatePrefs({ input_device: val, audio_input: val });
@@ -303,7 +346,7 @@ export function VoiceTab({
             <select
               className="select"
               aria-label="Preferred audio output"
-              value={selectedOutput}
+              value={effectiveOutput}
               onChange={(e) => {
                 const val = (e.target as HTMLSelectElement).value;
                 onUpdatePrefs({ output_device: val, audio_output: val });
@@ -323,7 +366,7 @@ export function VoiceTab({
             <select
               className="select"
               aria-label="Preferred camera"
-              value={selectedVideo}
+              value={effectiveVideo}
               onChange={(e) => {
                 const val = (e.target as HTMLSelectElement).value;
                 onUpdatePrefs({ video_device: val });

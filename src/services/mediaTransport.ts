@@ -405,6 +405,227 @@ function isCameraSource(source: string | undefined, lk: LiveKitLikeModule | null
   return s === "camera" || s === "unknown";
 }
 
+const GENERIC_AUDIO_ALIAS_NAMES = new Set([
+  "default",
+  "communications",
+  "default audio device",
+  "system default",
+]);
+
+const NON_ENDPOINT_AUDIO_LABEL_SUBSTRINGS = [
+  "discard all samples",
+  "rate converter plugin",
+  "plugin using ",
+  "plugin for channel ",
+  "pipewire sound server",
+  "pulseaudio sound server",
+  "currently pipewire media server",
+  "jack audio connection kit",
+  "open sound system",
+];
+
+const REJECTED_ALSA_DEVICE_PREFIXES = new Set([
+  "null",
+  "default",
+  "pipewire",
+  "pulse",
+  "jack",
+  "oss",
+  "lavrate",
+  "samplerate",
+  "speexrate",
+  "speex",
+  "upmix",
+  "vdownmix",
+  "dmix",
+  "dsnoop",
+  "dshare",
+  "usbstream",
+  "surround21",
+  "surround40",
+  "surround41",
+  "surround50",
+  "surround51",
+  "surround71",
+  "a52",
+  "dca",
+  "ladspa",
+]);
+
+export function isNonEndpointAudioDevice(deviceId: string, label: string): boolean {
+  const id = (deviceId ?? "").trim();
+  const lbl = (label ?? "").trim();
+  if (!id && !lbl) return true;
+
+  const idLower = id.toLowerCase();
+  const lblLower = lbl.toLowerCase();
+
+  if (GENERIC_AUDIO_ALIAS_NAMES.has(idLower) || GENERIC_AUDIO_ALIAS_NAMES.has(lblLower)) {
+    return true;
+  }
+
+  if (
+    idLower.endsWith(".monitor") ||
+    idLower === "auto_null" ||
+    lblLower.startsWith("monitor of ") ||
+    lblLower === "dummy output" ||
+    lblLower === "dummy input"
+  ) {
+    return true;
+  }
+
+  if (
+    lblLower.startsWith("default alsa ") ||
+    NON_ENDPOINT_AUDIO_LABEL_SUBSTRINGS.some((s) => lblLower.includes(s))
+  ) {
+    return true;
+  }
+
+  const colonIdx = idLower.indexOf(":");
+  const prefix = colonIdx >= 0 ? idLower.slice(0, colonIdx) : idLower;
+  if (colonIdx >= 0 && REJECTED_ALSA_DEVICE_PREFIXES.has(prefix)) {
+    return true;
+  }
+  if (colonIdx < 0 && REJECTED_ALSA_DEVICE_PREFIXES.has(idLower)) {
+    return true;
+  }
+
+  return false;
+}
+
+function pushUniqueDeviceOption(list: MediaDeviceOption[], option: MediaDeviceOption): void {
+  const id = option.deviceId.trim();
+  const lbl = option.label.trim();
+  if (!id || !lbl) return;
+  const lblLower = lbl.toLowerCase();
+  if (list.some((e) => e.deviceId.trim() === id || e.label.trim().toLowerCase() === lblLower)) {
+    return;
+  }
+  list.push({ ...option, deviceId: id, label: lbl });
+}
+
+export function buildEnumeratedMediaDevices(params: {
+  navDevices: ReadonlyArray<Pick<MediaDeviceInfo, "deviceId" | "label" | "kind">>;
+  nativeOutputs: ReadonlyArray<OutputDeviceDto>;
+  nativeAudioDevices: NativeAudioDeviceListDto | null;
+}): MediaDeviceListDto {
+  const { navDevices, nativeOutputs, nativeAudioDevices } = params;
+
+  const filteredNativeInputs = (nativeAudioDevices?.inputs ?? []).filter(
+    (d) => d.id?.trim() && d.label?.trim() && !isNonEndpointAudioDevice(d.id, d.label),
+  );
+  const filteredNativeOutputs = [
+    ...nativeOutputs.filter(
+      (d) => d.id?.trim() && d.label?.trim() && !isNonEndpointAudioDevice(d.id, d.label),
+    ),
+    ...(nativeAudioDevices?.outputs ?? []).filter(
+      (d) => d.id?.trim() && d.label?.trim() && !isNonEndpointAudioDevice(d.id, d.label),
+    ),
+  ];
+
+  const labelledNavInputs = navDevices.filter(
+    (d) =>
+      d.kind === "audioinput" &&
+      Boolean(d.label?.trim()) &&
+      !isNonEndpointAudioDevice(d.deviceId, d.label),
+  );
+  const labelledNavOutputs = navDevices.filter(
+    (d) =>
+      d.kind === "audiooutput" &&
+      Boolean(d.label?.trim()) &&
+      !isNonEndpointAudioDevice(d.deviceId, d.label),
+  );
+
+  const hasLabelledInputs = filteredNativeInputs.length > 0 || labelledNavInputs.length > 0;
+  const hasLabelledOutputs = filteredNativeOutputs.length > 0 || labelledNavOutputs.length > 0;
+
+  const audioInputs: MediaDeviceOption[] = [];
+  const audioOutputs: MediaDeviceOption[] = [];
+  const videoInputs: MediaDeviceOption[] = [];
+
+  for (const inp of filteredNativeInputs) {
+    pushUniqueDeviceOption(audioInputs, {
+      deviceId: inp.id,
+      label: inp.label,
+      kind: "audioinput",
+    });
+  }
+  for (const out of filteredNativeOutputs) {
+    pushUniqueDeviceOption(audioOutputs, {
+      deviceId: out.id,
+      label: out.label,
+      kind: "audiooutput",
+    });
+  }
+
+  let unlabelledMicIdx = 0;
+  let unlabelledSpkIdx = 0;
+  let unlabelledCamIdx = 0;
+  const hasRealVideo = navDevices.some(
+    (d) =>
+      d.kind === "videoinput" &&
+      d.deviceId?.trim() &&
+      d.deviceId.trim().toLowerCase() !== "default" &&
+      d.label?.trim().toLowerCase() !== "default",
+  );
+
+  for (const d of navDevices) {
+    const rawId = d.deviceId?.trim() ?? "";
+    const rawLabel = d.label?.trim() ?? "";
+    if (d.kind === "audioinput") {
+      if (rawLabel) {
+        if (!isNonEndpointAudioDevice(rawId, rawLabel)) {
+          pushUniqueDeviceOption(audioInputs, {
+            deviceId: rawId || rawLabel,
+            label: rawLabel,
+            kind: "audioinput",
+          });
+        }
+      } else if (!hasLabelledInputs && rawId && !isNonEndpointAudioDevice(rawId, rawLabel)) {
+        unlabelledMicIdx += 1;
+        pushUniqueDeviceOption(audioInputs, {
+          deviceId: rawId,
+          label: `Microphone ${unlabelledMicIdx}`,
+          kind: "audioinput",
+        });
+      }
+    } else if (d.kind === "audiooutput") {
+      if (rawLabel) {
+        if (!isNonEndpointAudioDevice(rawId, rawLabel)) {
+          pushUniqueDeviceOption(audioOutputs, {
+            deviceId: rawId || rawLabel,
+            label: rawLabel,
+            kind: "audiooutput",
+          });
+        }
+      } else if (!hasLabelledOutputs && rawId && !isNonEndpointAudioDevice(rawId, rawLabel)) {
+        unlabelledSpkIdx += 1;
+        pushUniqueDeviceOption(audioOutputs, {
+          deviceId: rawId,
+          label: `Speaker ${unlabelledSpkIdx}`,
+          kind: "audiooutput",
+        });
+      }
+    } else if (d.kind === "videoinput") {
+      if (
+        hasRealVideo &&
+        (rawId.toLowerCase() === "default" || rawLabel.toLowerCase() === "default")
+      ) {
+        continue;
+      }
+      if (!rawId && !rawLabel) continue;
+      unlabelledCamIdx += rawLabel ? 0 : 1;
+      pushUniqueDeviceOption(videoInputs, {
+        deviceId: rawId || rawLabel,
+        label: rawLabel || `Camera ${unlabelledCamIdx}`,
+        kind: "videoinput",
+      });
+    }
+  }
+
+  return { audioInputs, audioOutputs, videoInputs };
+}
+
 function defaultState(): MediaState {
   return { ...INITIAL_MEDIA_STATE, participants: [] };
 }
@@ -467,6 +688,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private screenEndedHandler: (() => void) | null = null;
   private screenStreamRegistered = false;
   private preferredOutput = "Default";
+  private lastEnumeratedDevices: MediaDeviceListDto | null = null;
   private preferredVideoCodec: "h264" | "vp8" = "vp8";
   private state: MediaState = defaultState();
   private listeners = new Set<(state: MediaState) => void>();
@@ -1945,8 +2167,19 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         }
         const applyMatch = async (kind: MediaDeviceKind, pref?: string) => {
           if (!pref || pref === "Default") return;
+          const cachedList =
+            kind === "audioinput"
+              ? this.lastEnumeratedDevices?.audioInputs
+              : kind === "videoinput"
+                ? this.lastEnumeratedDevices?.videoInputs
+                : undefined;
+          const prefLabel = cachedList?.find((d) => d.deviceId === pref)?.label?.trim().toLowerCase();
           const match = devices.find(
-            (d) => d.kind === kind && (d.deviceId === pref || d.label === pref),
+            (d) =>
+              d.kind === kind &&
+              (d.deviceId === pref ||
+                d.label === pref ||
+                (prefLabel ? d.label.trim().toLowerCase() === prefLabel : false)),
           );
           if (match?.deviceId && (kind === "audioinput" || kind === "videoinput")) {
             await room.switchActiveDevice(kind, match.deviceId).catch(() => {});
@@ -3156,8 +3389,10 @@ export class LiveKitJsMediaTransport implements MediaTransport {
 
   async switchInputDevice(deviceId: string, label?: string): Promise<void> {
     if (!deviceId) return;
+    const cachedLabel =
+      label || this.lastEnumeratedDevices?.audioInputs.find((d) => d.deviceId === deviceId)?.label;
     if (this.nativeAudioActive) {
-      const dev = label || deviceId;
+      const dev = cachedLabel || deviceId;
       await this.invokeFn("media_native_audio_set_input_device", {
         device: dev === "Default" ? null : dev,
       });
@@ -3215,60 +3450,13 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           )
         : Promise.resolve(null),
     ]);
-    const audioInputs: MediaDeviceOption[] = [];
-    const audioOutputs: MediaDeviceOption[] = [];
-    const videoInputs: MediaDeviceOption[] = [];
-    for (const d of navDevices) {
-      if (d.kind === "audioinput") {
-        audioInputs.push({
-          deviceId: d.deviceId,
-          label: d.label || `Microphone ${audioInputs.length + 1}`,
-          kind: "audioinput",
-        });
-      } else if (d.kind === "audiooutput") {
-        audioOutputs.push({
-          deviceId: d.deviceId,
-          label: d.label || `Speaker ${audioOutputs.length + 1}`,
-          kind: "audiooutput",
-        });
-      } else if (d.kind === "videoinput") {
-        videoInputs.push({
-          deviceId: d.deviceId,
-          label: d.label || `Camera ${videoInputs.length + 1}`,
-          kind: "videoinput",
-        });
-      }
-    }
-    for (const out of nativeOutputs) {
-      if (!audioOutputs.some((e) => e.deviceId === out.id || e.label === out.label)) {
-        audioOutputs.push({
-          deviceId: out.id,
-          label: out.label,
-          kind: "audiooutput",
-        });
-      }
-    }
-    if (nativeAudioDevices) {
-      for (const inp of nativeAudioDevices.inputs ?? []) {
-        if (!audioInputs.some((e) => e.deviceId === inp.id || e.label === inp.label)) {
-          audioInputs.push({
-            deviceId: inp.id,
-            label: inp.label,
-            kind: "audioinput",
-          });
-        }
-      }
-      for (const out of nativeAudioDevices.outputs ?? []) {
-        if (!audioOutputs.some((e) => e.deviceId === out.id || e.label === out.label)) {
-          audioOutputs.push({
-            deviceId: out.id,
-            label: out.label,
-            kind: "audiooutput",
-          });
-        }
-      }
-    }
-    return { audioInputs, audioOutputs, videoInputs };
+    const result = buildEnumeratedMediaDevices({
+      navDevices,
+      nativeOutputs,
+      nativeAudioDevices,
+    });
+    this.lastEnumeratedDevices = result;
+    return result;
   }
 
   private async cleanupResources(): Promise<void> {

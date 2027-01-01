@@ -1144,7 +1144,12 @@ export function MediaStage({
                   <select
                     className="select"
                     aria-label="Microphone device"
-                    value={selectedInput}
+                    value={
+                      selectedInput === "Default" ||
+                      devices.audioInputs.some((d) => d.deviceId === selectedInput)
+                        ? selectedInput
+                        : "Default"
+                    }
                     onChange={(e) => {
                       const sel = e.target as HTMLSelectElement;
                       const label = sel.selectedOptions[0]?.textContent ?? sel.value;
@@ -1165,7 +1170,12 @@ export function MediaStage({
                   <select
                     className="select"
                     aria-label="Audio output device"
-                    value={selectedOutput}
+                    value={
+                      selectedOutput === "Default" ||
+                      devices.audioOutputs.some((d) => d.deviceId === selectedOutput)
+                        ? selectedOutput
+                        : "Default"
+                    }
                     onChange={(e) => {
                       const sel = e.target as HTMLSelectElement;
                       const label = sel.selectedOptions[0]?.textContent ?? sel.value;
@@ -1186,7 +1196,12 @@ export function MediaStage({
                   <select
                     className="select"
                     aria-label="Camera device"
-                    value={selectedVideo}
+                    value={
+                      selectedVideo === "Default" ||
+                      devices.videoInputs.some((d) => d.deviceId === selectedVideo)
+                        ? selectedVideo
+                        : "Default"
+                    }
                     onChange={(e) => {
                       const sel = e.target as HTMLSelectElement;
                       const label = sel.selectedOptions[0]?.textContent ?? sel.value;
