@@ -6,7 +6,7 @@ import type { ConversationRef, DisplayPresence, MediaState, MetaContact, RemoteA
 import { sanitizeSingleLineText } from "../utils/chatFormat";
 import { isConversationRowActive, isMediaChannelRowActive } from "../utils/channelSelection";
 import { VoiceDock } from "./VoiceDock";
-import { formatTrustTierLabel, partitionPendingFriends } from "./sidebarHelpers";
+import { formatTrustTierLabel, partitionPendingFriends, resolveSparkActionTarget } from "./sidebarHelpers";
 import {
   IconFlame,
   IconGamepad,
@@ -491,6 +491,7 @@ export function ChannelSidebar({
     const litCount = hearthStatus?.sparks?.length ?? 0;
     const isAnyLit = Boolean(hearthStatus?.lit_channels?.some((lc) => lc.is_lit));
     const mySpark = hearthStatus?.my_spark ?? hearthStatus?.sparks?.find((s) => s.user_id === acc.payload.user_id);
+    const sparkAction = resolveSparkActionTarget(acc.accountKey, acc.channels, activeConversation, mySpark);
 
     return (
       <>
@@ -519,13 +520,13 @@ export function ChannelSidebar({
             </div>
             <div className="hearth-spark-row">
               <span>{mySpark ? "Your spark is lit" : "Signal availability"}</span>
-              {activeConversation?.accountKey === acc.accountKey && (
+              {sparkAction && (
                 <button
                   type="button"
                   className="btn sm"
-                  onClick={() => onToggleSpark(acc.accountKey, activeConversation.channelId, Boolean(mySpark))}
+                  onClick={() => onToggleSpark(acc.accountKey, sparkAction.channelId, sparkAction.active)}
                 >
-                  {mySpark ? "Extinguish" : "Light Spark"}
+                  {sparkAction.active ? "Extinguish" : "Light Spark"}
                 </button>
               )}
             </div>

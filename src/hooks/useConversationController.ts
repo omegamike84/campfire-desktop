@@ -61,7 +61,8 @@ export function useConversationController(params: {
   setCustomEmojisByAcc: (fn: (prev: Map<string, Map<string, string>>) => Map<string, Map<string, string>>) => void;
   setSlashCommands: (next: SlashCommandItem[]) => void;
   setTraces: (next: ChannelTraceView[]) => void;
-  setHearthStatus: (next: HearthStatus | null) => void;
+  setAccountHearthStatus: (accountKey: string, next: HearthStatus | null) => void;
+  deleteAccountHearthStatus: (accountKey: string) => void;
   setMembers: (next: MemberEntry[]) => void;
   setUploadingAttachment: (v: boolean) => void;
   setShowMediaStage: (v: boolean) => void;
@@ -93,7 +94,8 @@ export function useConversationController(params: {
     setCustomEmojisByAcc,
     setSlashCommands,
     setTraces,
-    setHearthStatus,
+    setAccountHearthStatus,
+    deleteAccountHearthStatus,
     setMembers,
     setUploadingAttachment,
     setShowMediaStage,
@@ -397,7 +399,7 @@ export function useConversationController(params: {
       if (!cancelled) setTraces(nextTraces);
     });
     void fetchHearthStatus(acc).then((status) => {
-      if (!cancelled) setHearthStatus(status);
+      if (!cancelled) setAccountHearthStatus(activeConv.accountKey, status);
     });
 
     if (activeConv.kind === "channel") {
@@ -463,7 +465,7 @@ export function useConversationController(params: {
     return () => {
       cancelled = true;
     };
-  }, [activeConv?.accountKey, activeConv?.channelId]);
+  }, [activeConv?.accountKey, activeConv?.channelId, setAccountHearthStatus]);
 
   const openPeerFingerprint = useCallback(
     async (accountKey: string, userId: string, peerName: string, channelId?: string) => {
@@ -611,6 +613,7 @@ export function useConversationController(params: {
         return next;
       });
       setActiveConv((cur) => (cur?.accountKey === deletedKey ? null : cur));
+      deleteAccountHearthStatus(deletedKey);
       if (manager) {
         await manager.removeAccount(deletedKey, { skipLogout: true });
         const remaining = manager.getAccounts();
@@ -621,7 +624,7 @@ export function useConversationController(params: {
         setActiveView((cur) => (cur === deletedKey ? "home" : cur));
       }
     },
-    [managerRef, mediaRef, mediaStateRef, serverIconsRef, setAccounts, setActiveConv, setActiveView, setMessagesByConv, setServerIcons, setShowMediaStage],
+    [deleteAccountHearthStatus, managerRef, mediaRef, mediaStateRef, serverIconsRef, setAccounts, setActiveConv, setActiveView, setMessagesByConv, setServerIcons, setShowMediaStage],
   );
 
   const handleRequestPreview = useCallback(

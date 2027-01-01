@@ -148,7 +148,18 @@ export function App() {
   const [avatarUrls, setAvatarUrls] = useState<Map<string, string>>(new Map());
   const [serverIcons, setServerIcons] = useState<Map<string, string>>(new Map());
   const [customEmojisByAcc, setCustomEmojisByAcc] = useState<Map<string, Map<string, string>>>(new Map());
-  const [hearthStatus, setHearthStatus] = useState<HearthStatus | null>(null);
+  const [hearthStatusByAcc, setHearthStatusByAcc] = useState<Map<string, HearthStatus | null>>(new Map());
+  const setAccountHearthStatus = useCallback((accountKey: string, next: HearthStatus | null) => {
+    setHearthStatusByAcc((prev) => new Map(prev).set(accountKey, next));
+  }, []);
+  const deleteAccountHearthStatus = useCallback((accountKey: string) => {
+    setHearthStatusByAcc((prev) => {
+      if (!prev.has(accountKey)) return prev;
+      const next = new Map(prev);
+      next.delete(accountKey);
+      return next;
+    });
+  }, []);
   const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
   const [traces, setTraces] = useState<ChannelTraceView[]>([]);
   const [members, setMembers] = useState<MemberEntry[]>([]);
@@ -380,7 +391,8 @@ export function App() {
     setCustomEmojisByAcc,
     setSlashCommands,
     setTraces,
-    setHearthStatus,
+    setAccountHearthStatus,
+    deleteAccountHearthStatus,
     setMembers,
     setUploadingAttachment,
     setShowMediaStage,
@@ -475,6 +487,19 @@ export function App() {
     if (activeView !== "home") return accounts.find((a) => a.accountKey === activeView);
     return activeAccount;
   }, [accounts, activeView, activeAccount]);
+
+  useEffect(() => {
+    if (activeView === "home" || !sidebarAccount) return;
+    let cancelled = false;
+    const ak = sidebarAccount.accountKey;
+    const acc = managerRef.current?.getAccount(ak) ?? sidebarAccount;
+    void fetchHearthStatus(acc).then((status) => {
+      if (!cancelled) setAccountHearthStatus(ak, status);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeView, sidebarAccount?.accountKey, sidebarAccount?.connection, setAccountHearthStatus]);
 
   const homeUnread = useMemo(
     () => accounts.reduce((sum, a) => sum + a.dms.reduce((ds, d) => ds + (d.muted ? 0 : d.unread_count || 0), 0), 0),
@@ -1113,8 +1138,10 @@ export function App() {
         onSelectAccount={(ak) => {
           if (mediaStateRef.current.status === "error") handleDisconnectMedia();
           setActiveView(ak);
-          const acc = accounts.find((a) => a.accountKey === ak);
-          if (acc) void fetchHearthStatus(acc).then(setHearthStatus);
+          if (activeView === ak) {
+            const acc = managerRef.current?.getAccount(ak) ?? accounts.find((a) => a.accountKey === ak);
+            if (acc) void fetchHearthStatus(acc).then((status) => setAccountHearthStatus(ak, status));
+          }
         }}
         onAddServer={() => setShowOnboarding(true)}
         onSwitchToPagerMode={() => switchUiMode("pager")}
@@ -1128,7 +1155,7 @@ export function App() {
         activeAccount={sidebarAccount}
         activeConversation={activeConv}
         metaContacts={metaContacts}
-        hearthStatus={hearthStatus}
+        hearthStatus={sidebarAccount ? (hearthStatusByAcc.get(sidebarAccount.accountKey) ?? null) : null}
         avatarUrls={avatarUrls}
         remoteActivities={remoteActivities}
         mediaState={mediaState}
@@ -1242,7 +1269,7 @@ export function App() {
           const acc = managerRef.current?.getAccount(ak);
           if (!acc) return;
           void toggleHearthSpark(acc, cid, active)
-            .then(() => fetchHearthStatus(acc).then(setHearthStatus))
+            .then(() => fetchHearthStatus(acc).then((status) => setAccountHearthStatus(ak, status)))
             .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
         }}
         onOpenAdmin={() => setShowAdmin(true)}

@@ -76,3 +76,64 @@ export function formatTrustTierLabel(tier: string | null | undefined): string {
       return "Unpeered";
   }
 }
+
+export interface SparkChannelLike {
+  id: string;
+  type?: string | null;
+  is_archived?: boolean | null;
+}
+
+export interface SparkConversationLike {
+  accountKey: string;
+  channelId: string;
+  kind: string;
+}
+
+export interface SparkActionTarget {
+  active: boolean;
+  channelId: string;
+}
+
+const NON_TEXT_SPARK_CHANNEL_TYPES = new Set(["campfire", "video", "voice"]);
+
+export function resolveSparkActionTarget(
+  accountKey: string,
+  channels: readonly SparkChannelLike[],
+  activeConversation: SparkConversationLike | null,
+  mySpark: { channel_id?: string | null } | null | undefined,
+): SparkActionTarget | null {
+  if (mySpark) {
+    return {
+      active: true,
+      channelId: mySpark.channel_id ?? "",
+    };
+  }
+
+  const eligible = channels.filter(
+    (ch) => String(ch.type ?? "").trim().toLowerCase() !== "dm" && !ch.is_archived,
+  );
+  if (eligible.length === 0) return null;
+
+  if (
+    activeConversation?.accountKey === accountKey &&
+    activeConversation.kind === "channel" &&
+    eligible.some((ch) => ch.id === activeConversation.channelId)
+  ) {
+    return {
+      active: false,
+      channelId: activeConversation.channelId,
+    };
+  }
+
+  const firstText = eligible.find(
+    (ch) => !NON_TEXT_SPARK_CHANNEL_TYPES.has(String(ch.type ?? "").trim().toLowerCase()),
+  );
+  if (firstText) return { active: false, channelId: firstText.id };
+
+  const firstCampfire = eligible.find(
+    (ch) => String(ch.type ?? "").trim().toLowerCase() === "campfire",
+  );
+  if (firstCampfire) return { active: false, channelId: firstCampfire.id };
+
+  return { active: false, channelId: eligible[0].id };
+}
