@@ -52,7 +52,7 @@ export async function maybeNotify(
       : body.slice(0, 120);
 
     sendNotification({
-      title: hidePreviews ? "Campfire Desktop" : title,
+      title: hidePreviews ? "Campfire" : title,
       body: preview,
     });
   } catch {

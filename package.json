@@ -2,7 +2,7 @@
   "name": "campfire-desktop",
   "version": "0.1.0",
   "private": true,
-  "description": "Full 3-pane multi-account post-quantum E2EE desktop client for Campfire (Tauri v2 + Pure-Rust PQ + @campfire/sdk)",
+  "description": "End-to-end encrypted, self-hosted desktop chat for text, voice, and video",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {

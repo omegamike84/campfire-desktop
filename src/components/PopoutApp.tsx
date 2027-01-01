@@ -383,7 +383,7 @@ export function PopoutApp() {
                 {streamInfo?.active === false ? "Stream ended" : streamInfo?.streamerName ? `${streamInfo.streamerName} — Live Stream` : "Stream Pop-Out"}
               </div>
               <div className="muted" style={{ maxWidth: "380px", fontSize: "0.86em" }}>
-                Keep the main Campfire Desktop window open to view the encrypted stream.
+                Keep the main Campfire window open to view the encrypted stream.
                 {error ? ` (${error})` : ""}
               </div>
             </div>

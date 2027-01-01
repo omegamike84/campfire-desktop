@@ -2,7 +2,7 @@
 pkgname=campfire-desktop
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Full 3-pane multi-account post-quantum E2EE desktop client for Campfire"
+pkgdesc="End-to-end encrypted, self-hosted desktop chat for text, voice, and video"
 arch=('x86_64' 'aarch64')
 url="https://github.com/omegamike84/campfire-desktop"
 license=('Apache-2.0')
@@ -19,7 +19,7 @@ options=('!lto')
 #   "${pkgname}-${pkgver}.tar.gz::https://github.com/omegamike84/campfire-desktop/archive/refs/tags/v${pkgver}.tar.gz"
 # and pins both SHA-256 checksums in sha256sums=().
 source=("campfire-desktop.desktop")
-sha256sums=('60275c60f1af1cf6a4bdd5a076c65e2d66a680f78e442b158c0908690824cc5b')
+sha256sums=('d0c9d2bb7d1b05faa9fd087314c4dbed643b2cbe7645a9804cd1162ffc52c984')
 
 build() {
   cd "${startdir}/../.."

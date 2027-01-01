@@ -70,7 +70,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
   const [inviteCode, setInviteCode] = useState("");
   const [serverPassword, setServerPassword] = useState("");
   const [claimToken, setClaimToken] = useState("");
-  const [deviceLabel, setDeviceLabel] = useState("Campfire Desktop");
+  const [deviceLabel, setDeviceLabel] = useState("Campfire");
 
   const [mfaNeeded, setMfaNeeded] = useState(false);
   const [mfaCode, setMfaCode] = useState("");
@@ -416,7 +416,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
           const labelCt = await client.crypto.encryptDeviceLabel(
             pwKeys.vaultKey,
             deviceId,
-            deviceLabel.trim() || "Campfire Desktop",
+            deviceLabel.trim() || "Campfire",
           );
           const selfSig = await client.crypto.signDeviceSelfSig(
             sigKp.privateKey,
@@ -511,7 +511,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
         totpCode: mfaNeeded && !mfaIsBackup ? mfaCode.trim() : null,
         backupCode: mfaNeeded && mfaIsBackup ? mfaCode.trim() : null,
         registerDeviceIfNew: true,
-        deviceLabel: deviceLabel.trim() || "Campfire Desktop",
+        deviceLabel: deviceLabel.trim() || "Campfire",
       });
       const userObj = (res.user ?? {}) as Record<string, any>;
       const kp = serializeKeypairPayload(client);
@@ -528,7 +528,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
         max_upload_bytes: Number((serverInfo as any).max_upload_bytes ?? 25 * 1024 * 1024),
         cek_keyring: client.exportKeyring(),
         device_labels_cache: {
-          [client.deviceId.toLowerCase()]: deviceLabel.trim() || "Campfire Desktop",
+          [client.deviceId.toLowerCase()]: deviceLabel.trim() || "Campfire",
         },
         server_sig_fingerprint: serverInfo.server_sig_fingerprint_sha384,
       };
@@ -589,14 +589,14 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
               recoverySalt: saltBytes,
               inviteCode: inviteCode.trim() || null,
               serverPassword: serverPassword || null,
-              deviceLabel: deviceLabel.trim() || "Campfire Desktop",
+              deviceLabel: deviceLabel.trim() || "Campfire",
             } as Parameters<typeof client.register>[0] & { recoverySalt?: Uint8Array })
           : await client.claimAccount({
               claimToken: claimToken.trim(),
               password,
               recoveryKey: mnemonic,
               recoverySalt: saltBytes,
-              deviceLabel: deviceLabel.trim() || "Campfire Desktop",
+              deviceLabel: deviceLabel.trim() || "Campfire",
             } as Parameters<typeof client.claimAccount>[0] & { recoverySalt?: Uint8Array });
       const userObj = (res.user ?? {}) as Record<string, any>;
       const kp = serializeKeypairPayload(client);
@@ -613,7 +613,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
         max_upload_bytes: Number((serverInfo as any).max_upload_bytes ?? 25 * 1024 * 1024),
         cek_keyring: client.exportKeyring(),
         device_labels_cache: {
-          [client.deviceId.toLowerCase()]: deviceLabel.trim() || "Campfire Desktop",
+          [client.deviceId.toLowerCase()]: deviceLabel.trim() || "Campfire",
         },
         server_sig_fingerprint: serverInfo.server_sig_fingerprint_sha384,
       };
@@ -996,7 +996,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
                 type="text"
                 value={deviceLabel}
                 onInput={(e) => setDeviceLabel((e.target as HTMLInputElement).value)}
-                placeholder="Campfire Desktop"
+                placeholder="Campfire"
               />
             </label>
 

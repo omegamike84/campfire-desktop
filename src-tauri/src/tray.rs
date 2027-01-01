@@ -52,7 +52,7 @@ pub fn show_main_window(app: &AppHandle) {
 
 pub fn init_tray(app: &AppHandle, state: &TrayState, initial_mode: crate::windows::UiMode) {
     let build = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let show = MenuItem::with_id(app, "show", "Show Campfire Desktop", true, None::<&str>)?;
+        let show = MenuItem::with_id(app, "show", "Show Campfire", true, None::<&str>)?;
         let toggle_mode = MenuItem::with_id(
             app,
             "toggle_ui_mode",
@@ -70,7 +70,7 @@ pub fn init_tray(app: &AppHandle, state: &TrayState, initial_mode: crate::window
         let p_dnd =
             MenuItem::with_id(app, "presence_dnd", "Status: Do Not Disturb", true, None::<&str>)?;
         let sep2 = PredefinedMenuItem::separator(app)?;
-        let quit = MenuItem::with_id(app, "quit", "Quit Campfire Desktop", true, None::<&str>)?;
+        let quit = MenuItem::with_id(app, "quit", "Quit Campfire", true, None::<&str>)?;
 
         let menu = Menu::with_items(
             app,
@@ -87,7 +87,7 @@ pub fn init_tray(app: &AppHandle, state: &TrayState, initial_mode: crate::window
         )?;
         let mut builder = TrayIconBuilder::with_id(TRAY_ID)
             .menu(&menu)
-            .tooltip("Campfire Desktop")
+            .tooltip("Campfire")
             .show_menu_on_left_click(false)
             .on_menu_event(|app, event| match event.id.as_ref() {
                 "show" => show_main_window(app),
@@ -167,9 +167,9 @@ pub fn tray_set_unread_badge(
     crate::require_main_window(&window)?;
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let tip = if count > 0 {
-            format!("Campfire Desktop ({count} unread)")
+            format!("Campfire ({count} unread)")
         } else {
-            "Campfire Desktop".to_string()
+            "Campfire".to_string()
         };
         let _ = tray.set_tooltip(Some(&tip));
     }

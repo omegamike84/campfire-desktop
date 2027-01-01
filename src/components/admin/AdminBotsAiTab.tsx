@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import type { CampfirePortableClient, Channel } from "@campfire/sdk/browser";
-import { formatAdminError, formatDateTime } from "./adminHelpers";
+import {
+  AI_PROVIDER_OPTIONS,
+  canRefreshAiModels,
+  formatAdminError,
+  formatDateTime,
+  resolveAiCompanionBanner,
+  type AiCompanionStatusSummary,
+} from "./adminHelpers";
 import {
   AdminBanner,
   AdminCopyField,
@@ -47,6 +54,7 @@ interface AiAgentRow {
   monthly_token_cap: number;
   memory_enabled: boolean;
   granted_channel_ids?: string[];
+  companion_connected?: boolean;
   bot?: { id: string; username: string; display_name: string };
 }
 
@@ -83,6 +91,7 @@ function formatInvocationMode(mode: string): string {
 export function AdminBotsAiTab({ client, channels, onConfirm, onToast }: AdminBotsAiTabProps) {
   const [bots, setBots] = useState<BotRow[]>([]);
   const [agents, setAgents] = useState<AiAgentRow[]>([]);
+  const [companionStatus, setCompanionStatus] = useState<AiCompanionStatusSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -113,25 +122,53 @@ export function AdminBotsAiTab({ client, channels, onConfirm, onToast }: AdminBo
   const [aiDailyCap, setAiDailyCap] = useState("50000");
   const [aiAllowLocal, setAiAllowLocal] = useState(false);
   const [aiMemoryEnabled, setAiMemoryEnabled] = useState(true);
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [modelsStatus, setModelsStatus] = useState<string | null>(null);
+  const [modelsError, setModelsError] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [botRes, agentRes] = await Promise.allSettled([
+      const [botRes, agentRes, statusRes] = await Promise.allSettled([
         client.listBots(),
         client.listAiAgents(),
+        client.getAiCompanionStatus(),
       ]);
       const errs: string[] = [];
+      let loadedAgents: AiAgentRow[] = [];
       if (botRes.status === "fulfilled") {
         setBots(Array.isArray(botRes.value) ? (botRes.value as BotRow[]) : []);
       } else {
         errs.push(`Bots: ${formatAdminError(botRes.reason)}`);
       }
       if (agentRes.status === "fulfilled") {
-        setAgents(Array.isArray(agentRes.value) ? (agentRes.value as AiAgentRow[]) : []);
+        loadedAgents = Array.isArray(agentRes.value) ? (agentRes.value as AiAgentRow[]) : [];
+        setAgents(loadedAgents);
       } else {
         errs.push(`AI assistants: ${formatAdminError(agentRes.reason)}`);
+      }
+      if (statusRes.status === "fulfilled" && statusRes.value && typeof statusRes.value === "object") {
+        const s = statusRes.value as Record<string, any>;
+        setCompanionStatus({
+          ai_agents_enabled: Boolean(s.ai_agents_enabled),
+          configured_agent_count: Number(s.configured_agent_count ?? loadedAgents.length),
+          connected_companion_count: Number(s.connected_companion_count ?? 0),
+          companion_detected: Boolean(s.companion_detected),
+        });
+      } else {
+        try {
+          const info = (await client.getInfo(true)) as Record<string, any> | null;
+          setCompanionStatus({
+            ai_agents_enabled: Boolean(info?.ai_agents_enabled),
+            configured_agent_count: loadedAgents.length,
+            connected_companion_count: 0,
+            companion_detected: false,
+          });
+        } catch {
+          setCompanionStatus(null);
+        }
       }
       if (errs.length > 0) {
         setError(errs.join(" · "));
@@ -284,6 +321,43 @@ export function AdminBotsAiTab({ client, channels, onConfirm, onToast }: AdminBo
     }
   };
 
+  const handleRefreshModels = async () => {
+    setRefreshingModels(true);
+    setModelsStatus(null);
+    setModelsError(null);
+    try {
+      const res = await client.listAiProviderModels({
+        provider_kind: aiProviderKind,
+        endpoint_url: aiEndpointUrl.trim() || null,
+        allow_local_endpoint: aiAllowLocal,
+        api_key: aiApiKey.trim() || null,
+      });
+      if (!res?.ok) {
+        setAvailableModels([]);
+        setModelsError(typeof res?.error === "string" && res.error ? res.error : "Failed to load models.");
+        return;
+      }
+      const list = Array.isArray(res.models)
+        ? res.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+        : [];
+      setAvailableModels(list);
+      const ms = Math.round(Number(res.latency_ms ?? 0));
+      setModelsStatus(
+        list.length > 0
+          ? `Loaded ${list.length} ${list.length === 1 ? "model" : "models"} (${ms} ms).`
+          : `Connected (${ms} ms), but no models were returned. Enter a model name manually.`,
+      );
+      if (list.length > 0 && !aiModelName.trim()) {
+        setAiModelName(list[0]);
+      }
+    } catch (err) {
+      setAvailableModels([]);
+      setModelsError(formatAdminError(err));
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
+
   const handleCreateAiAgent = async (e: Event) => {
     e.preventDefault();
     setBusy(true);
@@ -313,6 +387,9 @@ export function AdminBotsAiTab({ client, channels, onConfirm, onToast }: AdminBo
       setAiModelName("");
       setAiEndpointUrl("");
       setAiApiKey("");
+      setAvailableModels([]);
+      setModelsStatus(null);
+      setModelsError(null);
       setNotice("AI agent created. Make sure AI agents are enabled in Policy & Emojis.");
       await loadAll();
     } catch (err) {
@@ -375,6 +452,11 @@ export function AdminBotsAiTab({ client, channels, onConfirm, onToast }: AdminBo
       },
     });
   };
+
+  const selectedProvider =
+    AI_PROVIDER_OPTIONS.find((p) => p.kind === aiProviderKind) ?? AI_PROVIDER_OPTIONS[0];
+  const companionBanner = resolveAiCompanionBanner(companionStatus, agents.length);
+  const canRefresh = canRefreshAiModels(aiProviderKind, aiEndpointUrl, aiApiKey);
 
   return (
     <div style={inlineListStyle}>
@@ -652,6 +734,8 @@ export function AdminBotsAiTab({ client, channels, onConfirm, onToast }: AdminBo
         title="AI Assistants"
         subtitle="Opt-in AI bots with explicit per-channel grants and token limits."
       >
+        <AdminBanner kind={companionBanner.kind} message={companionBanner.message} />
+
         <form onSubmit={handleCreateAiAgent} style={inlineListStyle}>
           <div className="settings-grid">
             <div className="field">
@@ -687,37 +771,90 @@ export function AdminBotsAiTab({ client, channels, onConfirm, onToast }: AdminBo
               <select
                 id="ai-provider"
                 value={aiProviderKind}
-                onChange={(e) => setAiProviderKind((e.target as HTMLSelectElement).value)}
+                onChange={(e) => {
+                  setAiProviderKind((e.target as HTMLSelectElement).value);
+                  setAvailableModels([]);
+                  setModelsStatus(null);
+                  setModelsError(null);
+                }}
               >
-                <option value="openai_compat">OpenAI-compatible</option>
-                <option value="anthropic">Anthropic</option>
-                <option value="ollama">Ollama (local)</option>
-                <option value="gemini">Gemini</option>
+                {AI_PROVIDER_OPTIONS.map((opt) => (
+                  <option key={opt.kind} value={opt.kind}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
             </div>
             <div className="field">
               <label className="field-label" htmlFor="ai-model">
                 Model name
               </label>
-              <input
-                id="ai-model"
-                type="text"
-                required
-                value={aiModelName}
-                onInput={(e) => setAiModelName((e.target as HTMLInputElement).value)}
-                placeholder="llama3.2 / gpt-4o-mini"
-              />
+              <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                <input
+                  id="ai-model"
+                  type="text"
+                  required
+                  style={{ flex: 1, minWidth: 0 }}
+                  value={aiModelName}
+                  onInput={(e) => setAiModelName((e.target as HTMLInputElement).value)}
+                  placeholder="Select or type model (e.g. llama3.2)"
+                />
+                <button
+                  type="button"
+                  className="btn sm"
+                  style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+                  disabled={refreshingModels || busy || !canRefresh}
+                  title={
+                    canRefresh
+                      ? "Fetch available models from the selected provider"
+                      : selectedProvider.requiresEndpoint
+                        ? "Enter an endpoint URL first to load available models"
+                        : "Enter an API key or custom endpoint URL first to load available models"
+                  }
+                  onClick={() => void handleRefreshModels()}
+                >
+                  {refreshingModels ? "Loading…" : "Refresh models"}
+                </button>
+              </div>
+              {availableModels.length > 0 && (
+                <select
+                  aria-label="Choose available model"
+                  value={availableModels.includes(aiModelName) ? aiModelName : ""}
+                  onChange={(e) => {
+                    const picked = (e.target as HTMLSelectElement).value;
+                    if (picked) setAiModelName(picked);
+                  }}
+                  style={{ marginTop: "6px" }}
+                >
+                  <option value="">Choose from {availableModels.length} fetched models…</option>
+                  {availableModels.map((modelId) => (
+                    <option key={modelId} value={modelId}>
+                      {modelId}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {modelsStatus && (
+                <div className="muted" style={{ fontSize: "0.78em", marginTop: "4px" }}>
+                  {modelsStatus}
+                </div>
+              )}
+              {modelsError && (
+                <div style={{ fontSize: "0.78em", marginTop: "4px", color: "var(--cf-danger)" }}>
+                  {modelsError}
+                </div>
+              )}
             </div>
             <div className="field">
               <label className="field-label" htmlFor="ai-endpoint">
-                Endpoint URL (optional)
+                {selectedProvider.requiresEndpoint ? "Endpoint URL" : "Endpoint URL (optional)"}
               </label>
               <input
                 id="ai-endpoint"
                 type="text"
                 value={aiEndpointUrl}
                 onInput={(e) => setAiEndpointUrl((e.target as HTMLInputElement).value)}
-                placeholder="https://api.example.com/v1"
+                placeholder={selectedProvider.endpointPlaceholder}
               />
             </div>
             <div className="field">
@@ -814,6 +951,11 @@ export function AdminBotsAiTab({ client, channels, onConfirm, onToast }: AdminBo
                       <span className={`trust-pill ${ag.enabled ? "verified" : "archived"}`}>
                         {ag.enabled ? "Enabled" : "Paused"}
                       </span>
+                      {typeof ag.companion_connected === "boolean" && (
+                        <span className={`trust-pill ${ag.companion_connected ? "verified" : "warning"}`}>
+                          {ag.companion_connected ? "Sidecar online" : "Sidecar offline"}
+                        </span>
+                      )}
                       <span className="muted" style={{ fontSize: "0.8em" }}>
                         {formatProviderKind(ag.provider_kind)} · {ag.model_name}
                       </span>

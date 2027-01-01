@@ -932,7 +932,7 @@ export function App() {
   if (!keystore) {
     return (
       <div className="unlock-screen">
-        <div className="muted">Starting Campfire Desktop...</div>
+        <div className="muted">Starting Campfire...</div>
       </div>
     );
   }
@@ -1513,7 +1513,7 @@ export function App() {
         <section className="chat-pane">
           <div className="empty-state">
             <IconFlame size={40} />
-            <h2 style={{ margin: 0 }}>Welcome to Campfire Desktop</h2>
+            <h2 style={{ margin: 0 }}>Welcome to Campfire</h2>
             <p className="muted" style={{ margin: 0, maxWidth: "420px" }}>
               Select a server channel or direct message to start chatting with post-quantum end-to-end encryption.
             </p>

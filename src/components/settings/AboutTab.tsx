@@ -130,11 +130,11 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
     <div className="stack" style={{ gap: "14px" }}>
       <div className="settings-section">
         <div className="row-between">
-          <span className="settings-section-title">Campfire Desktop</span>
+          <span className="settings-section-title">Campfire</span>
           <span className="trust-pill verified">v{appVersion}</span>
         </div>
         <p className="muted" style={{ margin: 0, fontSize: "0.84em" }}>
-          Multi-account post-quantum end-to-end encrypted desktop hangout client built on Tauri v2, pure-Rust cryptography, Preact, and <code>@campfire/sdk</code>.
+          End-to-end encrypted, self-hosted desktop chat for text, voice, and video.
         </p>
         <div className="settings-grid">
           <div className="field">
@@ -278,7 +278,7 @@ export function AboutTab({ prefs, onUpdatePrefs }: AboutTabProps) {
         <span className="settings-section-title">Third-Party Notices (Summary)</span>
         <div className="stack" style={{ gap: "6px", fontSize: "0.82em" }}>
           <div>
-            <strong>Apache-2.0 License:</strong> Campfire Desktop, Campfire SDK, and bundled Tauri core crates are licensed under Apache-2.0.
+            <strong>Apache-2.0 License:</strong> Campfire, Campfire SDK, and bundled Tauri core crates are licensed under Apache-2.0.
           </div>
           <div>
             <strong>Kenney Interface Sounds (CC0 1.0 Universal):</strong> Bundled retro notification sounds (<code>buddy_online.ogg</code>, <code>buddy_offline.ogg</code>, <code>message.ogg</code>, <code>ring.ogg</code>) come from Kenney&apos;s Interface Sounds pack, dedicated to the public domain.

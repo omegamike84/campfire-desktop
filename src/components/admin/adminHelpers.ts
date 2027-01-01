@@ -564,3 +564,113 @@ export function postureToSettingsPatch(posture: FederationPostureId) {
     FEDERATION_POSTURES.find((p) => p.id === posture)?.settings ?? FEDERATION_POSTURES[1].settings
   );
 }
+
+export interface AiProviderOption {
+  kind: string;
+  label: string;
+  endpointPlaceholder: string;
+  requiresEndpoint: boolean;
+}
+
+export const AI_PROVIDER_OPTIONS: readonly AiProviderOption[] = [
+  {
+    kind: "openai_compat",
+    label: "OpenAI-compatible",
+    endpointPlaceholder: "https://api.example.com/v1",
+    requiresEndpoint: true,
+  },
+  {
+    kind: "openrouter",
+    label: "OpenRouter",
+    endpointPlaceholder: "https://openrouter.ai/api/v1 (optional)",
+    requiresEndpoint: false,
+  },
+  {
+    kind: "openai",
+    label: "OpenAI",
+    endpointPlaceholder: "https://api.openai.com/v1 (optional)",
+    requiresEndpoint: false,
+  },
+  {
+    kind: "anthropic",
+    label: "Anthropic",
+    endpointPlaceholder: "https://api.anthropic.com/v1 (optional)",
+    requiresEndpoint: false,
+  },
+  {
+    kind: "gemini",
+    label: "Gemini",
+    endpointPlaceholder: "https://generativelanguage.googleapis.com/v1beta (optional)",
+    requiresEndpoint: false,
+  },
+  {
+    kind: "xai",
+    label: "xAI",
+    endpointPlaceholder: "https://api.x.ai/v1 (optional)",
+    requiresEndpoint: false,
+  },
+  {
+    kind: "ollama",
+    label: "Ollama (local)",
+    endpointPlaceholder: "http://ollama:11434",
+    requiresEndpoint: true,
+  },
+];
+
+export function canRefreshAiModels(
+  providerKind: string,
+  endpointUrl: string,
+  apiKey: string,
+): boolean {
+  const opt = AI_PROVIDER_OPTIONS.find((p) => p.kind === providerKind);
+  if (!opt || opt.requiresEndpoint) {
+    return endpointUrl.trim().length > 0;
+  }
+  return apiKey.trim().length > 0 || endpointUrl.trim().length > 0;
+}
+
+export interface AiCompanionStatusSummary {
+  ai_agents_enabled: boolean;
+  configured_agent_count: number;
+  connected_companion_count: number;
+  companion_detected: boolean;
+}
+
+export function resolveAiCompanionBanner(
+  status: AiCompanionStatusSummary | null,
+  agentCount: number,
+): { kind: "success" | "warning" | "info"; message: string } {
+  if (status === null) {
+    return {
+      kind: "warning",
+      message:
+        "Could not detect AI companion sidecar status. Assistants require the AI companion sidecar (--profile companion) running with an assistant's bot token to come online and reply.",
+    };
+  }
+  if (!status.ai_agents_enabled) {
+    return {
+      kind: "warning",
+      message:
+        "AI assistants are disabled on this server. Enable them in Policy & Emojis, and make sure the AI companion sidecar (docker compose --profile companion) is running so assistants can respond.",
+    };
+  }
+  if (status.companion_detected && status.connected_companion_count > 0) {
+    const count = status.connected_companion_count;
+    return {
+      kind: "success",
+      message: `AI companion sidecar detected (${count} connected). Assistants granted to text channels will respond automatically.`,
+    };
+  }
+  if (agentCount === 0) {
+    return {
+      kind: "warning",
+      message:
+        "No AI companion sidecar detected yet. Creating an assistant here generates a one-time bot token that must be run with the companion sidecar (docker compose --profile companion) for the assistant to come online and reply.",
+    };
+  }
+  return {
+    kind: "warning",
+    message:
+      "No AI companion sidecar is currently connected. Configured assistants will not come online or reply until the companion sidecar (docker compose --profile companion) is running with an assistant's bot token.",
+  };
+}

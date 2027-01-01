@@ -1,7 +1,7 @@
 [package]
 name = "campfire-desktop"
 version = "0.1.0"
-description = "Full 3-pane multi-account post-quantum E2EE desktop client for Campfire"
+description = "End-to-end encrypted, self-hosted desktop chat for text, voice, and video"
 authors = ["Campfire Contributors"]
 license = "Apache-2.0"
 edition = "2021"

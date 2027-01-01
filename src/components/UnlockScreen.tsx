@@ -49,7 +49,7 @@ export function UnlockScreen({ status, onSetupPassphrase, onUnlockPassphrase }: 
         <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
           <IconFlame size={26} />
           <div>
-            <div style={{ fontWeight: 700, fontSize: "1.15em" }}>Campfire Desktop</div>
+            <div style={{ fontWeight: 700, fontSize: "1.15em" }}>Campfire</div>
             <div className="muted" style={{ fontSize: "0.82em" }}>
               {isSetup ? "Create encrypted keystore passphrase" : "Unlock encrypted local keystore"}
             </div>

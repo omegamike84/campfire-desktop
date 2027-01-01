@@ -25,9 +25,9 @@ import {
   createTauriWsFactory,
   registerAllowedOrigin,
   setServerCaPem,
-} from "../sdk/tauriAdapters";
-import { computeShouldSendDeniableDm } from "./deniablePolicy";
-import { isValidIsoTimestamp, sanitizeSingleLineText, sanitizeUntrustedText } from "../utils/chatFormat";
+} from "../sdk/tauriAdapters.ts";
+import { computeShouldSendDeniableDm } from "./deniablePolicy.ts";
+import { isValidIsoTimestamp, sanitizeSingleLineText, sanitizeUntrustedText } from "../utils/chatFormat.ts";
 import {
   makeAccountKey,
   storeDeleteAccount,
@@ -39,8 +39,8 @@ import {
   storeUpsertMessages,
   storeUpsertTreekemState,
   TauriPinStorage,
-} from "../sdk/storeClient";
-import type { CachedMessage, ConnectionState, PersistedAccountPayload, RemoteActivity } from "../types";
+} from "../sdk/storeClient.ts";
+import type { CachedMessage, ConnectionState, PersistedAccountPayload, RemoteActivity } from "../types.ts";
 
 export interface VideoChannelOccupant {
   userId: string;
@@ -126,6 +126,8 @@ export class AccountManager {
   private refreshTimers = new Map<string, number>();
   private lastWsFrameAt = new Map<string, number>();
   private wakeProbeTimers = new Map<string, number>();
+  private inflightStarts = new Map<string, Promise<void>>();
+  private sessionGenerations = new Map<string, number>();
   private lifecycleAttached = false;
   private pingTimer: number | null = null;
   private listeners = new Set<(ev: ManagerEvent) => void>();
@@ -133,38 +135,58 @@ export class AccountManager {
   private syncGlobalPresence = true;
   private disposed = false;
 
+  private clearReconnectTimer(accountKey: string): void {
+    const prev = this.reconnectTimers.get(accountKey);
+    if (prev !== undefined) {
+      window.clearTimeout(prev);
+      this.reconnectTimers.delete(accountKey);
+    }
+  }
+
+  private clearWakeProbeTimer(accountKey: string): void {
+    const prev = this.wakeProbeTimers.get(accountKey);
+    if (prev !== undefined) {
+      window.clearTimeout(prev);
+      this.wakeProbeTimers.delete(accountKey);
+    }
+  }
+
+  private probeConnectedSocket(accountKey: string): void {
+    const acc = this.accounts.get(accountKey);
+    if (!acc || !acc.enabled || acc.connection !== "connected" || this.disposed) return;
+    if (this.wakeProbeTimers.has(accountKey)) return;
+
+    const probeStartedAt = Date.now();
+    try {
+      acc.client.sendWsPing();
+    } catch {
+      this.forceReconnectDeadSocket(accountKey);
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      this.wakeProbeTimers.delete(accountKey);
+      const cur = this.accounts.get(accountKey);
+      if (!cur || !cur.enabled || cur.connection !== "connected" || this.disposed) return;
+      if ((this.lastWsFrameAt.get(accountKey) ?? 0) < probeStartedAt) {
+        this.forceReconnectDeadSocket(accountKey);
+      }
+    }, 5_000);
+    this.wakeProbeTimers.set(accountKey, timer);
+  }
+
   private readonly handleNetworkOrResume = (): void => {
     if (this.disposed) return;
-    const probeStartedAt = Date.now();
     for (const [accountKey, acc] of this.accounts.entries()) {
       if (!acc.enabled || acc.connection === "auth_required") continue;
       if (acc.connection === "reconnecting") {
-        const prev = this.reconnectTimers.get(accountKey);
-        if (prev !== undefined) {
-          window.clearTimeout(prev);
-          this.reconnectTimers.delete(accountKey);
-        }
+        if (this.inflightStarts.has(accountKey)) continue;
+        this.clearReconnectTimer(accountKey);
         void this.startAccountSession(accountKey);
         continue;
       }
       if (acc.connection === "connected") {
-        try {
-          acc.client.sendWsPing();
-        } catch {
-          this.forceReconnectDeadSocket(accountKey);
-          continue;
-        }
-        const prevProbe = this.wakeProbeTimers.get(accountKey);
-        if (prevProbe !== undefined) window.clearTimeout(prevProbe);
-        const timer = window.setTimeout(() => {
-          this.wakeProbeTimers.delete(accountKey);
-          const cur = this.accounts.get(accountKey);
-          if (!cur || !cur.enabled || cur.connection !== "connected" || this.disposed) return;
-          if ((this.lastWsFrameAt.get(accountKey) ?? 0) < probeStartedAt) {
-            this.forceReconnectDeadSocket(accountKey);
-          }
-        }, 5_000);
-        this.wakeProbeTimers.set(accountKey, timer);
+        this.probeConnectedSocket(accountKey);
       }
     }
   };
@@ -198,16 +220,20 @@ export class AccountManager {
   }
 
   private forceReconnectDeadSocket(accountKey: string): void {
+    const acc = this.accounts.get(accountKey);
+    if (!acc || !acc.enabled || this.disposed || acc.connection === "auth_required") return;
+    this.clearWakeProbeTimer(accountKey);
     const ws = this.wsMap.get(accountKey);
     if (ws) {
+      this.wsMap.delete(accountKey);
       try {
         ws.close(1006, "pong_timeout");
       } catch {
-        this.wsMap.delete(accountKey);
-        this.scheduleReconnect(accountKey);
+        // ignore close errors; socket already removed from wsMap
       }
-      return;
     }
+    acc.connection = "reconnecting";
+    this.emit({ type: "accounts_changed" });
     this.scheduleReconnect(accountKey);
   }
 
@@ -490,7 +516,7 @@ export class AccountManager {
         // ignore
       }
       if (handlesToRelease.length > 0 && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-        void import("../sdk/tauriAdapters")
+        void import("../sdk/tauriAdapters.ts")
           .then((m) => m.pqcReleaseKeyHandles?.(handlesToRelease))
           .catch(() => {});
       }
@@ -608,111 +634,137 @@ export class AccountManager {
     this.pingTimer = window.setInterval(() => {
       const now = Date.now();
       for (const [accountKey, acc] of this.accounts.entries()) {
-        if (acc.connection === "connected") {
-          const last = this.lastWsFrameAt.get(accountKey) ?? 0;
-          if (last > 0 && now - last > 65_000) {
-            this.forceReconnectDeadSocket(accountKey);
-            continue;
-          }
-          try {
-            acc.client.sendWsPing();
-          } catch {
-            this.forceReconnectDeadSocket(accountKey);
-          }
+        if (acc.connection !== "connected") continue;
+        const last = this.lastWsFrameAt.get(accountKey) ?? 0;
+        if (last > 0 && now - last > 65_000) {
+          this.probeConnectedSocket(accountKey);
+          continue;
+        }
+        try {
+          acc.client.sendWsPing();
+        } catch {
+          this.forceReconnectDeadSocket(accountKey);
         }
       }
     }, 30_000);
   }
 
   private stopAccountTimersAndWs(accountKey: string): void {
-    const rt = this.reconnectTimers.get(accountKey);
-    if (rt !== undefined) {
-      window.clearTimeout(rt);
-      this.reconnectTimers.delete(accountKey);
-    }
+    this.sessionGenerations.set(accountKey, (this.sessionGenerations.get(accountKey) ?? 0) + 1);
+    this.inflightStarts.delete(accountKey);
+    this.clearReconnectTimer(accountKey);
     const rft = this.refreshTimers.get(accountKey);
     if (rft !== undefined) {
       window.clearTimeout(rft);
       this.refreshTimers.delete(accountKey);
     }
-    const wpt = this.wakeProbeTimers.get(accountKey);
-    if (wpt !== undefined) {
-      window.clearTimeout(wpt);
-      this.wakeProbeTimers.delete(accountKey);
-    }
+    this.clearWakeProbeTimer(accountKey);
     this.lastWsFrameAt.delete(accountKey);
     const ws = this.wsMap.get(accountKey);
     if (ws) {
+      this.wsMap.delete(accountKey);
       try {
         ws.close(1000, "disconnect");
       } catch {
         // ignore
       }
-      this.wsMap.delete(accountKey);
     }
   }
 
   async startAccountSession(accountKey: string): Promise<void> {
+    const existingStart = this.inflightStarts.get(accountKey);
+    if (existingStart) return existingStart;
+
     const acc = this.accounts.get(accountKey);
     if (!acc || !acc.enabled || this.disposed) return;
+
+    this.clearReconnectTimer(accountKey);
+    this.clearWakeProbeTimer(accountKey);
+    const gen = this.sessionGenerations.get(accountKey) ?? 0;
+    const isStale = () =>
+      this.disposed ||
+      !acc.enabled ||
+      this.accounts.get(accountKey) !== acc ||
+      (this.sessionGenerations.get(accountKey) ?? 0) !== gen;
 
     acc.connection = this.reconnectAttempts.get(accountKey) ? "reconnecting" : "connecting";
     this.emit({ type: "accounts_changed" });
 
-    try {
-      const exp = jwtExpMs(acc.client.getAccessToken());
-      if (!acc.client.getAccessToken() || (exp !== null && exp - Date.now() < 60_000)) {
-        if (!acc.client.getRefreshToken()) {
-          acc.connection = "auth_required";
-          acc.lastError = "Session expired — please sign in again";
-          this.emit({ type: "accounts_changed" });
-          return;
-        }
-        await acc.client.refreshSession();
-        await this.persistAccountMetadata(accountKey);
-      }
-
-      const info = await acc.client.getInfo(true);
-      acc.payload.server_name = info.community_name || acc.payload.server_name;
-      acc.payload.home_domain = info.home_domain || acc.payload.home_domain;
-      acc.payload.server_sig_fingerprint = info.server_sig_fingerprint_sha384;
-      acc.capabilities = Array.isArray(info.capabilities) ? [...info.capabilities] : [];
-
-      if (acc.payload.pinned_community_root && !acc.client.getPinnedCommunityRoot()) {
-        await acc.client.pinCommunityRoot(acc.payload.pinned_community_root).catch(() => {});
-      }
-      if (!acc.client.getPinnedCommunityRoot()) {
-        try {
-          const root = await acc.client.getCommunityRoot();
-          if (root && typeof root === "object") {
-            const pinned = await acc.client.pinCommunityRoot(root);
-            acc.payload.pinned_community_root = {
-              ...root,
-              monotonic_seq: pinned.monotonic_seq,
-            };
-            await this.persistAccountMetadata(accountKey);
+    const work = (async () => {
+      try {
+        const exp = jwtExpMs(acc.client.getAccessToken());
+        if (!acc.client.getAccessToken() || (exp !== null && exp - Date.now() < 60_000)) {
+          if (!acc.client.getRefreshToken()) {
+            if (isStale()) return;
+            acc.connection = "auth_required";
+            acc.lastError = "Session expired — please sign in again";
+            this.emit({ type: "accounts_changed" });
+            return;
           }
-        } catch {
-          // Server may not have steward quorum configured yet.
+          await acc.client.refreshSession();
+          if (isStale()) return;
+          await this.persistAccountMetadata(accountKey);
+          if (isStale()) return;
         }
-      }
 
-      await this.refreshDirectoryState(accountKey, { deferCekUnwrap: true });
-      this.openWebSocket(accountKey);
-      this.scheduleProactiveRefresh(accountKey);
-      void this.backgroundUnwrapAndHydrate(accountKey);
-      void this.replenishPrekeysIfLow(accountKey);
-    } catch (err) {
-      const msg = String(err);
-      if (msg.includes("401") || msg.toLowerCase().includes("unauthorized")) {
-        acc.connection = "auth_required";
-        acc.lastError = "Authentication rejected — re-sign in required";
-      } else {
-        acc.connection = "reconnecting";
-        acc.lastError = msg;
-        this.scheduleReconnect(accountKey);
+        const info = await acc.client.getInfo(true);
+        if (isStale()) return;
+        acc.payload.server_name = info.community_name || acc.payload.server_name;
+        acc.payload.home_domain = info.home_domain || acc.payload.home_domain;
+        acc.payload.server_sig_fingerprint = info.server_sig_fingerprint_sha384;
+        acc.capabilities = Array.isArray(info.capabilities) ? [...info.capabilities] : [];
+
+        if (acc.payload.pinned_community_root && !acc.client.getPinnedCommunityRoot()) {
+          await acc.client.pinCommunityRoot(acc.payload.pinned_community_root).catch(() => {});
+          if (isStale()) return;
+        }
+        if (!acc.client.getPinnedCommunityRoot()) {
+          try {
+            const root = await acc.client.getCommunityRoot();
+            if (isStale()) return;
+            if (root && typeof root === "object") {
+              const pinned = await acc.client.pinCommunityRoot(root);
+              if (isStale()) return;
+              acc.payload.pinned_community_root = {
+                ...root,
+                monotonic_seq: pinned.monotonic_seq,
+              };
+              await this.persistAccountMetadata(accountKey);
+              if (isStale()) return;
+            }
+          } catch {
+            // Server may not have steward quorum configured yet.
+          }
+        }
+
+        await this.refreshDirectoryState(accountKey, { deferCekUnwrap: true });
+        if (isStale()) return;
+        this.openWebSocket(accountKey);
+        this.scheduleProactiveRefresh(accountKey);
+        void this.backgroundUnwrapAndHydrate(accountKey);
+        void this.replenishPrekeysIfLow(accountKey);
+      } catch (err) {
+        if (isStale()) return;
+        const msg = String(err);
+        if (isHttpStatus(err, 401) || msg.includes("401") || msg.toLowerCase().includes("unauthorized")) {
+          acc.connection = "auth_required";
+          acc.lastError = "Authentication rejected — re-sign in required";
+        } else {
+          acc.connection = "reconnecting";
+          acc.lastError = msg;
+          this.scheduleReconnect(accountKey);
+        }
+        this.emit({ type: "accounts_changed" });
       }
-      this.emit({ type: "accounts_changed" });
+    })();
+
+    this.inflightStarts.set(accountKey, work);
+    try {
+      await work;
+    } finally {
+      if (this.inflightStarts.get(accountKey) === work) {
+        this.inflightStarts.delete(accountKey);
+      }
     }
   }
 
@@ -1116,8 +1168,10 @@ export class AccountManager {
     const acc = this.accounts.get(accountKey);
     if (!acc || !acc.enabled || this.disposed) return;
 
+    this.clearWakeProbeTimer(accountKey);
     const existing = this.wsMap.get(accountKey);
     if (existing) {
+      this.wsMap.delete(accountKey);
       try {
         existing.close(1000, "replace");
       } catch {
@@ -1127,7 +1181,9 @@ export class AccountManager {
 
     const ws = acc.client.connectWs(
       (event) => {
+        if (this.wsMap.get(accountKey) !== ws) return;
         this.lastWsFrameAt.set(accountKey, Date.now());
+        this.clearWakeProbeTimer(accountKey);
         const p = (event?.payload && typeof event.payload === "object" ? event.payload : event) as Record<string, any>;
         const cid = String(p?.channel_id ?? "");
         const evType = String(event?.type ?? "");
@@ -1149,7 +1205,9 @@ export class AccountManager {
       },
       {
         onClose: () => {
-          if (this.wsMap.get(accountKey) === ws) this.wsMap.delete(accountKey);
+          if (this.wsMap.get(accountKey) !== ws) return;
+          this.wsMap.delete(accountKey);
+          this.clearWakeProbeTimer(accountKey);
           if (!this.disposed && acc.enabled && acc.connection !== "auth_required") {
             acc.connection = "reconnecting";
             this.emit({ type: "accounts_changed" });
@@ -1163,30 +1221,73 @@ export class AccountManager {
 
   private scheduleReconnect(accountKey: string): void {
     if (this.disposed) return;
-    const prev = this.reconnectTimers.get(accountKey);
-    if (prev !== undefined) window.clearTimeout(prev);
+    const acc = this.accounts.get(accountKey);
+    if (!acc || !acc.enabled || acc.connection === "auth_required") return;
+    this.clearReconnectTimer(accountKey);
     const attempt = (this.reconnectAttempts.get(accountKey) ?? 0) + 1;
     this.reconnectAttempts.set(accountKey, attempt);
     const base = Math.min(30_000, 1000 * Math.pow(2, Math.min(attempt, 5)));
     const jitter = Math.floor(Math.random() * 800);
     const timer = window.setTimeout(() => {
+      this.reconnectTimers.delete(accountKey);
+      const cur = this.accounts.get(accountKey);
+      if (
+        this.disposed ||
+        !cur ||
+        !cur.enabled ||
+        cur.connection === "connected" ||
+        cur.connection === "auth_required"
+      ) {
+        return;
+      }
       void this.startAccountSession(accountKey);
     }, base + jitter);
     this.reconnectTimers.set(accountKey, timer);
   }
 
-  private scheduleProactiveRefresh(accountKey: string): void {
+  private scheduleProactiveRefresh(accountKey: string, overrideDelayMs?: number): void {
     const prev = this.refreshTimers.get(accountKey);
     if (prev !== undefined) window.clearTimeout(prev);
     const acc = this.accounts.get(accountKey);
     if (!acc || !acc.enabled || this.disposed) return;
 
+    const gen = this.sessionGenerations.get(accountKey) ?? 0;
     const exp = jwtExpMs(acc.client.getAccessToken());
-    const delay = exp ? Math.max(30_000, Math.min(REFRESH_INTERVAL_MS, exp - Date.now() - 90_000)) : REFRESH_INTERVAL_MS;
+    const delay =
+      overrideDelayMs !== undefined
+        ? Math.max(30_000, overrideDelayMs)
+        : exp
+          ? Math.max(30_000, Math.min(REFRESH_INTERVAL_MS, exp - Date.now() - 90_000))
+          : REFRESH_INTERVAL_MS;
     const timer = window.setTimeout(async () => {
+      this.refreshTimers.delete(accountKey);
+      if (
+        this.disposed ||
+        !acc.enabled ||
+        this.accounts.get(accountKey) !== acc ||
+        (this.sessionGenerations.get(accountKey) ?? 0) !== gen
+      ) {
+        return;
+      }
       try {
         await acc.client.refreshSession();
+        if (
+          this.disposed ||
+          !acc.enabled ||
+          this.accounts.get(accountKey) !== acc ||
+          (this.sessionGenerations.get(accountKey) ?? 0) !== gen
+        ) {
+          return;
+        }
         await this.persistAccountMetadata(accountKey);
+        if (
+          this.disposed ||
+          !acc.enabled ||
+          this.accounts.get(accountKey) !== acc ||
+          (this.sessionGenerations.get(accountKey) ?? 0) !== gen
+        ) {
+          return;
+        }
         if (acc.connection === "connected") {
           try {
             acc.client.reauthWs();
@@ -1195,7 +1296,27 @@ export class AccountManager {
           }
         }
         this.scheduleProactiveRefresh(accountKey);
-      } catch {
+      } catch (err) {
+        if (
+          this.disposed ||
+          !acc.enabled ||
+          this.accounts.get(accountKey) !== acc ||
+          (this.sessionGenerations.get(accountKey) ?? 0) !== gen
+        ) {
+          return;
+        }
+        const msg = String(err);
+        if (isHttpStatus(err, 401) || msg.includes("401") || msg.toLowerCase().includes("unauthorized")) {
+          this.stopAccountTimersAndWs(accountKey);
+          acc.connection = "auth_required";
+          acc.lastError = "Authentication rejected — re-sign in required";
+          this.emit({ type: "accounts_changed" });
+          return;
+        }
+        if (acc.connection === "connected") {
+          this.scheduleProactiveRefresh(accountKey, 30_000);
+          return;
+        }
         this.scheduleReconnect(accountKey);
       }
     }, delay);
@@ -1209,6 +1330,8 @@ export class AccountManager {
     const payload = (frame.payload && typeof frame.payload === "object" ? frame.payload : frame) as Record<string, any>;
 
     if (type === "auth_ok") {
+      this.clearReconnectTimer(accountKey);
+      this.clearWakeProbeTimer(accountKey);
       this.lastWsFrameAt.set(accountKey, Date.now());
       const isReconnect = this.connectedOnce.has(accountKey);
       this.connectedOnce.add(accountKey);
@@ -1879,6 +2002,8 @@ export class AccountManager {
     }
     this.wakeProbeTimers.clear();
     this.lastWsFrameAt.clear();
+    this.inflightStarts.clear();
+    this.sessionGenerations.clear();
     for (const key of [...this.accounts.keys()]) {
       this.stopAccountTimersAndWs(key);
       const acc = this.accounts.get(key);

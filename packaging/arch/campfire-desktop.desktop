@@ -1,6 +1,6 @@
 [Desktop Entry]
-Name=Campfire Desktop
-Comment=Full 3-pane multi-account post-quantum E2EE desktop client for Campfire
+Name=Campfire
+Comment=End-to-end encrypted, self-hosted desktop chat for text, voice, and video
 Exec=campfire-desktop
 Icon=campfire-desktop
 Terminal=false

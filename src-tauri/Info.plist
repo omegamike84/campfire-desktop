@@ -3,8 +3,8 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Campfire Desktop needs microphone access for end-to-end encrypted audio and video calls.</string>
+  <string>Campfire needs microphone access for end-to-end encrypted audio and video calls.</string>
   <key>NSCameraUsageDescription</key>
-  <string>Campfire Desktop needs camera access for end-to-end encrypted video calls.</string>
+  <string>Campfire needs camera access for end-to-end encrypted video calls.</string>
 </dict>
 </plist>

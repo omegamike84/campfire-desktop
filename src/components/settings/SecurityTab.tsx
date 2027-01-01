@@ -1081,7 +1081,7 @@ export function SecurityTab({
                   const deviceTitle = cachedLabel
                     ? cachedLabel
                     : dev.is_current
-                      ? "This Computer (Campfire Desktop)"
+                      ? "This Computer (Campfire)"
                       : `Linked Device ${idx + 1}`;
                   const isConfirming = deviceConfirm?.id === dev.device_id;
                   return (
