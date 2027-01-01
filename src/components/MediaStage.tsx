@@ -9,7 +9,8 @@ import {
   type NativeMediaCapabilitiesDto,
 } from "../services/nativeMediaBridge";
 import { userInitials } from "../services/avatarCache";
-import type { DecodedCfvfFrame, NativeVideoKind } from "../utils/nativeVideoFrame";
+import { i420ToRgba, type DecodedCfvfFrame, type NativeVideoKind } from "../utils/nativeVideoFrame";
+import { WebGlYuvRenderer } from "../utils/webglYuvRenderer";
 import type { MediaState, ParticipantTile } from "../types";
 import {
   IconClose,
@@ -131,34 +132,68 @@ function NativeVideoCanvasSurface({
   kind,
   className,
   subscribe,
+  onCanvasRef,
 }: {
   identity: string;
   kind: NativeVideoKind;
   className?: string;
   subscribe: NonNullable<MediaStageProps["subscribeNativeVideoFrame"]>;
+  onCanvasRef?: (el: HTMLCanvasElement | null) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const onCanvasRefLatest = useRef(onCanvasRef);
+  onCanvasRefLatest.current = onCanvasRef;
 
   useEffect(() => {
     const canvas = canvasRef.current;
+    onCanvasRefLatest.current?.(canvas);
     if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    return subscribe(identity, kind, (frame) => {
+    let glRenderer: WebGlYuvRenderer | null = null;
+    let glTried = false;
+    let ctx2d: CanvasRenderingContext2D | null = null;
+
+    const unsub = subscribe(identity, kind, (frame) => {
       if (canvas.width !== frame.width || canvas.height !== frame.height) {
         canvas.width = frame.width;
         canvas.height = frame.height;
       }
+      if (frame.format === "i420" && frame.yuv) {
+        if (!glTried) {
+          glTried = true;
+          glRenderer = WebGlYuvRenderer.create(canvas);
+        }
+        if (glRenderer && glRenderer.renderI420(frame.yuv, frame.width, frame.height)) {
+          return;
+        }
+        if (!ctx2d) {
+          ctx2d = canvas.getContext("2d");
+        }
+        if (!ctx2d) return;
+        try {
+          const rgba = i420ToRgba(frame.yuv, frame.width, frame.height);
+          ctx2d.putImageData(new ImageData(rgba, frame.width, frame.height), 0, 0);
+        } catch {
+          // ignore transient frame size mismatch
+        }
+        return;
+      }
+      if (!frame.rgba) return;
+      if (!ctx2d) {
+        ctx2d = canvas.getContext("2d");
+      }
+      if (!ctx2d) return;
       try {
-        ctx.putImageData(
-          new ImageData(frame.rgba, frame.width, frame.height),
-          0,
-          0,
-        );
+        ctx2d.putImageData(new ImageData(frame.rgba, frame.width, frame.height), 0, 0);
       } catch {
         // ignore transient frame size mismatch
       }
     });
+    return () => {
+      unsub();
+      glRenderer?.dispose();
+      glRenderer = null;
+      onCanvasRefLatest.current?.(null);
+    };
   }, [identity, kind, subscribe]);
 
   return <canvas ref={canvasRef} className={className} />;
@@ -209,6 +244,8 @@ export function MediaStage({
     () => getPreferredAppAudioTargetId() ?? "",
   );
   const screenVideosRef = useRef<Map<string, HTMLVideoElement>>(new Map());
+  const screenCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const pipProxyVideosRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const tileElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const visibleTilesRef = useRef<Map<string, { width: number; height: number }>>(new Map());
   const observerRef = useRef<IntersectionObserver | null>(null);
@@ -629,6 +666,10 @@ export function MediaStage({
             kind="screen"
             className="media-video screen"
             subscribe={subscribeNativeVideoFrame!}
+            onCanvasRef={(el) => {
+              if (el) screenCanvasesRef.current.set(tile.identity, el);
+              else screenCanvasesRef.current.delete(tile.identity);
+            }}
           />
         )}
         <div className="media-tile-overlay-top">
@@ -668,26 +709,53 @@ export function MediaStage({
               <IconPopout size={13} />
             </button>
             {typeof document !== "undefined" &&
-              Boolean((document as Document & { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled) && (
+              Boolean((document as Document & { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled) &&
+              (Boolean(tile.screenTrack) ||
+                (typeof HTMLCanvasElement !== "undefined" &&
+                  typeof (HTMLCanvasElement.prototype as HTMLCanvasElement & { captureStream?: () => MediaStream }).captureStream === "function")) && (
                 <button
                   type="button"
                   className="media-tile-btn"
                   aria-label={`Picture-in-Picture ${tile.name}'s stream`}
                   title="Toggle native Picture-in-Picture"
                   onClick={() => {
-                    const videoEl = screenVideosRef.current.get(tile.identity) as
-                      | (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> })
-                      | undefined;
                     const docPip = document as Document & {
                       pictureInPictureElement?: Element | null;
                       exitPictureInPicture?: () => Promise<void>;
                     };
+                    let videoEl = screenVideosRef.current.get(tile.identity) as
+                      | (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> })
+                      | undefined;
+                    if (!videoEl) {
+                      const canvas = screenCanvasesRef.current.get(tile.identity) as
+                        | (HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream })
+                        | undefined;
+                      if (canvas && typeof canvas.captureStream === "function") {
+                        let proxy = pipProxyVideosRef.current.get(tile.identity) as
+                          | (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> })
+                          | undefined;
+                        if (!proxy) {
+                          proxy = document.createElement("video") as HTMLVideoElement & {
+                            requestPictureInPicture?: () => Promise<unknown>;
+                          };
+                          proxy.muted = true;
+                          proxy.playsInline = true;
+                          proxy.autoplay = true;
+                          pipProxyVideosRef.current.set(tile.identity, proxy);
+                        }
+                        if (!proxy.srcObject) {
+                          proxy.srcObject = canvas.captureStream(30);
+                        }
+                        videoEl = proxy;
+                      }
+                    }
                     if (!videoEl) return;
                     void (async () => {
                       try {
                         if (docPip.pictureInPictureElement === videoEl) {
                           await docPip.exitPictureInPicture?.();
                         } else {
+                          await videoEl.play?.().catch(() => {});
                           await videoEl.requestPictureInPicture?.();
                         }
                       } catch {

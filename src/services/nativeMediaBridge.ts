@@ -83,6 +83,8 @@ export interface NativeAudioEngineStatusDto {
   ready_for_calls: boolean;
   sframe_supported: boolean;
   video_supported?: boolean;
+  native_screen_capture_supported?: boolean;
+  hardware_video_encoders?: string[];
   direct_ptt_gate: boolean;
   dsp_supported: boolean;
   transport_backend: string;
@@ -236,17 +238,46 @@ export function disconnectNativeAudio(invokeFn: InvokeFn = invoke): Promise<void
   return invokeFn<void>("media_native_audio_disconnect");
 }
 
+export function syncNativeVisibleCameras(
+  identities: string[] | null,
+  invokeFn: InvokeFn = invoke,
+): Promise<void> {
+  return invokeFn<void>("media_native_video_sync_visible_cameras", { identities });
+}
+
+export function startNativeScreenAudio(
+  targetId: string | null,
+  invokeFn: InvokeFn = invoke,
+): Promise<boolean> {
+  return invokeFn<boolean>("media_native_screen_audio_start", { targetId });
+}
+
+export function stopNativeScreenAudio(invokeFn: InvokeFn = invoke): Promise<void> {
+  return invokeFn<void>("media_native_screen_audio_stop");
+}
+
 export function selectAudioTransportBackend(
-  opts: { preferNativeAudio?: boolean; hasVideo?: boolean },
+  opts: { preferNativeAudio?: boolean; hasVideo?: boolean; platform?: string },
   status: NativeAudioEngineStatusDto | null | undefined,
 ): "native-audio" | "livekit-js" {
   if (
     opts.preferNativeAudio &&
     status?.ready_for_calls === true &&
-    status?.sframe_supported === true &&
-    (!opts.hasVideo || status?.video_supported === true)
+    status?.sframe_supported === true
   ) {
-    return "native-audio";
+    if (!opts.hasVideo) {
+      return "native-audio";
+    }
+    const plat = (opts.platform || "").trim().toLowerCase();
+    const isWinOrMac = plat === "windows" || plat === "macos";
+    if (isWinOrMac && status?.native_screen_capture_supported !== true) {
+      // Keep Windows/macOS video sessions on WebView2/WKWebView HW H.264 + Simulcast
+      // until Wave 32.3 direct Rust OS screen capture is enabled.
+      return "livekit-js";
+    }
+    if (status?.video_supported === true) {
+      return "native-audio";
+    }
   }
   return "livekit-js";
 }

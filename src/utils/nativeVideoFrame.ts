@@ -1,14 +1,19 @@
 export type NativeVideoKind = "camera" | "screen";
+export type CfvfPixelFormat = "rgba8888" | "i420";
 
 export interface DecodedCfvfFrame {
   kind: NativeVideoKind;
+  format: CfvfPixelFormat;
   identity: string;
   width: number;
   height: number;
-  rgba: Uint8ClampedArray<ArrayBuffer>;
+  rgba?: Uint8ClampedArray<ArrayBuffer>;
+  yuv?: Uint8Array<ArrayBuffer>;
 }
 
 export const CFVF_HEADER_LEN = 12;
+export const CFVF_FORMAT_RGBA8888 = 0;
+export const CFVF_FORMAT_I420 = 1;
 export const CFVF_MAX_WIDTH = 1920;
 export const CFVF_MAX_HEIGHT = 1080;
 export const CFVF_MAX_IDENTITY_LEN = 256;
@@ -43,8 +48,8 @@ export function decodeCfvfFrame(raw: ArrayBuffer | Uint8Array | number[]): Decod
   if (!kind) {
     return null;
   }
-  const format = bytes[5];
-  if (format !== 0) {
+  const formatByte = bytes[5];
+  if (formatByte !== CFVF_FORMAT_RGBA8888 && formatByte !== CFVF_FORMAT_I420) {
     return null;
   }
   const idLen = bytes[6] | (bytes[7] << 8);
@@ -64,15 +69,60 @@ export function decodeCfvfFrame(raw: ArrayBuffer | Uint8Array | number[]): Decod
     return null;
   }
   const pixelStart = CFVF_HEADER_LEN + idLen;
-  const pixelLen = width * height * 4;
+  const pixelLen =
+    formatByte === CFVF_FORMAT_RGBA8888 ? width * height * 4 : (width * height * 3) / 2;
   const expectedLen = pixelStart + pixelLen;
   if (bytes.byteLength !== expectedLen) {
     return null;
   }
   const identity = textDecoder.decode(bytes.subarray(CFVF_HEADER_LEN, pixelStart));
+  if (formatByte === CFVF_FORMAT_I420) {
+    const yuv = bytes.slice(pixelStart, expectedLen) as Uint8Array<ArrayBuffer>;
+    return { kind, format: "i420", identity, width, height, yuv };
+  }
   // Copy into a tightly-sized backing buffer so `new ImageData(rgba, w, h)` never throws IndexSizeError.
   const rgba = new Uint8ClampedArray(bytes.slice(pixelStart, expectedLen));
-  return { kind, identity, width, height, rgba };
+  return { kind, format: "rgba8888", identity, width, height, rgba };
+}
+
+/**
+ * Software BT.709 I420 -> RGBA8888 fallback for environments without WebGL2.
+ */
+export function i420ToRgba(
+  yuv: Uint8Array,
+  width: number,
+  height: number,
+): Uint8ClampedArray<ArrayBuffer> {
+  const w = width & ~1;
+  const h = height & ~1;
+  const out = new Uint8ClampedArray(w * h * 4);
+  if (w < 2 || h < 2) return out;
+  const yLen = w * h;
+  const cw = w >> 1;
+  const ch = h >> 1;
+  const uvLen = cw * ch;
+  if (yuv.byteLength !== yLen + uvLen * 2) return out;
+  const uOff = yLen;
+  const vOff = yLen + uvLen;
+
+  const clampByte = (v: number): number => (v < 0 ? 0 : v > 255 ? 255 : v | 0);
+  for (let row = 0; row < h; row += 1) {
+    const yRow = row * w;
+    const uvRow = (row >> 1) * cw;
+    for (let col = 0; col < w; col += 1) {
+      const y = yuv[yRow + col] - 16;
+      const uvIdx = uvRow + (col >> 1);
+      const u = yuv[uOff + uvIdx] - 128;
+      const v = yuv[vOff + uvIdx] - 128;
+      const c = 1.16438356 * y;
+      const o = (yRow + col) * 4;
+      out[o] = clampByte(Math.round(c + 1.79274107 * v));
+      out[o + 1] = clampByte(Math.round(c - 0.21324861 * u - 0.53290933 * v));
+      out[o + 2] = clampByte(Math.round(c + 2.11240179 * u));
+      out[o + 3] = 255;
+    }
+  }
+  return out;
 }
 
 export function computeEvenScaledDimensions(

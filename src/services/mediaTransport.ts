@@ -698,6 +698,8 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private speakingRafId: number | null = null;
   private visibleCameraIdentities: Set<string> | null = null;
   private visibleCameraSizes = new Map<string, { width: number; height: number }>();
+  private lastNativeVisibleCamerasKey: string | null = null;
+  private nativeScreenAudioActive = false;
   private participantVolumes = new Map<string, number>();
   private participantLocalMuted = new Map<string, boolean>();
   private screenWatchedMap = new Map<string, boolean>();
@@ -1267,6 +1269,24 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   }
 
   private syncCameraSubscriptions(): void {
+    if (this.nativeAudioActive && this.nativeVideoSupported) {
+      let nextIds: string[] | null = null;
+      if (this.visibleCameraIdentities !== null) {
+        const merged = new Set(this.visibleCameraIdentities);
+        if (this.state.spotlightIdentity) {
+          merged.add(this.state.spotlightIdentity);
+        }
+        nextIds = [...merged].sort();
+      }
+      const nextKey = nextIds === null ? "__ALL__" : nextIds.join("\0");
+      if (nextKey !== this.lastNativeVisibleCamerasKey) {
+        this.lastNativeVisibleCamerasKey = nextKey;
+        void this.invokeFn("media_native_video_sync_visible_cameras", {
+          identities: nextIds,
+        }).catch(() => {});
+      }
+      return;
+    }
     if (!this.room) return;
     for (const p of this.room.remoteParticipants.values()) {
       const shouldSub = this.shouldSubscribeCamera(p.identity);
@@ -1535,19 +1555,33 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       if (this.connectGen !== myGen) return;
 
       // Route calls to the native Rust LiveKit + SFrame engine when opted in and ready.
-      // Audio+video stays native when `video_supported === true`; otherwise video falls back to livekit-js.
+      // Audio-only stays native on all OSes. On Windows/macOS before direct Rust capture,
+      // video calls route to WebView2/WKWebView HW H.264 + Simulcast while Linux stays native.
       let nativeStatus: NativeAudioEngineStatusDto | null = null;
+      let resolvedPlatform = "";
       if (params.preferNativeAudio) {
-        nativeStatus = await this.getCachedNativeAudioStatus();
+        const [st, plat] = await Promise.all([
+          this.getCachedNativeAudioStatus(),
+          this.getCachedPlatform().catch(() => ""),
+        ]);
+        nativeStatus = st;
+        resolvedPlatform = (plat || "").toLowerCase();
         if (this.connectGen !== myGen) return;
       }
       if (
         selectAudioTransportBackend(
-          { preferNativeAudio: params.preferNativeAudio, hasVideo: Boolean(params.startWithVideo) },
+          {
+            preferNativeAudio: params.preferNativeAudio,
+            hasVideo: Boolean(params.startWithVideo),
+            platform: resolvedPlatform,
+          },
           nativeStatus,
         ) === "native-audio"
       ) {
-        const supportsNativeVideo = nativeStatus?.video_supported === true;
+        const isWinOrMac = resolvedPlatform === "windows" || resolvedPlatform === "macos";
+        const supportsNativeVideo =
+          nativeStatus?.video_supported === true &&
+          (!isWinOrMac || nativeStatus?.native_screen_capture_supported === true);
         if (!validateSframeMek(effectiveMek)) {
           failClosed(
             "Missing or invalid 32-byte SFrame MEK; refusing unencrypted media connection.",
@@ -2567,6 +2601,8 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     this.speakingIds.clear();
     this.visibleCameraIdentities = null;
     this.visibleCameraSizes.clear();
+    this.lastNativeVisibleCamerasKey = null;
+    this.nativeScreenAudioActive = false;
     this.screenWatchedMap.clear();
 
     if (prevParams?.mode === "channel" || isE2eeBlocked) {
@@ -2624,6 +2660,8 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     this.speakingIds.clear();
     this.visibleCameraIdentities = null;
     this.visibleCameraSizes.clear();
+    this.lastNativeVisibleCamerasKey = null;
+    this.nativeScreenAudioActive = false;
     this.screenWatchedMap.clear();
     this.state = { ...defaultState(), inputMode: this.state.inputMode };
     if (emitIdle) {
@@ -2862,6 +2900,15 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     if (this.nativeAudioActive && this.nativeVideoSupported) {
       const preset = options.preset ?? "720p30";
       const targetFps = preset === "1080p60" ? 30 : 24;
+      const includeAudio = Boolean(options.includeAudio);
+      const rawAppTarget =
+        options.appAudioTargetId !== undefined
+          ? options.appAudioTargetId
+          : getPreferredAppAudioTargetId();
+      const appAudioTargetId =
+        typeof rawAppTarget === "string" && rawAppTarget.trim().length > 0
+          ? rawAppTarget.trim()
+          : null;
       const dims = {
         width: { ideal: 1280 },
         height: { ideal: 720 },
@@ -2888,16 +2935,31 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         });
         return false;
       }
+      let nativeAudioStarted = false;
+      if (includeAudio || appAudioTargetId) {
+        try {
+          const started = await this.invokeFn<boolean>("media_native_screen_audio_start", {
+            targetId: appAudioTargetId,
+          });
+          nativeAudioStarted = started === true;
+        } catch {
+          nativeAudioStarted = false;
+        }
+      }
       let registeredNewStream = false;
       if (this.activeParams?.mode === "channel" && this.activeRoomApi?.startStream) {
         try {
           await this.activeRoomApi.startStream(this.activeParams.channelId, {
             streamType: "screen",
             preset,
-            hasAudio: false,
+            hasAudio: nativeAudioStarted,
           });
           registeredNewStream = true;
         } catch (err) {
+          if (nativeAudioStarted) {
+            await this.invokeFn("media_native_screen_audio_stop").catch(() => {});
+            nativeAudioStarted = false;
+          }
           stream.getTracks().forEach((t) => {
             try {
               t.stop();
@@ -2916,9 +2978,10 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       }
       this.screenStream = stream;
       this.screenVideoTrack = videoTrack;
+      this.nativeScreenAudioActive = nativeAudioStarted;
       this.state.screenSharing = true;
       this.state.screenPreset = preset;
-      this.activeAppAudioTargetId = undefined;
+      this.activeAppAudioTargetId = nativeAudioStarted ? (appAudioTargetId ?? undefined) : undefined;
       const onEnded = () => {
         if (this.screenVideoTrack === videoTrack) {
           void this.stopScreenShare();
@@ -3185,6 +3248,10 @@ export class LiveKitJsMediaTransport implements MediaTransport {
 
     if (this.nativeAudioActive && this.nativeVideoSupported) {
       await this.invokeFn("media_native_video_stop", { kind: "screen" }).catch(() => {});
+      if (this.nativeScreenAudioActive) {
+        this.nativeScreenAudioActive = false;
+        await this.invokeFn("media_native_screen_audio_stop").catch(() => {});
+      }
       this.state.participants = this.state.participants.map((p) =>
         p.isLocal ? { ...p, screenSharing: false, screenWatched: false, screenTrack: null } : p,
       );
