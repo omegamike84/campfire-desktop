@@ -1,7 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { FederatedCallJoinInfo } from "@campfire/sdk/browser";
 import type { AccountRuntimeState } from "./accountManager";
-import { INITIAL_MEDIA_STATE, type InputMode, type MediaState, type ParticipantTile } from "../types.ts";
+import { INITIAL_MEDIA_STATE, type AudioProfile, type InputMode, type MediaState, type ParticipantTile } from "../types.ts";
 import {
   AppAudioLoopbackTrack,
   getPreferredAppAudioTargetId,
@@ -119,6 +119,7 @@ export interface MediaConnectParams {
   preferredDevices?: PreferredMediaDevices;
   roomApi?: MediaRoomApi;
   preferNativeAudio?: boolean;
+  audioProfile?: AudioProfile;
 }
 
 export interface MediaTransport {
@@ -1756,6 +1757,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
               auto_gain_control: proc.autoGainControl,
               relay_only: Boolean(params.relayOnly),
               relay_ice_servers: relayServers,
+              audio_profile: params.audioProfile ?? "voice_standard",
             },
             onEvent,
           });
@@ -2364,6 +2366,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       inputMode?: InputMode;
       preferredDevices?: PreferredMediaDevices;
       preferNativeAudio?: boolean;
+      audioProfile?: AudioProfile;
       ensureCek?: () => Promise<unknown>;
     } = {},
   ): Promise<void> {
@@ -2410,6 +2413,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       startWithVideo: options.startWithVideo ?? false,
       inputMode: options.inputMode ?? "voice_activity",
       preferNativeAudio: options.preferNativeAudio,
+      audioProfile: options.audioProfile,
       relayOnly: Boolean(relayFields.relay_only),
       relayIceServers: Array.isArray(relayFields.relay_ice_servers)
         ? relayFields.relay_ice_servers.map((entry) => ({
@@ -2442,6 +2446,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       inputMode?: InputMode;
       preferredDevices?: PreferredMediaDevices;
       preferNativeAudio?: boolean;
+      audioProfile?: AudioProfile;
     } = {},
   ): Promise<void> {
     const joined = await acc.client.joinDmCall(dmId, {
@@ -2462,6 +2467,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       startWithVideo: isVideo,
       inputMode: options.inputMode ?? "voice_activity",
       preferNativeAudio: options.preferNativeAudio,
+      audioProfile: options.audioProfile,
       isFederated: Boolean(joined.is_federated),
       relayOnly: Boolean(joined.relay_only),
       relayIceServers: Array.isArray(joined.relay_ice_servers)
@@ -2489,6 +2495,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       inputMode?: InputMode;
       preferredDevices?: PreferredMediaDevices;
       preferNativeAudio?: boolean;
+      audioProfile?: AudioProfile;
       ensureCek?: () => Promise<unknown>;
     } = {},
   ): Promise<string> {
@@ -2537,6 +2544,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
       inputMode?: InputMode;
       preferredDevices?: PreferredMediaDevices;
       preferNativeAudio?: boolean;
+      audioProfile?: AudioProfile;
       ensureCek?: () => Promise<unknown>;
     } = {},
   ): Promise<void> {

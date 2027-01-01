@@ -7,7 +7,7 @@ import {
   type NativeAudioEngineStatusDto,
   type NativeMediaCapabilitiesDto,
 } from "../../services/nativeMediaBridge";
-import type { DesktopPreferences, InputMode } from "../../types";
+import type { AudioProfile, DesktopPreferences, InputMode } from "../../types";
 import { formatKeybindFromEvent } from "../../utils/chatFormat";
 import { readAudioProcessingPrefs } from "./settingsHelpers";
 
@@ -641,6 +641,23 @@ export function VoiceTab({
               }
             />
             Prefer Native Rust Audio Engine (Audio-First Calls; auto-switches to WebView for video)
+          </label>
+          <label className="field">
+            <span className="field-label">Audio Profile</span>
+            <select
+              className="select"
+              aria-label="Native audio profile"
+              value={prefs.audio_profile ?? "voice_standard"}
+              onChange={(e) =>
+                onUpdatePrefs({
+                  audio_profile: (e.target as HTMLSelectElement).value as AudioProfile,
+                })
+              }
+            >
+              <option value="voice_standard">Voice Standard (48 kbps mono, DTX, 10 ms)</option>
+              <option value="voice_low_latency">Low Latency (64 kbps mono, 10 ms ptime, 5 ms)</option>
+              <option value="music_high_fidelity">Music High Fidelity (128 kbps stereo, raw bypass)</option>
+            </select>
           </label>
           {nativeAudioStatus && (
             <div className="stack" style={{ gap: "4px", fontSize: "0.78em" }}>

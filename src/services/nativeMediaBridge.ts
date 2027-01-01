@@ -1,6 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { INITIAL_MEDIA_STATE, type InputMode, type MediaState } from "../types.ts";
+import { INITIAL_MEDIA_STATE, type AudioProfile, type InputMode, type MediaState } from "../types.ts";
 import { decodeCfapPcmFrame } from "../utils/appAudioRingBuffer.ts";
 import {
   validateSframeMek,
@@ -146,6 +146,7 @@ export interface NativeAudioConnectParams {
   auto_gain_control?: boolean;
   relay_only?: boolean;
   relay_ice_servers?: NativeIceServerDto[];
+  audio_profile?: AudioProfile;
 }
 
 export interface NativeAudioConnectResultDto {

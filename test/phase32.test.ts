@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { LiveKitJsMediaTransport } from "../src/services/mediaTransport.ts";
+import { DEFAULT_PREFERENCES } from "../src/types.ts";
 import {
   selectAudioTransportBackend,
   type NativeAudioEngineStatusDto,
@@ -215,4 +217,68 @@ test("Phase 32 W1: native mode syncs visible camera tiles and starts/stops stere
   assert.ok(calls.some((c) => c.cmd === "media_native_screen_audio_stop"));
 
   await transport.disconnect();
+});
+
+test("Phase 32 W2: audio_profile defaults to voice_standard, forwards to native connect, and exposes VoiceTab selector", async () => {
+  assert.equal(DEFAULT_PREFERENCES.audio_profile, "voice_standard");
+
+  const connectCalls: Array<Record<string, unknown>> = [];
+  const transport = new LiveKitJsMediaTransport({
+    getPlatform: async () => "linux",
+    getNativeAudioStatus: async () => baseNativeStatus,
+    createChannel: <T>() => ({ onmessage: (_msg: T) => {} }),
+    invokeFn: async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+      if (cmd === "media_native_audio_connect") {
+        connectCalls.push((args?.params ?? {}) as Record<string, unknown>);
+        return {
+          connected: true,
+          e2ee_enabled: true,
+          mic_enabled: true,
+          local_identity: "me",
+          local_name: "Me",
+          backend: "livekit-rust-sframe-v1",
+          session_id: "sess-w2",
+          warnings: [],
+        } as T;
+      }
+      return undefined as T;
+    },
+  });
+
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Music Room",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://lk.example.org/rtc",
+    token: "tok",
+    mek: new Uint8Array(32).fill(0x11),
+    preferNativeAudio: true,
+  });
+  assert.equal(connectCalls[0]?.audio_profile, "voice_standard");
+  await transport.disconnect();
+
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch2",
+    title: "Music Room",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://lk.example.org/rtc",
+    token: "tok",
+    mek: new Uint8Array(32).fill(0x11),
+    preferNativeAudio: true,
+    audioProfile: "music_high_fidelity",
+  });
+  assert.equal(connectCalls[1]?.audio_profile, "music_high_fidelity");
+  await transport.disconnect();
+
+  const voiceTabSrc = readFileSync(
+    new URL("../src/components/settings/VoiceTab.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.ok(voiceTabSrc.includes('value="voice_standard"'));
+  assert.ok(voiceTabSrc.includes('value="voice_low_latency"'));
+  assert.ok(voiceTabSrc.includes('value="music_high_fidelity"'));
 });

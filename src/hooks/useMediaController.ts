@@ -84,6 +84,7 @@ export function useMediaController(params: {
           inputMode: prefsRef.current.input_mode,
           preferredDevices: preferredDevicesFromPrefs(),
           preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio),
+          audioProfile: prefsRef.current.audio_profile ?? "voice_standard",
           ensureCek: () => manager.ensureChannelCek(accountKey, channelId, { isDm: false }),
         })
         .then(() => {
@@ -118,6 +119,7 @@ export function useMediaController(params: {
           inputMode: prefsRef.current.input_mode,
           preferredDevices: preferredDevicesFromPrefs(),
           preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio),
+          audioProfile: prefsRef.current.audio_profile ?? "voice_standard",
           ensureCek: () => manager.ensureChannelCek(accountKey, cekChannelId, { isDm: true }),
         })
         .then(() => {
@@ -154,6 +156,7 @@ export function useMediaController(params: {
           inputMode: prefsRef.current.input_mode,
           preferredDevices: preferredDevicesFromPrefs(),
           preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio),
+          audioProfile: prefsRef.current.audio_profile ?? "voice_standard",
           ensureCek: () => manager.ensureChannelCek(inc.accountKey, cekChannelId, { isDm: true }),
         })
         .then(() => {
