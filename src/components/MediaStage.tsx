@@ -9,6 +9,7 @@ import {
   type NativeMediaCapabilitiesDto,
 } from "../services/nativeMediaBridge";
 import { userInitials } from "../services/avatarCache";
+import type { DecodedCfvfFrame, NativeVideoKind } from "../utils/nativeVideoFrame";
 import type { MediaState, ParticipantTile } from "../types";
 import {
   IconClose,
@@ -54,6 +55,11 @@ interface MediaStageProps {
     visible: Map<string, { width: number; height: number }> | null,
   ) => void;
   subscribeSpeaking?: (listener: (ids: Set<string>) => void) => () => void;
+  subscribeNativeVideoFrame?: (
+    identity: string,
+    kind: NativeVideoKind,
+    listener: (frame: DecodedCfvfFrame) => void,
+  ) => () => void;
   onRefreshDevices: () => void;
   onSelectInputDevice: (deviceId: string, label: string) => void;
   onSelectOutputDevice: (deviceId: string, label: string) => void;
@@ -120,6 +126,44 @@ function VideoTrackSurface({
   );
 }
 
+function NativeVideoCanvasSurface({
+  identity,
+  kind,
+  className,
+  subscribe,
+}: {
+  identity: string;
+  kind: NativeVideoKind;
+  className?: string;
+  subscribe: NonNullable<MediaStageProps["subscribeNativeVideoFrame"]>;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    return subscribe(identity, kind, (frame) => {
+      if (canvas.width !== frame.width || canvas.height !== frame.height) {
+        canvas.width = frame.width;
+        canvas.height = frame.height;
+      }
+      try {
+        ctx.putImageData(
+          new ImageData(frame.rgba, frame.width, frame.height),
+          0,
+          0,
+        );
+      } catch {
+        // ignore transient frame size mismatch
+      }
+    });
+  }, [identity, kind, subscribe]);
+
+  return <canvas ref={canvasRef} className={className} />;
+}
+
 export function MediaStage({
   state,
   devices,
@@ -144,6 +188,7 @@ export function MediaStage({
   onPopoutStream,
   onVisibleCameraTilesChange,
   subscribeSpeaking,
+  subscribeNativeVideoFrame,
   onRefreshDevices,
   onSelectInputDevice,
   onSelectOutputDevice,
@@ -515,7 +560,11 @@ export function MediaStage({
 
   const participants = state.participants.slice(0, 16);
   const activeScreenTiles = participants.filter(
-    (p) => p.screenSharing && (p.isLocal || p.screenWatched) && Boolean(p.screenTrack),
+    (p) =>
+      p.screenSharing &&
+      (p.isLocal
+        ? Boolean(p.screenTrack)
+        : p.screenWatched && (Boolean(p.screenTrack) || Boolean(subscribeNativeVideoFrame))),
   );
   const [dismissedAutoSpotlightId, setDismissedAutoSpotlightId] = useState<string | null>(null);
   const localScreenTile = activeScreenTiles.find((p) => p.isLocal) ?? null;
@@ -555,22 +604,33 @@ export function MediaStage({
           : 4;
 
   const renderScreenPreviewTile = (tile: ParticipantTile, isSpotlight = false) => {
-    if (!tile.screenTrack) return null;
+    const canRenderNativeRemoteScreen =
+      !tile.isLocal && tile.screenWatched && Boolean(subscribeNativeVideoFrame);
+    if (!tile.screenTrack && !canRenderNativeRemoteScreen) return null;
     const isAutoSpotlight = isSpotlight && !explicitSpotlight && tile.isLocal;
     return (
       <div
         key={`${isSpotlight ? "spot-" : ""}screen-${tile.identity}`}
         className={`media-tile screen-preview-tile${isSpotlight ? " spotlight" : ""}`}
       >
-        <VideoTrackSurface
-          track={tile.screenTrack}
-          muted
-          className="media-video screen"
-          onVideoRef={(el) => {
-            if (el) screenVideosRef.current.set(tile.identity, el);
-            else screenVideosRef.current.delete(tile.identity);
-          }}
-        />
+        {tile.screenTrack ? (
+          <VideoTrackSurface
+            track={tile.screenTrack}
+            muted
+            className="media-video screen"
+            onVideoRef={(el) => {
+              if (el) screenVideosRef.current.set(tile.identity, el);
+              else screenVideosRef.current.delete(tile.identity);
+            }}
+          />
+        ) : (
+          <NativeVideoCanvasSurface
+            identity={tile.identity}
+            kind="screen"
+            className="media-video screen"
+            subscribe={subscribeNativeVideoFrame!}
+          />
+        )}
         <div className="media-tile-overlay-top">
           <div className="row-start" style={{ gap: "6px" }}>
             <span className="media-pill live">
@@ -679,7 +739,9 @@ export function MediaStage({
 
   const renderTileContent = (tile: ParticipantTile, isSpotlight = false) => {
     const showUnwatchedPrompt = !tile.isLocal && tile.screenSharing && !tile.screenWatched;
-    const showCamera = tile.camEnabled && tile.videoTrack;
+    const showVideoTrack = tile.camEnabled && Boolean(tile.videoTrack);
+    const showNativeRemoteCam =
+      tile.camEnabled && !tile.isLocal && !tile.videoTrack && Boolean(subscribeNativeVideoFrame);
 
     return (
       <div
@@ -702,12 +764,19 @@ export function MediaStage({
         }}
         className={`media-tile${tile.isSpeaking ? " speaking" : ""}${isSpotlight ? " spotlight" : ""}`}
       >
-        {showCamera && tile.videoTrack ? (
+        {showVideoTrack && tile.videoTrack ? (
           <VideoTrackSurface
             track={tile.videoTrack}
             muted={tile.isLocal}
             mirror={tile.isLocal}
             className="media-video"
+          />
+        ) : showNativeRemoteCam ? (
+          <NativeVideoCanvasSurface
+            identity={tile.identity}
+            kind="camera"
+            className="media-video"
+            subscribe={subscribeNativeVideoFrame!}
           />
         ) : (
           <div className="media-tile-placeholder">

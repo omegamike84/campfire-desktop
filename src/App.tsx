@@ -1293,6 +1293,9 @@ export function App() {
           subscribeSpeaking={(listener) =>
             mediaRef.current ? mediaRef.current.onSpeakingChange(listener) : () => {}
           }
+          subscribeNativeVideoFrame={(identity, kind, listener) =>
+            mediaRef.current ? mediaRef.current.onNativeVideoFrame(identity, kind, listener) : () => {}
+          }
           onPopoutStream={(tile) => {
             if (!mediaState.accountKey || !mediaState.channelId) return;
             const ak = mediaState.accountKey;

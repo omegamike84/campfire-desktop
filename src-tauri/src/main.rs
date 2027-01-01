@@ -398,6 +398,11 @@ fn main() {
             native_audio::media_native_audio_set_processing,
             native_audio::media_native_audio_set_input_device,
             native_audio::media_native_audio_set_output_device,
+            native_audio::media_native_video_attach_channel,
+            native_audio::media_native_video_start,
+            native_audio::media_native_video_push_frame,
+            native_audio::media_native_video_stop,
+            native_audio::media_native_video_set_subscription,
             // Cross-Platform Launch at Startup
             autostart::autostart_is_enabled,
             autostart::autostart_set_enabled,

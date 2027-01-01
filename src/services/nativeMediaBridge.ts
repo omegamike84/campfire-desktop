@@ -82,6 +82,7 @@ export interface LoopbackAudioDestinationNode {
 export interface NativeAudioEngineStatusDto {
   ready_for_calls: boolean;
   sframe_supported: boolean;
+  video_supported?: boolean;
   direct_ptt_gate: boolean;
   dsp_supported: boolean;
   transport_backend: string;
@@ -116,6 +117,8 @@ export type NativeAudioEventDto =
   | { type: "active_speakers"; identities: string[] }
   | { type: "e2ee_state"; participant_identity: string; state: string }
   | { type: "mic_state"; enabled: boolean; speaking: boolean }
+  | { type: "reconnecting" }
+  | { type: "reconnected" }
   | { type: "disconnected"; reason: string }
   | { type: "warning"; message: string }
   | { type: "error"; message: string };
@@ -239,9 +242,9 @@ export function selectAudioTransportBackend(
 ): "native-audio" | "livekit-js" {
   if (
     opts.preferNativeAudio &&
-    !opts.hasVideo &&
     status?.ready_for_calls === true &&
-    status?.sframe_supported === true
+    status?.sframe_supported === true &&
+    (!opts.hasVideo || status?.video_supported === true)
   ) {
     return "native-audio";
   }

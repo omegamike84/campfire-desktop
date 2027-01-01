@@ -19,6 +19,12 @@ import {
 } from "../src/services/nativeMediaBridge.ts";
 import { LiveKitJsMediaTransport } from "../src/services/mediaTransport.ts";
 import { DEFAULT_PREFERENCES } from "../src/types.ts";
+import {
+  CFVF_HEADER_LEN,
+  computeEvenScaledDimensions,
+  decodeCfvfFrame,
+  type DecodedCfvfFrame,
+} from "../src/utils/nativeVideoFrame.ts";
 
 function buildCfapFrame(
   sampleRate: number,
@@ -808,5 +814,369 @@ test("Native audio falls back to livekit-js on local runtime error and preserves
   assert.equal(transport.getState().participants.length, 1);
   assert.equal(transport.getState().participants[0].identity, "me");
   assert.equal(transport.getState().participants[0].name, "Michael");
+  await transport.disconnect();
+});
+
+function buildCfvfPacket(
+  kind: number,
+  identity: string,
+  width: number,
+  height: number,
+  rgba: Uint8Array,
+): Uint8Array {
+  const idBytes = new TextEncoder().encode(identity);
+  const out = new Uint8Array(CFVF_HEADER_LEN + idBytes.length + rgba.length);
+  out[0] = 0x43; // C
+  out[1] = 0x46; // F
+  out[2] = 0x56; // V
+  out[3] = 0x46; // F
+  out[4] = kind;
+  out[5] = 0; // RGBA8888
+  out[6] = idBytes.length & 0xff;
+  out[7] = (idBytes.length >> 8) & 0xff;
+  out[8] = width & 0xff;
+  out[9] = (width >> 8) & 0xff;
+  out[10] = height & 0xff;
+  out[11] = (height >> 8) & 0xff;
+  out.set(idBytes, CFVF_HEADER_LEN);
+  out.set(rgba, CFVF_HEADER_LEN + idBytes.length);
+  return out;
+}
+
+test("selectAudioTransportBackend routes video calls to native engine when video_supported is true", () => {
+  const nativeVideoStatus: NativeAudioEngineStatusDto = {
+    ready_for_calls: true,
+    sframe_supported: true,
+    video_supported: true,
+    direct_ptt_gate: true,
+    dsp_supported: true,
+    transport_backend: "livekit-rust-sframe-v1",
+    audio_backend: "pipewire",
+    detected_libraries: [],
+    notes: [],
+  };
+  assert.equal(
+    selectAudioTransportBackend({ preferNativeAudio: true, hasVideo: true }, nativeVideoStatus),
+    "native-audio",
+  );
+  assert.equal(
+    selectAudioTransportBackend({ preferNativeAudio: true, hasVideo: false }, nativeVideoStatus),
+    "native-audio",
+  );
+  assert.equal(
+    selectAudioTransportBackend(
+      { preferNativeAudio: true, hasVideo: true },
+      { ...nativeVideoStatus, video_supported: false },
+    ),
+    "livekit-js",
+  );
+});
+
+test("decodeCfvfFrame parses camera/screen packets and rejects malformed inputs", () => {
+  const rgba = new Uint8Array(4 * 2 * 4);
+  rgba.set([255, 0, 128, 255], 0);
+  const camPkt = buildCfvfPacket(0, "bob", 4, 2, rgba);
+  const decodedCam = decodeCfvfFrame(camPkt);
+  assert.ok(decodedCam);
+  assert.equal(decodedCam.kind, "camera");
+  assert.equal(decodedCam.identity, "bob");
+  assert.equal(decodedCam.width, 4);
+  assert.equal(decodedCam.height, 2);
+  assert.equal(decodedCam.rgba.byteLength, 32);
+  assert.equal(decodedCam.rgba.buffer.byteLength, 32);
+  assert.deepEqual(Array.from(decodedCam.rgba.subarray(0, 4)), [255, 0, 128, 255]);
+
+  const scrPkt = buildCfvfPacket(1, "alice", 4, 2, rgba);
+  assert.equal(decodeCfvfFrame(scrPkt.buffer)?.kind, "screen");
+
+  // Bad magic
+  const badMagic = camPkt.slice();
+  badMagic[0] = 0x58;
+  assert.equal(decodeCfvfFrame(badMagic), null);
+  // Truncated
+  assert.equal(decodeCfvfFrame(camPkt.subarray(0, camPkt.length - 1)), null);
+  // Bad kind
+  const badKind = camPkt.slice();
+  badKind[4] = 9;
+  assert.equal(decodeCfvfFrame(badKind), null);
+  // Bad format
+  const badFmt = camPkt.slice();
+  badFmt[5] = 2;
+  assert.equal(decodeCfvfFrame(badFmt), null);
+  // Odd dimensions
+  const oddDim = buildCfvfPacket(0, "bob", 3, 2, new Uint8Array(3 * 2 * 4));
+  assert.equal(decodeCfvfFrame(oddDim), null);
+
+  assert.deepEqual(computeEvenScaledDimensions(1920, 1080, 640, 360), { width: 640, height: 360 });
+  const oddScaled = computeEvenScaledDimensions(1001, 777, 640, 360);
+  assert.equal(oddScaled.width % 2, 0);
+  assert.equal(oddScaled.height % 2, 0);
+});
+
+test("Native video engine keeps camera, screen share, remote video, and reconnect events on native", async () => {
+  const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  let eventChannelRef: { onmessage: (msg: NativeAudioEventDto) => void } | null = null;
+  let videoChannelRef: { onmessage: (raw: ArrayBuffer | Uint8Array | number[]) => void } | null = null;
+  let lkLoadedCount = 0;
+
+  const nativeVideoStatus: NativeAudioEngineStatusDto = {
+    ready_for_calls: true,
+    sframe_supported: true,
+    video_supported: true,
+    direct_ptt_gate: true,
+    dsp_supported: true,
+    transport_backend: "livekit-rust-sframe-v1",
+    audio_backend: "pipewire",
+    detected_libraries: [],
+    notes: [],
+  };
+
+  const makeMockTrack = (id: string, width = 640, height = 360) => ({
+    id,
+    kind: "video",
+    readyState: "live",
+    stopped: false,
+    stop() {
+      this.stopped = true;
+      this.readyState = "ended";
+    },
+    getSettings: () => ({ width, height }),
+    addEventListener() {},
+    removeEventListener() {},
+  });
+
+  const camTrack = makeMockTrack("cam-1", 640, 360);
+  const screenTrack = makeMockTrack("scr-1", 1280, 720);
+
+  let channelIdx = 0;
+  const transport = new LiveKitJsMediaTransport({
+    invokeFn: async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+      calls.push({ cmd, args });
+      if (cmd === "media_native_audio_connect") {
+        return {
+          connected: true,
+          e2ee_enabled: true,
+          mic_enabled: true,
+          local_identity: "alice",
+          local_name: "Alice",
+          backend: "livekit-rust-sframe-v1",
+          session_id: "sess-vid",
+          warnings: [],
+        } as T;
+      }
+      return undefined as T;
+    },
+    createChannel: <T>() => {
+      const idx = channelIdx++;
+      const ch = { onmessage: (_msg: T) => {} };
+      if (idx === 0) {
+        eventChannelRef = ch as unknown as { onmessage: (msg: NativeAudioEventDto) => void };
+      } else {
+        videoChannelRef = ch as unknown as {
+          onmessage: (raw: ArrayBuffer | Uint8Array | number[]) => void;
+        };
+      }
+      return ch;
+    },
+    getNativeAudioStatus: async () => nativeVideoStatus,
+    getUserMedia: async () =>
+      ({
+        getVideoTracks: () => [camTrack],
+        getAudioTracks: () => [],
+        getTracks: () => [camTrack],
+      }) as unknown as MediaStream,
+    getDisplayMedia: async () =>
+      ({
+        getVideoTracks: () => [screenTrack],
+        getAudioTracks: () => [],
+        getTracks: () => [screenTrack],
+      }) as unknown as MediaStream,
+    lkLoader: async () => {
+      lkLoadedCount += 1;
+      throw new Error("livekit-client must not be loaded when native video is supported");
+    },
+  });
+
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Lounge",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://lk.example.org/rtc",
+    token: "tok",
+    mek: new Uint8Array(32).fill(0x55),
+    startWithVideo: false,
+    preferNativeAudio: true,
+  });
+
+  assert.equal(transport.isNativeAudioActive(), true);
+  assert.equal(lkLoadedCount, 0);
+  assert.ok(videoChannelRef, "onVideoFrame channel should be attached");
+  const attachIdx = calls.findIndex((c) => c.cmd === "media_native_video_attach_channel");
+  const connectIdx = calls.findIndex((c) => c.cmd === "media_native_audio_connect");
+  assert.ok(attachIdx >= 0 && connectIdx > attachIdx, "attach_channel must run before connect");
+
+  // Reconnecting & reconnected native events update status accurately.
+  eventChannelRef!.onmessage({ type: "reconnecting" });
+  assert.equal(transport.getState().status, "reconnecting");
+  eventChannelRef!.onmessage({ type: "reconnected" });
+  assert.equal(transport.getState().status, "connected");
+
+  // Camera stays on native with instant local track and zero handoff.
+  await transport.setCamEnabled(true);
+  assert.equal(transport.isNativeAudioActive(), true);
+  assert.equal(lkLoadedCount, 0);
+  assert.equal(transport.getState().camEnabled, true);
+  assert.equal(transport.getState().participants[0].videoTrack, camTrack as unknown as MediaStreamTrack);
+  assert.ok(
+    calls.some(
+      (c) => c.cmd === "media_native_video_start" && c.args?.kind === "camera",
+    ),
+  );
+
+  // Remote participant turns on video -> stays on native (no JS handoff).
+  eventChannelRef!.onmessage({
+    type: "participant_snapshot",
+    participants: [
+      { identity: "alice", name: "Alice", is_local: true, muted: false, speaking: false, has_video: true, has_screen_share: false },
+      { identity: "bob", name: "Bob", is_local: false, muted: false, speaking: false, has_video: true, has_screen_share: true },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(transport.isNativeAudioActive(), true);
+  assert.equal(lkLoadedCount, 0);
+  // Local video track preserved across snapshot updates.
+  assert.equal(transport.getState().participants[0].videoTrack, camTrack as unknown as MediaStreamTrack);
+
+  // Remote video CFVF frame dispatches directly to listener without JS handoff.
+  const receivedFrames: DecodedCfvfFrame[] = [];
+  const unsub = transport.onNativeVideoFrame("bob", "camera", (f) => receivedFrames.push(f));
+  const rgba = new Uint8Array(4 * 2 * 4).fill(0xab);
+  videoChannelRef!.onmessage(buildCfvfPacket(0, "bob", 4, 2, rgba));
+  assert.equal(receivedFrames.length, 1);
+  assert.equal(receivedFrames[0].identity, "bob");
+  assert.equal(receivedFrames[0].kind, "camera");
+  unsub();
+
+  // Watching remote screen invokes native subscription command instead of JS handoff.
+  transport.setScreenWatched("bob", true);
+  assert.equal(transport.isNativeAudioActive(), true);
+  assert.equal(
+    calls.some(
+      (c) =>
+        c.cmd === "media_native_video_set_subscription" &&
+        c.args?.participantId === "bob" &&
+        c.args?.kind === "screen" &&
+        c.args?.subscribed === true,
+    ),
+    true,
+  );
+  assert.equal(transport.getState().participants[1].screenWatched, true);
+
+  // Local screen share stays on native.
+  const started = await transport.startScreenShare({ preset: "720p30" });
+  assert.equal(started, true);
+  assert.equal(transport.isNativeAudioActive(), true);
+  assert.equal(lkLoadedCount, 0);
+  assert.equal(transport.getState().screenSharing, true);
+  assert.ok(
+    calls.some(
+      (c) => c.cmd === "media_native_video_start" && c.args?.kind === "screen",
+    ),
+  );
+
+  await transport.stopScreenShare();
+  assert.equal(transport.getState().screenSharing, false);
+  assert.ok(
+    calls.some(
+      (c) => c.cmd === "media_native_video_stop" && c.args?.kind === "screen",
+    ),
+  );
+
+  await transport.setCamEnabled(false);
+  assert.equal(transport.getState().camEnabled, false);
+  assert.ok(
+    calls.some(
+      (c) => c.cmd === "media_native_video_stop" && c.args?.kind === "camera",
+    ),
+  );
+
+  await transport.disconnect();
+});
+
+test("JS fallback passes disableIceLite and disables noiseSuppression on Linux WebKitGTK", async () => {
+  let capturedRoomOpts: Record<string, unknown> | null = null;
+  let capturedConnectOpts: Record<string, unknown> | null = null;
+  let capturedMicOpts: Record<string, unknown> | undefined;
+
+  const transport = new LiveKitJsMediaTransport({
+    getPlatform: async () => "linux",
+    getNativeAudioStatus: async () => null,
+    createWorker: () => ({ addEventListener() {}, terminate() {} }) as unknown as Worker,
+    audioOutputOps: {
+      listOutputs: async () => [],
+      applyOutput: async () => {},
+    },
+    lkLoader: async () => ({
+      isE2EESupported: () => true,
+      ExternalE2EEKeyProvider: class {
+        async setKey() {}
+      },
+      Room: class {
+        localParticipant = {
+          identity: "alice",
+          name: "Alice",
+          trackPublications: new Map(),
+          async setMicrophoneEnabled(_enabled: boolean, opts?: Record<string, unknown>) {
+            capturedMicOpts = opts;
+          },
+          async setCameraEnabled() {},
+          async publishTrack() {},
+          async unpublishTrack() {},
+        };
+        remoteParticipants = new Map();
+        constructor(opts: Record<string, unknown>) {
+          capturedRoomOpts = opts;
+        }
+        on() {}
+        async setE2EEEnabled() {}
+        async connect(_url: string, _tok: string, opts?: Record<string, unknown>) {
+          capturedConnectOpts = opts ?? null;
+        }
+        async disconnect() {}
+        async switchActiveDevice() {}
+      },
+      RoomEvent: {
+        ParticipantConnected: "pc",
+        ParticipantDisconnected: "pd",
+        TrackSubscribed: "ts",
+        TrackUnsubscribed: "tu",
+        Disconnected: "disc",
+      },
+    }),
+  });
+
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Lounge",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://lk.example.org/rtc",
+    token: "tok",
+    mek: new Uint8Array(32).fill(0x77),
+    preferNativeAudio: false,
+  });
+
+  assert.ok(capturedConnectOpts);
+  assert.equal((capturedConnectOpts as Record<string, unknown>).disableIceLite, true);
+  assert.equal(
+    ((capturedRoomOpts as Record<string, unknown>)?.audioCaptureDefaults as { noiseSuppression?: boolean })
+      ?.noiseSuppression,
+    false,
+  );
+  assert.equal(capturedMicOpts?.noiseSuppression, false);
+
   await transport.disconnect();
 });

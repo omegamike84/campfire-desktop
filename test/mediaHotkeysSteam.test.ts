@@ -252,6 +252,7 @@ test("loadAudioProcessingPrefs reads saved DSP settings and passes them to micro
 
     const t = new LiveKitJsMediaTransport({
       lkLoader: async () => lk,
+      getPlatform: async () => "windows",
       createWorker: () => makeFakeWorker(),
       createAudioContext: () => null,
       createAudioElement: () => null,
