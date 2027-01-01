@@ -406,6 +406,9 @@ fn main() {
             native_audio::media_native_video_sync_visible_cameras,
             native_audio::media_native_screen_audio_start,
             native_audio::media_native_screen_audio_stop,
+            native_audio::media_native_list_desktop_sources,
+            native_audio::media_native_screen_capture_start,
+            native_audio::media_native_screen_capture_stop,
             // Cross-Platform Launch at Startup
             autostart::autostart_is_enabled,
             autostart::autostart_set_enabled,

@@ -640,7 +640,7 @@ export function VoiceTab({
                 onUpdatePrefs({ prefer_native_audio: (e.target as HTMLInputElement).checked })
               }
             />
-            Prefer Native Rust Audio Engine (Audio-First Calls; auto-switches to WebView for video)
+            Prefer Native Rust Audio &amp; Video Engine (SFrame v1 E2EE)
           </label>
           <label className="field">
             <span className="field-label">Audio Profile</span>
@@ -669,6 +669,15 @@ export function VoiceTab({
                   {nativeAudioStatus.direct_ptt_gate ? "Direct PTT Gate" : "WebView PTT"}
                 </span>
                 <span className="nav-tag">Audio: {nativeAudioStatus.audio_backend}</span>
+                {nativeAudioStatus.native_screen_capture_supported && (
+                  <span className="trust-pill verified">Direct OS Capture</span>
+                )}
+                {nativeAudioStatus.hardware_video_encoders &&
+                  nativeAudioStatus.hardware_video_encoders.length > 0 && (
+                    <span className="nav-tag">
+                      HW Encoders: {nativeAudioStatus.hardware_video_encoders.map((e) => e.toUpperCase()).join(", ")}
+                    </span>
+                  )}
                 <span className="nav-tag">
                   Call Transport: {nativeAudioStatus.ready_for_calls ? "Native (LiveKit Rust)" : "JS Fallback"}
                 </span>

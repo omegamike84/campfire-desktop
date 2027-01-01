@@ -600,7 +600,7 @@ export function MediaStage({
     (p) =>
       p.screenSharing &&
       (p.isLocal
-        ? Boolean(p.screenTrack)
+        ? Boolean(p.screenTrack) || Boolean(subscribeNativeVideoFrame)
         : p.screenWatched && (Boolean(p.screenTrack) || Boolean(subscribeNativeVideoFrame))),
   );
   const [dismissedAutoSpotlightId, setDismissedAutoSpotlightId] = useState<string | null>(null);
@@ -641,9 +641,13 @@ export function MediaStage({
           : 4;
 
   const renderScreenPreviewTile = (tile: ParticipantTile, isSpotlight = false) => {
+    const canRenderNativeLocalScreen =
+      tile.isLocal && tile.screenSharing && !tile.screenTrack && Boolean(subscribeNativeVideoFrame);
     const canRenderNativeRemoteScreen =
       !tile.isLocal && tile.screenWatched && Boolean(subscribeNativeVideoFrame);
-    if (!tile.screenTrack && !canRenderNativeRemoteScreen) return null;
+    if (!tile.screenTrack && !canRenderNativeLocalScreen && !canRenderNativeRemoteScreen) {
+      return null;
+    }
     const isAutoSpotlight = isSpotlight && !explicitSpotlight && tile.isLocal;
     return (
       <div

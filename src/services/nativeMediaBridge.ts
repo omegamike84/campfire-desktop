@@ -257,6 +257,44 @@ export function stopNativeScreenAudio(invokeFn: InvokeFn = invoke): Promise<void
   return invokeFn<void>("media_native_screen_audio_stop");
 }
 
+export interface NativeDesktopSourceDto {
+  id: string;
+  kind: string;
+  title: string;
+  display_id: number;
+}
+
+export interface NativeScreenStartResultDto {
+  started: boolean;
+  width: number;
+  height: number;
+}
+
+export function listNativeDesktopSources(
+  invokeFn: InvokeFn = invoke,
+): Promise<NativeDesktopSourceDto[]> {
+  return invokeFn<NativeDesktopSourceDto[]>("media_native_list_desktop_sources");
+}
+
+export function startNativeScreenCapture(
+  opts: {
+    sourceId?: string | null;
+    preset?: "720p30" | "1080p60";
+    contentHint?: "detail" | "motion";
+  },
+  invokeFn: InvokeFn = invoke,
+): Promise<NativeScreenStartResultDto> {
+  return invokeFn<NativeScreenStartResultDto>("media_native_screen_capture_start", {
+    sourceId: opts.sourceId ?? null,
+    preset: opts.preset ?? "720p30",
+    contentHint: opts.contentHint ?? null,
+  });
+}
+
+export function stopNativeScreenCapture(invokeFn: InvokeFn = invoke): Promise<void> {
+  return invokeFn<void>("media_native_screen_capture_stop");
+}
+
 export function selectAudioTransportBackend(
   opts: { preferNativeAudio?: boolean; hasVideo?: boolean; platform?: string },
   status: NativeAudioEngineStatusDto | null | undefined,

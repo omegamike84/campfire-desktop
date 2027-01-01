@@ -282,3 +282,173 @@ test("Phase 32 W2: audio_profile defaults to voice_standard, forwards to native 
   assert.ok(voiceTabSrc.includes('value="voice_low_latency"'));
   assert.ok(voiceTabSrc.includes('value="music_high_fidelity"'));
 });
+
+test("Phase 32 W3: direct Rust screen capture skips getDisplayMedia, sets local I420 tile, and stops cleanly", async () => {
+  const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  let displayMediaCalls = 0;
+  let startStreamHasAudio: boolean | undefined;
+
+  const unifiedStatus: NativeAudioEngineStatusDto = {
+    ...baseNativeStatus,
+    native_screen_capture_supported: true,
+    hardware_video_encoders: ["vaapi"],
+  };
+
+  const transport = new LiveKitJsMediaTransport({
+    getPlatform: async () => "windows",
+    getNativeAudioStatus: async () => unifiedStatus,
+    createChannel: <T>() => ({ onmessage: (_msg: T) => {} }),
+    getDisplayMedia: async () => {
+      displayMediaCalls += 1;
+      throw new Error("getDisplayMedia should not be called when direct Rust capture succeeds");
+    },
+    invokeFn: async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+      calls.push({ cmd, args });
+      if (cmd === "media_native_audio_connect") {
+        return {
+          connected: true,
+          e2ee_enabled: true,
+          mic_enabled: true,
+          local_identity: "me",
+          local_name: "Me",
+          backend: "livekit-rust-sframe-v1",
+          session_id: "sess-w3",
+          warnings: [],
+        } as T;
+      }
+      if (cmd === "media_native_screen_capture_start") {
+        return { started: true, width: 1920, height: 1080 } as T;
+      }
+      if (cmd === "media_native_screen_audio_start") {
+        return true as T;
+      }
+      return undefined as T;
+    },
+  });
+
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Game Night",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://lk.example.org/rtc",
+    token: "tok",
+    mek: new Uint8Array(32).fill(0x55),
+    startWithVideo: true,
+    preferNativeAudio: true,
+    roomApi: {
+      startStream: async (_chId, opts) => {
+        startStreamHasAudio = opts.hasAudio;
+      },
+      stopStream: async () => {},
+    },
+  });
+
+  const started = await transport.startScreenShare({
+    preset: "1080p60",
+    includeAudio: true,
+    appAudioTargetId: "999",
+    contentHint: "motion",
+  });
+  assert.equal(started, true);
+  assert.equal(displayMediaCalls, 0);
+  assert.equal(startStreamHasAudio, true);
+  const localTile = transport.getState().participants.find((p) => p.isLocal);
+  assert.equal(localTile?.screenSharing, true);
+  assert.equal(localTile?.screenTrack, null);
+  assert.ok(
+    calls.some(
+      (c) =>
+        c.cmd === "media_native_screen_capture_start" &&
+        c.args?.preset === "1080p60" &&
+        c.args?.contentHint === "motion",
+    ),
+  );
+
+  await transport.stopScreenShare();
+  assert.ok(calls.some((c) => c.cmd === "media_native_screen_capture_stop"));
+  assert.ok(calls.some((c) => c.cmd === "media_native_screen_audio_stop"));
+  await transport.disconnect();
+});
+
+test("Phase 32 W3: native screen share falls back cleanly to getDisplayMedia when direct capture throws", async () => {
+  let displayMediaCalls = 0;
+  const makeMockTrack = (id: string) => ({
+    id,
+    kind: "video",
+    readyState: "live",
+    stop() {
+      this.readyState = "ended";
+    },
+    getSettings: () => ({ width: 1280, height: 720 }),
+    addEventListener() {},
+    removeEventListener() {},
+  });
+
+  const transport = new LiveKitJsMediaTransport({
+    getPlatform: async () => "linux",
+    getNativeAudioStatus: async () => ({
+      ...baseNativeStatus,
+      native_screen_capture_supported: true,
+    }),
+    createChannel: <T>() => ({ onmessage: (_msg: T) => {} }),
+    getDisplayMedia: async () => {
+      displayMediaCalls += 1;
+      const tr = makeMockTrack("scr-fb");
+      return {
+        getVideoTracks: () => [tr],
+        getAudioTracks: () => [],
+        getTracks: () => [tr],
+      } as unknown as MediaStream;
+    },
+    invokeFn: async <T>(cmd: string): Promise<T> => {
+      if (cmd === "media_native_audio_connect") {
+        return {
+          connected: true,
+          e2ee_enabled: true,
+          mic_enabled: true,
+          local_identity: "me",
+          local_name: "Me",
+          backend: "livekit-rust-sframe-v1",
+          session_id: "sess-w3-fb",
+          warnings: [],
+        } as T;
+      }
+      if (cmd === "media_native_screen_capture_start") {
+        throw new Error("headless capture unavailable");
+      }
+      return undefined as T;
+    },
+  });
+
+  await transport.connect({
+    mode: "channel",
+    accountKey: "acc1",
+    channelId: "ch1",
+    title: "Fallback",
+    serverUrl: "https://example.org",
+    livekitUrl: "wss://lk.example.org/rtc",
+    token: "tok",
+    mek: new Uint8Array(32).fill(0x56),
+    preferNativeAudio: true,
+  });
+
+  const started = await transport.startScreenShare({ preset: "720p30" });
+  assert.equal(started, true);
+  assert.equal(displayMediaCalls, 1);
+  await transport.disconnect();
+
+  const mediaStageSrc = readFileSync(
+    new URL("../src/components/MediaStage.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.ok(mediaStageSrc.includes("canRenderNativeLocalScreen"));
+
+  const voiceTabSrc = readFileSync(
+    new URL("../src/components/settings/VoiceTab.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.ok(voiceTabSrc.includes("Direct OS Capture"));
+  assert.ok(voiceTabSrc.includes("HW Encoders:"));
+});

@@ -39,6 +39,7 @@ export interface ScreenShareOptions {
   includeAudio?: boolean;
   appAudioTargetId?: string;
   contentHint?: "detail" | "motion";
+  sourceId?: string;
 }
 
 export function selectPreferredVideoCodec(
@@ -701,6 +702,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
   private visibleCameraSizes = new Map<string, { width: number; height: number }>();
   private lastNativeVisibleCamerasKey: string | null = null;
   private nativeScreenAudioActive = false;
+  private nativeDirectScreenActive = false;
   private participantVolumes = new Map<string, number>();
   private participantLocalMuted = new Map<string, boolean>();
   private screenWatchedMap = new Map<string, boolean>();
@@ -2611,6 +2613,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     this.visibleCameraSizes.clear();
     this.lastNativeVisibleCamerasKey = null;
     this.nativeScreenAudioActive = false;
+    this.nativeDirectScreenActive = false;
     this.screenWatchedMap.clear();
 
     if (prevParams?.mode === "channel" || isE2eeBlocked) {
@@ -2670,6 +2673,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     this.visibleCameraSizes.clear();
     this.lastNativeVisibleCamerasKey = null;
     this.nativeScreenAudioActive = false;
+    this.nativeDirectScreenActive = false;
     this.screenWatchedMap.clear();
     this.state = { ...defaultState(), inputMode: this.state.inputMode };
     if (emitIdle) {
@@ -2917,6 +2921,76 @@ export class LiveKitJsMediaTransport implements MediaTransport {
         typeof rawAppTarget === "string" && rawAppTarget.trim().length > 0
           ? rawAppTarget.trim()
           : null;
+
+      // Attempt direct Rust DesktopCapturer screen share first (zero WebView hop).
+      // Only activate direct mode on an explicit `{ started: true }` response so
+      // legacy fallbacks and tests returning `undefined` continue through getDisplayMedia.
+      let directResult: { started: boolean; width: number; height: number } | undefined;
+      try {
+        const res = await this.invokeFn<{ started: boolean; width: number; height: number }>(
+          "media_native_screen_capture_start",
+          {
+            sourceId: options.sourceId ?? null,
+            preset,
+            contentHint: options.contentHint ?? (preset === "1080p60" ? "motion" : "detail"),
+          },
+        );
+        if (res && typeof res === "object" && res.started === true) {
+          directResult = res;
+        }
+      } catch {
+        directResult = undefined;
+      }
+
+      if (directResult) {
+        let nativeAudioStarted = false;
+        if (includeAudio || appAudioTargetId) {
+          try {
+            const started = await this.invokeFn<boolean>("media_native_screen_audio_start", {
+              targetId: appAudioTargetId,
+            });
+            nativeAudioStarted = started === true;
+          } catch {
+            nativeAudioStarted = false;
+          }
+        }
+        let registeredNewStream = false;
+        if (this.activeParams?.mode === "channel" && this.activeRoomApi?.startStream) {
+          try {
+            await this.activeRoomApi.startStream(this.activeParams.channelId, {
+              streamType: "screen",
+              preset,
+              hasAudio: nativeAudioStarted,
+            });
+            registeredNewStream = true;
+          } catch (err) {
+            if (nativeAudioStarted) {
+              await this.invokeFn("media_native_screen_audio_stop").catch(() => {});
+            }
+            await this.invokeFn("media_native_screen_capture_stop").catch(() => {});
+            throw err;
+          }
+        }
+        if (this.state.screenSharing || this.screenVideoTrack) {
+          await this.stopScreenShareInternal(false);
+        }
+        if (registeredNewStream) {
+          this.screenStreamRegistered = true;
+        }
+        this.nativeDirectScreenActive = true;
+        this.nativeScreenAudioActive = nativeAudioStarted;
+        this.state.screenSharing = true;
+        this.state.screenPreset = preset;
+        this.activeAppAudioTargetId = nativeAudioStarted
+          ? (appAudioTargetId ?? undefined)
+          : undefined;
+        this.state.participants = this.state.participants.map((p) =>
+          p.isLocal ? { ...p, screenSharing: true, screenWatched: true, screenTrack: null } : p,
+        );
+        this.emit();
+        return true;
+      }
+
       const dims = {
         width: { ideal: 1280 },
         height: { ideal: 720 },
@@ -3017,6 +3091,7 @@ export class LiveKitJsMediaTransport implements MediaTransport {
           height,
           maxBitrate: preset === "1080p60" ? 3_500_000 : 2_200_000,
           maxFramerate: targetFps,
+          contentHint: options.contentHint ?? (preset === "1080p60" ? "motion" : "detail"),
         });
         this.nativeScreenPump = new NativeVideoFramePump({
           track: videoTrack,
@@ -3255,7 +3330,12 @@ export class LiveKitJsMediaTransport implements MediaTransport {
     }
 
     if (this.nativeAudioActive && this.nativeVideoSupported) {
-      await this.invokeFn("media_native_video_stop", { kind: "screen" }).catch(() => {});
+      if (this.nativeDirectScreenActive) {
+        this.nativeDirectScreenActive = false;
+        await this.invokeFn("media_native_screen_capture_stop").catch(() => {});
+      } else {
+        await this.invokeFn("media_native_video_stop", { kind: "screen" }).catch(() => {});
+      }
       if (this.nativeScreenAudioActive) {
         this.nativeScreenAudioActive = false;
         await this.invokeFn("media_native_screen_audio_stop").catch(() => {});
